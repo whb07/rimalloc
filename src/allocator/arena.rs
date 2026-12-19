@@ -1540,11 +1540,9 @@ impl Subproc {
         }
         // SAFETY: registered arenas stay live, and each arena's header starts its mapping.
         unsafe {
-            for idx in ArenaIndex::iter_up_to(count) {
-                if let Some(arena) = self.arena_at(idx) {
-                    let slices = arena.slice_count().get() as usize;
-                    crate::pal::thp_enable(arena.start().as_non_null(), size_of_slices(slices));
-                }
+            for arena in ArenaRingIter::for_subproc(self, count, 0) {
+                let slices = arena.slice_count().get() as usize;
+                crate::pal::thp_enable(arena.start().as_non_null(), size_of_slices(slices));
             }
         }
     }

@@ -12,7 +12,7 @@ use crate::pal::{
 
 #[test]
 fn darwin_memory_configuration_matches_host() {
-    let config = mem_init(false);
+    let config = mem_init();
     // SAFETY: sysconf takes scalar query identifiers.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     assert_eq!(config.page_size, page_size);

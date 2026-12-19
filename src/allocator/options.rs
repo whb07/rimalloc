@@ -60,6 +60,12 @@ impl OptionId {
     }
 }
 
+/// Whether this build includes guarded allocations and sampling is active.
+#[inline]
+fn guarded_sampling_enabled() -> bool {
+    crate::internal::GUARDED_MODE && OptionId::GuardedSampleRate.get() > 0
+}
+
 #[inline(never)]
 pub(crate) fn init() {
     // Configure warning throttle before parsing other options (including
@@ -75,10 +81,7 @@ pub(crate) fn init() {
     // Only a guarded build places guard pages, so only it needs small OS pages.
     // `options::effective_allow_large_os_pages()` enforces the runtime suppression
     // uniformly for both startup env and later `Config::set_allow_large_os_pages`.
-    if crate::internal::GUARDED_MODE
-        && OptionId::GuardedSampleRate.get() > 0
-        && OptionId::AllowLargeOsPages.is_enabled()
-    {
+    if guarded_sampling_enabled() && allow_large_os_pages() {
         warning_message(format_args!(
             "option 'allow_large_os_pages' is disabled to allow for guarded objects\n"
         ));

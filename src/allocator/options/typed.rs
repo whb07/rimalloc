@@ -52,14 +52,9 @@ pub(crate) fn allow_large_os_pages() -> bool {
 /// backend, permitted by active guarded sampling, and enabled by options.
 #[inline]
 pub(crate) fn effective_allow_large_os_pages() -> bool {
-    if !crate::pal::EXPLICIT_LARGE_OS_PAGES {
-        return false;
-    }
-    #[cfg(feature = "guarded")]
-    if guarded_sample_rate() > 0 {
-        return false;
-    }
-    allow_large_os_pages()
+    crate::pal::EXPLICIT_LARGE_OS_PAGES
+        && !super::guarded_sampling_enabled()
+        && allow_large_os_pages()
 }
 
 #[inline]
@@ -205,7 +200,7 @@ pub(crate) fn reclaim_limit(context: ReclaimContext) -> PageReclaimLimit {
 
 #[inline]
 pub(crate) fn guarded_precise() -> bool {
-    OptionId::GuardedPrecise.is_enabled()
+    crate::internal::GUARDED_MODE && OptionId::GuardedPrecise.is_enabled()
 }
 
 /// One in how many eligible allocations is guarded; `0` disables sampling.

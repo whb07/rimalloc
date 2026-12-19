@@ -108,11 +108,6 @@ pub(crate) fn has_overcommit() -> bool {
     mem_config().has_overcommit
 }
 
-#[inline(always)]
-pub(crate) const fn has_virtual_reserve() -> bool {
-    pal::HAS_VIRTUAL_RESERVE
-}
-
 #[inline]
 pub(crate) fn page_size() -> usize {
     let size = mem_config().page_size;

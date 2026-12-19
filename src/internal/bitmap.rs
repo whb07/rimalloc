@@ -1000,41 +1000,77 @@ impl BitmapRef<'_> {
         })
     }
 
+    /// Atomically drains each non-empty word across non-empty chunks, passing
+    /// `(base_idx, word)` to `f`. `f` returns `Continue(restore)` or
+    /// `Break(restore)` with the mask of bits to restore into the word; any
+    /// restored bits re-mark the chunk non-empty, while clean chunks invoke
+    /// `try_mark_chunk_empty`.
+    #[inline]
+    fn drain_words(
+        &self,
+        mut f: impl FnMut(usize, usize) -> ControlFlow<usize, usize>,
+    ) -> ControlFlow<()> {
+        self.for_each_nonempty_chunk(|chunk_idx, chunk| {
+            let mut any_restored = false;
+            for (j, field) in chunk.bfields.iter().enumerate() {
+                if field.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                let word = field.swap(0, Ordering::AcqRel);
+                if word == 0 {
+                    continue;
+                }
+                let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
+                match f(base_idx, word) {
+                    ControlFlow::Continue(restore) => {
+                        if restore != 0 {
+                            any_restored = true;
+                            field.fetch_or(restore, Ordering::AcqRel);
+                        }
+                    }
+                    ControlFlow::Break(restore) => {
+                        if restore != 0 {
+                            field.fetch_or(restore, Ordering::AcqRel);
+                        }
+                        if restore != 0 || any_restored {
+                            self.mark_chunk_nonempty(chunk_idx);
+                        }
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            if any_restored {
+                self.mark_chunk_nonempty(chunk_idx);
+            } else {
+                self.try_mark_chunk_empty(chunk_idx);
+            }
+            ControlFlow::Continue(())
+        })
+    }
+
     /// Atomically drains each word and visits maximal contiguous runs of set
     /// bits within each word. Restores unvisited bits if `visit` breaks early.
     pub(crate) fn drain_set_ranges(
         &self,
         mut visit: impl FnMut(usize, usize) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.for_each_nonempty_chunk(|chunk_idx, chunk| {
-            for (j, field) in chunk.bfields.iter().enumerate() {
-                if field.load(Ordering::Relaxed) == 0 {
-                    continue;
+        self.drain_words(|base_idx, mut b| {
+            let mut rngcount = 0usize;
+            let bpopcount = b.count_ones() as usize;
+            while let Some(bidx) = least_bit(b) {
+                let rng = (!(b >> bidx)).trailing_zeros() as usize;
+                rngcount += rng;
+                let idx = base_idx + bidx;
+                alloc_debug_assert!((1..=BFIELD_BITS).contains(&rng));
+                alloc_debug_assert!((idx % BFIELD_BITS) + rng <= BFIELD_BITS);
+                alloc_debug_assert!(idx / BCHUNK_BITS < self.chunk_count());
+                b &= !field_mask(rng, bidx);
+                if visit(idx, rng).is_break() {
+                    return ControlFlow::Break(b);
                 }
-                let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
-                let mut b = field.swap(0, Ordering::AcqRel);
-                let mut rngcount = 0usize;
-                let bpopcount = b.count_ones() as usize;
-                while let Some(bidx) = least_bit(b) {
-                    let rng = (!(b >> bidx)).trailing_zeros() as usize;
-                    rngcount += rng;
-                    let idx = base_idx + bidx;
-                    alloc_debug_assert!((1..=BFIELD_BITS).contains(&rng));
-                    alloc_debug_assert!((idx % BFIELD_BITS) + rng <= BFIELD_BITS);
-                    alloc_debug_assert!(idx / BCHUNK_BITS < self.chunk_count());
-                    b &= !field_mask(rng, bidx);
-                    if visit(idx, rng).is_break() {
-                        if b != 0 {
-                            field.fetch_or(b, Ordering::AcqRel);
-                            self.mark_chunk_nonempty(chunk_idx);
-                        }
-                        return ControlFlow::Break(());
-                    }
-                }
-                alloc_debug_assert!(rngcount == bpopcount);
             }
-            self.try_mark_chunk_empty(chunk_idx);
-            ControlFlow::Continue(())
+            alloc_debug_assert!(rngcount == bpopcount);
+            ControlFlow::Continue(0)
         })
     }
 
@@ -1050,64 +1086,33 @@ impl BitmapRef<'_> {
         mut visit: impl FnMut(usize, usize) -> ControlFlow<(), DrainAction>,
     ) -> ControlFlow<()> {
         alloc_debug_assert!(min_slices >= 2);
-        // `clamped - 1` is in `1..=63`, so `ilog2() + 1` is in `1..=6` and
-        // `stride` is a power of two in `2..=BFIELD_BITS` (never zero).
-        let stride_log2 =
-            ((min_slices.clamp(2, BFIELD_BITS) - 1).ilog2() + 1).min(BFIELD_BITS.trailing_zeros());
-        let stride = 1usize << stride_log2;
+        let stride = min_slices.clamp(2, BFIELD_BITS).next_power_of_two();
         let align_mask = !(stride - 1);
         alloc_debug_assert!(BFIELD_BITS.is_multiple_of(stride));
         let base_mask = field_mask(stride, 0);
-        self.for_each_nonempty_chunk(|chunk_idx, chunk| {
-            let mut any_skipped = false;
-            for (j, field) in chunk.bfields.iter().enumerate() {
-                if field.load(Ordering::Relaxed) == 0 {
-                    continue;
-                }
-                let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
-                let b = field.swap(0, Ordering::AcqRel);
-                if b == 0 {
-                    continue;
-                }
-                let mut skipped = 0usize;
-                let mut rem = b;
-                while rem != 0 {
-                    let shift = (rem.trailing_zeros() as usize) & align_mask;
-                    let rngmask = base_mask << shift;
-                    rem &= !rngmask;
-                    if (b & rngmask) == rngmask {
-                        match visit(base_idx + shift, stride) {
-                            ControlFlow::Continue(DrainAction::Consumed) => {}
-                            ControlFlow::Continue(DrainAction::Retain) => {
-                                skipped |= rngmask;
-                            }
-                            ControlFlow::Break(()) => {
-                                alloc_debug_assert!((rem & skipped) == 0);
-                                let restore = rem | skipped;
-                                if restore != 0 {
-                                    field.fetch_or(restore, Ordering::AcqRel);
-                                }
-                                if restore != 0 || any_skipped {
-                                    self.mark_chunk_nonempty(chunk_idx);
-                                }
-                                return ControlFlow::Break(());
-                            }
+        self.drain_words(|base_idx, mut rem| {
+            let mut skipped = 0usize;
+            while rem != 0 {
+                let shift = (rem.trailing_zeros() as usize) & align_mask;
+                let rngmask = base_mask << shift;
+                let bits = rem & rngmask;
+                rem &= !rngmask;
+                if bits == rngmask {
+                    match visit(base_idx + shift, stride) {
+                        ControlFlow::Continue(DrainAction::Consumed) => {}
+                        ControlFlow::Continue(DrainAction::Retain) => {
+                            skipped |= rngmask;
                         }
-                    } else {
-                        skipped |= b & rngmask;
+                        ControlFlow::Break(()) => {
+                            alloc_debug_assert!((rem & skipped) == 0);
+                            return ControlFlow::Break(rem | skipped);
+                        }
                     }
-                }
-                if skipped != 0 {
-                    any_skipped = true;
-                    field.fetch_or(skipped, Ordering::AcqRel);
+                } else {
+                    skipped |= bits;
                 }
             }
-            if any_skipped {
-                self.mark_chunk_nonempty(chunk_idx);
-            } else {
-                self.try_mark_chunk_empty(chunk_idx);
-            }
-            ControlFlow::Continue(())
+            ControlFlow::Continue(skipped)
         })
     }
 }

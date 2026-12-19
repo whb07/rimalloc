@@ -260,6 +260,51 @@ fn purge_expire_is_pending_before_its_deadline_and_due_from_it() {
 }
 
 #[test]
+fn purge_expire_min_and_max_scheduled_order_deadlines() {
+    assert_eq!(
+        PurgeExpire::Unscheduled.min_scheduled(PurgeExpire::Unscheduled),
+        PurgeExpire::Unscheduled
+    );
+    assert_eq!(
+        PurgeExpire::Unscheduled.min_scheduled(PurgeExpire::At(50)),
+        PurgeExpire::At(50)
+    );
+    assert_eq!(
+        PurgeExpire::At(50).min_scheduled(PurgeExpire::Unscheduled),
+        PurgeExpire::At(50)
+    );
+    assert_eq!(
+        PurgeExpire::At(50).min_scheduled(PurgeExpire::At(20)),
+        PurgeExpire::At(20)
+    );
+    assert_eq!(
+        PurgeExpire::Deferred.min_scheduled(PurgeExpire::At(50)),
+        PurgeExpire::At(50)
+    );
+    assert_eq!(
+        PurgeExpire::At(50).min_scheduled(PurgeExpire::DUE_NOW),
+        PurgeExpire::DUE_NOW
+    );
+
+    assert_eq!(
+        PurgeExpire::Unscheduled.max_scheduled(PurgeExpire::At(50)),
+        PurgeExpire::At(50)
+    );
+    assert_eq!(
+        PurgeExpire::At(50).max_scheduled(PurgeExpire::At(200)),
+        PurgeExpire::At(200)
+    );
+    assert_eq!(
+        PurgeExpire::Deferred.max_scheduled(PurgeExpire::At(200)),
+        PurgeExpire::Deferred
+    );
+    assert_eq!(
+        PurgeExpire::DUE_NOW.max_scheduled(PurgeExpire::At(1)),
+        PurgeExpire::At(1)
+    );
+}
+
+#[test]
 fn atomic_purge_expire_schedules_only_while_unscheduled() {
     let expire = AtomicPurgeExpire::unscheduled();
     assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Unscheduled);
@@ -267,12 +312,48 @@ fn atomic_purge_expire_schedules_only_while_unscheduled() {
     assert!(!expire.try_schedule(PurgeExpire::At(60)));
     assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::At(50));
 
-    expire.set_deadline(PurgeExpire::Deferred, Ordering::Relaxed);
+    expire.clear(Ordering::Relaxed);
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Unscheduled);
+    assert!(expire.try_schedule(PurgeExpire::Deferred));
     assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Deferred);
 
     expire.clear(Ordering::Relaxed);
-    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Unscheduled);
     assert!(expire.try_schedule(PurgeExpire::At(60)));
+    assert_eq!(expire.take(), PurgeExpire::At(60));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Unscheduled);
+    assert_eq!(expire.take(), PurgeExpire::Unscheduled);
+}
+
+#[test]
+fn atomic_purge_expire_arm_schedules_and_tightens_monotonically() {
+    let expire = AtomicPurgeExpire::unscheduled();
+    assert!(!expire.arm(PurgeExpire::Unscheduled));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Unscheduled);
+
+    assert!(expire.arm(PurgeExpire::Deferred));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Deferred);
+    assert!(!expire.arm(PurgeExpire::Deferred));
+
+    // Tightens `Deferred -> At(100) -> At(50) -> DUE_NOW` and never loosens.
+    assert!(expire.arm(PurgeExpire::At(100)));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::At(100));
+    assert!(!expire.arm(PurgeExpire::At(200)));
+    assert!(!expire.arm(PurgeExpire::At(100)));
+    assert!(!expire.arm(PurgeExpire::Deferred));
+    assert!(expire.arm(PurgeExpire::At(50)));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::At(50));
+    assert!(expire.arm(PurgeExpire::DUE_NOW));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::DUE_NOW);
+    assert!(!expire.arm(PurgeExpire::At(1)));
+    assert!(!expire.arm(PurgeExpire::DUE_NOW));
+
+    // Arms directly from `Unscheduled` to `At` or `DUE_NOW`.
+    expire.clear(Ordering::Relaxed);
+    assert!(expire.arm(PurgeExpire::At(42)));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::At(42));
+    expire.clear(Ordering::Relaxed);
+    assert!(expire.arm(PurgeExpire::DUE_NOW));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::DUE_NOW);
 }
 
 #[test]
@@ -294,11 +375,13 @@ fn atomic_purge_expire_try_tighten_never_resurrects_or_loosens() {
     assert!(expire.try_tighten(PurgeExpire::DUE_NOW));
     assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::DUE_NOW);
 
-    expire.set_deadline(PurgeExpire::Deferred, Ordering::Relaxed);
+    expire.clear(Ordering::Relaxed);
+    assert!(expire.try_schedule(PurgeExpire::Deferred));
     assert!(expire.try_tighten(PurgeExpire::At(50)));
     assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::At(50));
 
-    expire.set_deadline(PurgeExpire::Deferred, Ordering::Relaxed);
+    expire.clear(Ordering::Relaxed);
+    assert!(expire.try_schedule(PurgeExpire::Deferred));
     assert!(expire.try_tighten(PurgeExpire::DUE_NOW));
     assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::DUE_NOW);
 }

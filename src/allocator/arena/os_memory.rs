@@ -99,9 +99,7 @@ impl Subproc {
             return Err(crate::AllocError);
         };
 
-        // SAFETY: allocator OS configuration is initialized and stable while the
-        // reserve policy snapshots virtual-reservation support.
-        if !os::has_virtual_reserve() {
+        if !crate::pal::HAS_VIRTUAL_RESERVE {
             arena_reserve /= 4;
         }
         arena_reserve = align_up(arena_reserve, ARENA_SLICE_SIZE);
@@ -201,7 +199,8 @@ impl Subproc {
         if size < crate::pal::arena_min_size() || size > size_of_slices(max_slice_count()) {
             return Err(crate::AllocError);
         }
-        let effective_commit = commit || !crate::pal::can_decommit() || !os::has_virtual_reserve();
+        let effective_commit =
+            commit || !crate::pal::can_decommit() || !crate::pal::HAS_VIRTUAL_RESERVE;
         let adjust = os::has_overcommit() && effective_commit;
         if adjust {
             // Pre-adjust before `os_alloc_aligned` so its initial commit charge

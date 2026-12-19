@@ -556,6 +556,36 @@ impl PurgeExpire {
             Self::Deferred => now == i64::MAX,
         }
     }
+
+    /// Returns the earlier of two deadlines, treating `Unscheduled` as absent.
+    #[inline(always)]
+    pub(crate) const fn min_scheduled(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unscheduled, x) | (x, Self::Unscheduled) => x,
+            (a, b) => {
+                if a.into_raw() <= b.into_raw() {
+                    a
+                } else {
+                    b
+                }
+            }
+        }
+    }
+
+    /// Returns the later of two deadlines, treating `Unscheduled` as absent.
+    #[inline(always)]
+    pub(crate) const fn max_scheduled(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unscheduled, x) | (x, Self::Unscheduled) => x,
+            (a, b) => {
+                if a.into_raw() >= b.into_raw() {
+                    a
+                } else {
+                    b
+                }
+            }
+        }
+    }
 }
 
 /// Atomic storage for an arena or subprocess [`PurgeExpire`] deadline.
@@ -572,14 +602,20 @@ impl AtomicPurgeExpire {
         PurgeExpire::from_raw(self.0.load(ordering))
     }
 
+    /// Resets this cell to `Unscheduled` during non-concurrent initialization
+    /// (or tests). Concurrent purge paths must use [`Self::take`] paired with a
+    /// `SeqCst` handshake fence so concurrent schedules/tightenings are never lost.
     #[inline(always)]
     pub(crate) fn clear(&self, ordering: Ordering) {
         self.0.store(0, ordering);
     }
 
+    /// Atomically clears this cell to `Unscheduled` via an `AcqRel` RMW so the
+    /// clear chains cleanly in modification order after any concurrent
+    /// `try_schedule`, `arm`, or `try_tighten`.
     #[inline(always)]
-    pub(crate) fn set_deadline(&self, deadline: PurgeExpire, ordering: Ordering) {
-        self.0.store(deadline.into_raw(), ordering);
+    pub(crate) fn take(&self) -> PurgeExpire {
+        PurgeExpire::from_raw(self.0.swap(0, Ordering::AcqRel))
     }
 
     #[inline(always)]
@@ -589,18 +625,10 @@ impl AtomicPurgeExpire {
             .is_ok()
     }
 
-    /// Tightens an already-scheduled deadline (`At` or `Deferred`) to `target`
-    /// when `target` is strictly earlier. Never overwrites `Unscheduled`.
     #[inline]
-    pub(crate) fn try_tighten(&self, target: PurgeExpire) -> bool {
-        let PurgeExpire::At(target_raw) = target else {
-            return false;
-        };
+    fn update_if(&self, pred: impl Fn(i64) -> bool, target_raw: i64) -> bool {
         let mut cur = self.0.load(Ordering::Acquire);
-        // Never resurrect an `Unscheduled` (`0`) slot, and only tighten when
-        // `target_raw` is strictly earlier than `cur` (`-1` `DUE_NOW` <
-        // `1..i64::MAX` `At` < `i64::MAX` `Deferred`).
-        while cur != 0 && cur > target_raw {
+        while pred(cur) {
             match self
                 .0
                 .compare_exchange_weak(cur, target_raw, Ordering::AcqRel, Ordering::Acquire)
@@ -610,6 +638,36 @@ impl AtomicPurgeExpire {
             }
         }
         false
+    }
+
+    /// Ensures this cell is scheduled no later than `deadline`:
+    /// - `Unscheduled` is a no-op.
+    /// - `Deferred` transitions only `Unscheduled -> Deferred`.
+    /// - `At(ms)` (including `DUE_NOW`) transitions `Unscheduled -> At(ms)`
+    ///   or tightens any strictly later `At(cur)` / `Deferred` to `At(ms)`.
+    ///
+    /// Fast path: when already armed with an earlier or equal deadline, performs
+    /// a single acquire load and no read-modify-write.
+    #[inline]
+    pub(crate) fn arm(&self, deadline: PurgeExpire) -> bool {
+        if deadline == PurgeExpire::Unscheduled {
+            return false;
+        }
+        let target_raw = deadline.into_raw();
+        self.update_if(|cur| cur == 0 || cur > target_raw, target_raw)
+    }
+
+    /// Tightens an already-scheduled deadline (`At` or `Deferred`) to `target`
+    /// when `target` is strictly earlier. Never overwrites `Unscheduled`.
+    #[inline]
+    pub(crate) fn try_tighten(&self, target: PurgeExpire) -> bool {
+        let PurgeExpire::At(target_raw) = target else {
+            return false;
+        };
+        // Never resurrect an `Unscheduled` (`0`) slot, and only tighten when
+        // `target_raw` is strictly earlier than `cur` (`-1` `DUE_NOW` <
+        // `1..i64::MAX` `At` < `i64::MAX` `Deferred`).
+        self.update_if(|cur| cur != 0 && cur > target_raw, target_raw)
     }
 }
 

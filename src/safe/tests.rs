@@ -190,7 +190,7 @@ fn config_setters_and_reserve_os_memory_bounds() {
 
     let prev_eager = Config::eager_commit();
     Config::set_eager_commit(!prev_eager);
-    if crate::pal::can_decommit() && crate::allocator::os::has_virtual_reserve() {
+    if crate::pal::can_decommit() && crate::pal::HAS_VIRTUAL_RESERVE {
         assert_eq!(Config::eager_commit(), !prev_eager);
     } else {
         assert!(Config::eager_commit());

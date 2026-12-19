@@ -860,33 +860,94 @@ fn relaxed_xthread_id_cas_and_unown_release_publish_theap() {
     });
 }
 
-fn loom_try_schedule(cell: &LoomAtomicI64, deadline: PurgeExpire) -> bool {
-    cell.compare_exchange(
-        0,
-        deadline.into_raw(),
-        LoomOrdering::AcqRel,
-        LoomOrdering::Acquire,
-    )
-    .is_ok()
+/// Loom mirror of `AtomicPurgeExpire` (`src/allocator/scalar.rs`) for
+/// weak-memory purge-handshake models.
+struct LoomAtomicPurgeExpire(LoomAtomicI64);
+
+impl LoomAtomicPurgeExpire {
+    fn new(expire: PurgeExpire) -> Self {
+        Self(LoomAtomicI64::new(expire.into_raw()))
+    }
+
+    fn unscheduled() -> Self {
+        Self::new(PurgeExpire::Unscheduled)
+    }
+
+    fn load(&self, ordering: LoomOrdering) -> PurgeExpire {
+        PurgeExpire::from_raw(self.0.load(ordering))
+    }
+
+    /// Plain store used only by broken negative-control witnesses.
+    fn store_raw(&self, expire: PurgeExpire, ordering: LoomOrdering) {
+        self.0.store(expire.into_raw(), ordering);
+    }
+
+    fn take(&self) -> PurgeExpire {
+        PurgeExpire::from_raw(self.0.swap(0, LoomOrdering::AcqRel))
+    }
+
+    fn try_schedule(&self, deadline: PurgeExpire) -> bool {
+        self.0
+            .compare_exchange(
+                0,
+                deadline.into_raw(),
+                LoomOrdering::AcqRel,
+                LoomOrdering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn arm(&self, deadline: PurgeExpire) -> bool {
+        if deadline == PurgeExpire::Unscheduled {
+            return false;
+        }
+        let target_raw = deadline.into_raw();
+        self.0
+            .fetch_update(LoomOrdering::AcqRel, LoomOrdering::Acquire, |cur| {
+                (cur == 0 || cur > target_raw).then_some(target_raw)
+            })
+            .is_ok()
+    }
+
+    fn try_tighten(&self, target: PurgeExpire) -> bool {
+        let PurgeExpire::At(target_raw) = target else {
+            return false;
+        };
+        self.0
+            .fetch_update(LoomOrdering::AcqRel, LoomOrdering::Acquire, |cur| {
+                (cur != 0 && cur > target_raw).then_some(target_raw)
+            })
+            .is_ok()
+    }
 }
 
-fn loom_try_tighten(cell: &LoomAtomicI64, target: PurgeExpire) -> bool {
-    let PurgeExpire::At(target_raw) = target else {
-        return false;
-    };
-    let mut cur = cell.load(LoomOrdering::Acquire);
-    while cur != 0 && cur > target_raw {
-        match cell.compare_exchange_weak(
-            cur,
-            target_raw,
-            LoomOrdering::AcqRel,
-            LoomOrdering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(observed) => cur = observed,
-        }
+/// Loom mirror of `on_purge_delay_changed` (`src/allocator/arena/purge.rs`).
+fn loom_on_delay_changed(
+    purge_delay_ms: &LoomAtomicI64,
+    arena_expire: &LoomAtomicPurgeExpire,
+    subproc_expire: &LoomAtomicPurgeExpire,
+    now_ms: i64,
+    use_seqcst_fence: bool,
+    arm_subproc_if_tightened: bool,
+) {
+    if use_seqcst_fence {
+        loom_fence(LoomOrdering::SeqCst);
     }
-    false
+    let delay = purge_delay_ms.load(LoomOrdering::Relaxed);
+    let target = if delay == 0 {
+        PurgeExpire::DUE_NOW
+    } else {
+        PurgeExpire::schedule(Some(now_ms), delay)
+    };
+    let any_tightened = arena_expire.try_tighten(target);
+    if arm_subproc_if_tightened && any_tightened {
+        if use_seqcst_fence {
+            loom_fence(LoomOrdering::SeqCst);
+        }
+        let _ = subproc_expire.arm(target);
+    } else {
+        let _ = subproc_expire.try_tighten(target);
+    }
 }
 
 fn run_purge_delay_tighten_vs_schedule_model(use_seqcst_fence: bool) {
@@ -898,30 +959,16 @@ fn run_purge_delay_tighten_vs_schedule_model(use_seqcst_fence: bool) {
         // Models `OPTION_VALUES[PurgeDelay]` + `OPTIONS_LOCK` release/unlock.
         purge_delay_ms: LoomAtomicI64,
         options_lock: LoomAtomicUsize,
-        arena_expire: LoomAtomicI64,
-        subproc_expire: LoomAtomicI64,
+        arena_expire: LoomAtomicPurgeExpire,
+        subproc_expire: LoomAtomicPurgeExpire,
     }
-
-    let on_delay_changed = move |state: &State| {
-        if use_seqcst_fence {
-            loom_fence(LoomOrdering::SeqCst);
-        }
-        let delay = state.purge_delay_ms.load(LoomOrdering::Relaxed);
-        let target = if delay == 0 {
-            PurgeExpire::DUE_NOW
-        } else {
-            PurgeExpire::schedule(Some(NOW_MS), delay)
-        };
-        let _ = loom_try_tighten(&state.arena_expire, target);
-        let _ = loom_try_tighten(&state.subproc_expire, target);
-    };
 
     loom::model(move || {
         let state = LoomArc::new(State {
             purge_delay_ms: LoomAtomicI64::new(LONG_DELAY),
             options_lock: LoomAtomicUsize::new(0),
-            arena_expire: LoomAtomicI64::new(0),
-            subproc_expire: LoomAtomicI64::new(0),
+            arena_expire: LoomAtomicPurgeExpire::unscheduled(),
+            subproc_expire: LoomAtomicPurgeExpire::unscheduled(),
         });
 
         let setter = {
@@ -933,7 +980,14 @@ fn run_purge_delay_tighten_vs_schedule_model(use_seqcst_fence: bool) {
                     .purge_delay_ms
                     .store(SHORT_DELAY, LoomOrdering::Relaxed);
                 state.options_lock.store(0, LoomOrdering::Release);
-                on_delay_changed(&state);
+                loom_on_delay_changed(
+                    &state.purge_delay_ms,
+                    &state.arena_expire,
+                    &state.subproc_expire,
+                    NOW_MS,
+                    use_seqcst_fence,
+                    true,
+                );
             })
         };
 
@@ -941,15 +995,25 @@ fn run_purge_delay_tighten_vs_schedule_model(use_seqcst_fence: bool) {
             let state = LoomArc::clone(&state);
             thread::spawn(move || {
                 let delay_ms = state.purge_delay_ms.load(LoomOrdering::Relaxed);
-                if state.arena_expire.load(LoomOrdering::Acquire) == 0 {
+                if state.arena_expire.load(LoomOrdering::Acquire) == PurgeExpire::Unscheduled {
                     let expire = PurgeExpire::schedule(Some(NOW_MS), delay_ms);
-                    if loom_try_schedule(&state.arena_expire, expire) {
-                        let _ = loom_try_schedule(&state.subproc_expire, expire);
+                    if state.arena_expire.try_schedule(expire) {
                         if use_seqcst_fence {
                             loom_fence(LoomOrdering::SeqCst);
                         }
+                        let armed_subproc = state.subproc_expire.arm(expire);
+                        if use_seqcst_fence && armed_subproc {
+                            loom_fence(LoomOrdering::SeqCst);
+                        }
                         if state.purge_delay_ms.load(LoomOrdering::Relaxed) != delay_ms {
-                            on_delay_changed(&state);
+                            loom_on_delay_changed(
+                                &state.purge_delay_ms,
+                                &state.arena_expire,
+                                &state.subproc_expire,
+                                NOW_MS,
+                                use_seqcst_fence,
+                                true,
+                            );
                         }
                     }
                 }
@@ -961,12 +1025,12 @@ fn run_purge_delay_tighten_vs_schedule_model(use_seqcst_fence: bool) {
 
         let expected = PurgeExpire::schedule(Some(NOW_MS), SHORT_DELAY);
         assert_eq!(
-            PurgeExpire::from_raw(state.arena_expire.load(LoomOrdering::Acquire)),
+            state.arena_expire.load(LoomOrdering::Acquire),
             expected,
             "stale long deadline survived concurrent set_purge_delay_ms"
         );
         assert_eq!(
-            PurgeExpire::from_raw(state.subproc_expire.load(LoomOrdering::Acquire)),
+            state.subproc_expire.load(LoomOrdering::Acquire),
             expected,
             "stale long subproc deadline survived concurrent set_purge_delay_ms"
         );
@@ -991,6 +1055,550 @@ fn broken_purge_delay_tighten_without_seqcst_fence_leaves_stale_deadline() {
     run_purge_delay_tighten_vs_schedule_model(false);
 }
 
+fn run_schedule_purge_vs_try_purge_dekker_model(use_seqcst_fence: bool) {
+    struct State {
+        // Models `slices_purge` word + summary `chunkmap` word and `arena.purge_expire`.
+        word: LoomAtomicUsize,
+        chunkmap: LoomAtomicUsize,
+        arena_expire: LoomAtomicPurgeExpire,
+    }
+
+    for (init_word, init_chunkmap) in [(0usize, 0usize), (0b01usize, 1usize)] {
+        loom::model(move || {
+            let state = LoomArc::new(State {
+                word: LoomAtomicUsize::new(init_word),
+                chunkmap: LoomAtomicUsize::new(init_chunkmap),
+                arena_expire: LoomAtomicPurgeExpire::new(PurgeExpire::At(1)),
+            });
+
+            // `ArenaRef::schedule_purge`: publishes `slices_purge` (word + chunkmap),
+            // fences `SeqCst`, then checks `arena_expire` and schedules if `Unscheduled`.
+            let scheduler = {
+                let state = LoomArc::clone(&state);
+                thread::spawn(move || {
+                    let _ = state.word.fetch_or(0b10, LoomOrdering::AcqRel);
+                    let _ = state.chunkmap.fetch_or(1, LoomOrdering::AcqRel);
+                    if use_seqcst_fence {
+                        loom_fence(LoomOrdering::SeqCst);
+                    }
+                    if state.arena_expire.load(LoomOrdering::Acquire) == PurgeExpire::Unscheduled {
+                        let _ = state.arena_expire.try_schedule(PurgeExpire::At(100));
+                    }
+                })
+            };
+
+            // `ArenaRef::try_purge`: clears `arena_expire` via `AcqRel` swap,
+            // fences `SeqCst`, then scans `chunkmap` (`Relaxed`) and word
+            // (`Relaxed` -> `swap(0, AcqRel)`).
+            let purger = {
+                let state = LoomArc::clone(&state);
+                thread::spawn(move || {
+                    let _ = state.arena_expire.take();
+                    if use_seqcst_fence {
+                        loom_fence(LoomOrdering::SeqCst);
+                    }
+                    if state.chunkmap.load(LoomOrdering::Relaxed) != 0
+                        && state.word.load(LoomOrdering::Relaxed) != 0
+                    {
+                        let _ = state.word.swap(0, LoomOrdering::AcqRel);
+                    }
+                })
+            };
+
+            scheduler.join().expect("scheduler thread failed");
+            purger.join().expect("purger thread failed");
+
+            let bit_still_queued = (state.word.load(LoomOrdering::Acquire) & 0b10) != 0;
+            let expire = state.arena_expire.load(LoomOrdering::Acquire);
+            if bit_still_queued {
+                assert_ne!(
+                    expire,
+                    PurgeExpire::Unscheduled,
+                    "stranded purge bit with Unscheduled arena_expire (init_word={init_word:#b})"
+                );
+            }
+        });
+    }
+}
+
+/// Covers the Dekker handshake between `ArenaRef::schedule_purge` (`slices_purge`
+/// word + `chunkmap` publication -> `SeqCst` fence -> `arena_expire` load) and
+/// `ArenaRef::try_purge` (`arena_expire` clear -> `SeqCst` fence -> `Relaxed`
+/// `chunkmap`/word scan): a newly queued purge bit is never stranded behind an
+/// `Unscheduled` arena deadline.
+#[test]
+fn schedule_purge_and_try_purge_never_strand_purge_bits() {
+    run_schedule_purge_vs_try_purge_dekker_model(true);
+}
+
+/// Negative witness: without the `SeqCst` Dekker fences, C11 weak memory allows
+/// `try_purge` to clear `arena_expire` while missing `slices_purge`, and
+/// `schedule_purge` to observe the stale pre-clear `arena_expire`, stranding the bit.
+#[test]
+#[should_panic(expected = "stranded purge bit")]
+fn broken_schedule_purge_vs_try_purge_without_seqcst_strands_bits() {
+    run_schedule_purge_vs_try_purge_dekker_model(false);
+}
+
+fn run_try_purge_arenas_vs_schedule_and_delay_model(fixed_protocol: bool) {
+    const LONG_DELAY: i64 = 60_000;
+    const NOW_MS: i64 = 100;
+    const THROTTLED: PurgeExpire = PurgeExpire::At(NOW_MS + LONG_DELAY / 10);
+
+    struct State {
+        purge_delay_ms: LoomAtomicI64,
+        slices_purge: LoomAtomicUsize,
+        arena_expire: LoomAtomicPurgeExpire,
+        subproc_expire: LoomAtomicPurgeExpire,
+    }
+
+    // 3-thread model: bound preemptions by default so plain `cargo test`
+    // (without `LOOM_MAX_PREEMPTIONS`) matches `scripts/check-concurrency-models.sh`
+    // while still honoring an explicit `LOOM_MAX_PREEMPTIONS` override.
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound.get_or_insert(3);
+    builder.check(move || {
+        // Initial state: arena 0 is due (`At(NOW_MS)`), its previous slices were
+        // already re-allocated (`slices_purge == 0`), and `subproc_expire == At(NOW_MS)`.
+        let state = LoomArc::new(State {
+            purge_delay_ms: LoomAtomicI64::new(LONG_DELAY),
+            slices_purge: LoomAtomicUsize::new(0),
+            arena_expire: LoomAtomicPurgeExpire::new(PurgeExpire::At(NOW_MS)),
+            subproc_expire: LoomAtomicPurgeExpire::new(PurgeExpire::At(NOW_MS)),
+        });
+
+        // Thread 1: `Subproc::try_purge_arenas(Scheduled, Partial)` starts under
+        // `LONG_DELAY` when `arenas_expire == At(NOW_MS)` is due.
+        let purger = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                let delay_ms = state.purge_delay_ms.load(LoomOrdering::Relaxed);
+                let immediate_drain = delay_ms == 0;
+                if fixed_protocol {
+                    let _ = state.subproc_expire.take();
+                    loom_fence(LoomOrdering::SeqCst);
+                } else if !immediate_drain {
+                    state
+                        .subproc_expire
+                        .store_raw(THROTTLED, LoomOrdering::Release);
+                } else {
+                    state
+                        .subproc_expire
+                        .store_raw(PurgeExpire::Unscheduled, LoomOrdering::Release);
+                }
+
+                // Scan arena 0 (`ArenaRef::try_purge`).
+                let mut min_pending = PurgeExpire::Unscheduled;
+                let mut any_purged = false;
+                let exp = state.arena_expire.load(LoomOrdering::Acquire);
+                if exp != PurgeExpire::Unscheduled {
+                    if !immediate_drain && exp.is_pending_at(NOW_MS) {
+                        min_pending = exp;
+                    } else {
+                        let _ = state.arena_expire.take();
+                        loom_fence(LoomOrdering::SeqCst);
+                        if state.slices_purge.load(LoomOrdering::Relaxed) != 0
+                            && state.slices_purge.swap(0, LoomOrdering::AcqRel) != 0
+                        {
+                            any_purged = true;
+                        }
+                    }
+                }
+
+                if fixed_protocol {
+                    if min_pending != PurgeExpire::Unscheduled {
+                        let throttle = PurgeExpire::schedule(Some(NOW_MS), (delay_ms / 10).max(1));
+                        let rearm = min_pending.max_scheduled(throttle);
+                        if state.subproc_expire.arm(rearm) {
+                            loom_fence(LoomOrdering::SeqCst);
+                            if state.purge_delay_ms.load(LoomOrdering::Relaxed) != delay_ms {
+                                loom_on_delay_changed(
+                                    &state.purge_delay_ms,
+                                    &state.arena_expire,
+                                    &state.subproc_expire,
+                                    NOW_MS,
+                                    true,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                } else if !immediate_drain && min_pending == PurgeExpire::Unscheduled && !any_purged
+                {
+                    // Broken post-scan clear from before the fix.
+                    state
+                        .subproc_expire
+                        .store_raw(PurgeExpire::Unscheduled, LoomOrdering::Release);
+                }
+            })
+        };
+
+        // Thread 2: `ArenaRef::schedule_purge` frees a new slice into arena 0.
+        let scheduler = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                let delay_ms = state.purge_delay_ms.load(LoomOrdering::Relaxed);
+                if delay_ms == 0 {
+                    // Immediate purge drains synchronously; nothing queued.
+                    return;
+                }
+                let _ = state.slices_purge.fetch_or(1, LoomOrdering::AcqRel);
+                loom_fence(LoomOrdering::SeqCst);
+                if state.arena_expire.load(LoomOrdering::Acquire) == PurgeExpire::Unscheduled {
+                    let expire = PurgeExpire::schedule(Some(NOW_MS), delay_ms);
+                    if state.arena_expire.try_schedule(expire) {
+                        loom_fence(LoomOrdering::SeqCst);
+                        let armed = if fixed_protocol {
+                            state.subproc_expire.arm(expire)
+                        } else {
+                            state.subproc_expire.try_schedule(expire)
+                        };
+                        if armed {
+                            loom_fence(LoomOrdering::SeqCst);
+                        }
+                        if state.purge_delay_ms.load(LoomOrdering::Relaxed) != delay_ms {
+                            loom_on_delay_changed(
+                                &state.purge_delay_ms,
+                                &state.arena_expire,
+                                &state.subproc_expire,
+                                NOW_MS,
+                                true,
+                                fixed_protocol,
+                            );
+                        }
+                    }
+                }
+            })
+        };
+
+        // Thread 3: `Config::set_purge_delay_ms(0)` switches to immediate purging.
+        let setter = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                state.purge_delay_ms.store(0, LoomOrdering::Relaxed);
+                loom_on_delay_changed(
+                    &state.purge_delay_ms,
+                    &state.arena_expire,
+                    &state.subproc_expire,
+                    NOW_MS,
+                    true,
+                    fixed_protocol,
+                );
+            })
+        };
+
+        purger.join().expect("purger thread failed");
+        scheduler.join().expect("scheduler thread failed");
+        setter.join().expect("setter thread failed");
+
+        if state.slices_purge.load(LoomOrdering::Acquire) != 0 {
+            assert_eq!(
+                state.arena_expire.load(LoomOrdering::Acquire),
+                PurgeExpire::DUE_NOW,
+                "stranded arena deadline after concurrent purger + schedule + immediate switch"
+            );
+            assert_eq!(
+                state.subproc_expire.load(LoomOrdering::Acquire),
+                PurgeExpire::DUE_NOW,
+                "stranded arena: subproc_expire wiped or stale while arena still has queued slices"
+            );
+        }
+    });
+}
+
+/// Covers the 3-way race between `Subproc::try_purge_arenas`,
+/// `ArenaRef::schedule_purge`, and `Config::set_purge_delay_ms(0)`: pre-scan
+/// `take` + `SeqCst` handshake + monotonic `arm` never wipes `subproc_expire`
+/// or leaves a queued arena unreachable by `collect(false)`.
+#[test]
+fn try_purge_arenas_vs_schedule_and_delay_tighten_never_strands_arena() {
+    run_try_purge_arenas_vs_schedule_and_delay_model(true);
+}
+
+/// Negative witness: keeping `subproc_expire` non-zero during the scan and
+/// calling post-scan `clear()` wipes a concurrent `schedule_purge` / `DUE_NOW`
+/// tightening, stranding the arena behind `subproc_expire == Unscheduled`.
+#[test]
+#[should_panic(expected = "stranded arena")]
+fn broken_post_scan_clear_strands_scheduled_arena() {
+    run_try_purge_arenas_vs_schedule_and_delay_model(false);
+}
+
+fn run_clockless_try_purge_arenas_vs_schedule_model(fixed_protocol: bool) {
+    struct State {
+        slices_purge: LoomAtomicUsize,
+        arena_expire: LoomAtomicPurgeExpire,
+        subproc_expire: LoomAtomicPurgeExpire,
+    }
+
+    loom::model(move || {
+        // Clockless backend (`now_ms == None`): arena 0 has `DUE_NOW` from a
+        // prior `Delayed -> Immediate -> Delayed` toggle.
+        let state = LoomArc::new(State {
+            slices_purge: LoomAtomicUsize::new(0b01),
+            arena_expire: LoomAtomicPurgeExpire::new(PurgeExpire::DUE_NOW),
+            subproc_expire: LoomAtomicPurgeExpire::new(PurgeExpire::DUE_NOW),
+        });
+
+        // Thread 1: `try_purge_arenas` drains `DUE_NOW` under `DelayedMs` with `now_ms == None`.
+        let purger = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                if fixed_protocol {
+                    let _ = state.subproc_expire.take();
+                    loom_fence(LoomOrdering::SeqCst);
+                }
+
+                let mut min_pending = PurgeExpire::Unscheduled;
+                let exp = state.arena_expire.load(LoomOrdering::Acquire);
+                if exp != PurgeExpire::Unscheduled {
+                    if exp.is_pending_at(0) {
+                        min_pending = exp;
+                    } else {
+                        let _ = state.arena_expire.take();
+                        loom_fence(LoomOrdering::SeqCst);
+                        let _ = state.slices_purge.swap(0, LoomOrdering::AcqRel);
+                    }
+                }
+
+                if fixed_protocol {
+                    let _ = state.subproc_expire.arm(min_pending);
+                } else if min_pending == PurgeExpire::Unscheduled {
+                    // Broken post-scan clear on `now_ms.is_none()`.
+                    state
+                        .subproc_expire
+                        .store_raw(PurgeExpire::Unscheduled, LoomOrdering::Release);
+                }
+            })
+        };
+
+        // Thread 2: concurrent clockless `schedule_purge` queues bit 1 with `Deferred`.
+        let scheduler = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                let _ = state.slices_purge.fetch_or(0b10, LoomOrdering::AcqRel);
+                loom_fence(LoomOrdering::SeqCst);
+                if state.arena_expire.load(LoomOrdering::Acquire) == PurgeExpire::Unscheduled
+                    && state.arena_expire.try_schedule(PurgeExpire::Deferred)
+                {
+                    loom_fence(LoomOrdering::SeqCst);
+                    let _ = state.subproc_expire.arm(PurgeExpire::Deferred);
+                }
+            })
+        };
+
+        purger.join().expect("purger thread failed");
+        scheduler.join().expect("scheduler thread failed");
+
+        // Follow-up `Config::set_purge_delay_ms(0)` -> `on_purge_delay_changed()`.
+        let any_tightened = state.arena_expire.try_tighten(PurgeExpire::DUE_NOW);
+        if fixed_protocol && any_tightened {
+            let _ = state.subproc_expire.arm(PurgeExpire::DUE_NOW);
+        } else {
+            let _ = state.subproc_expire.try_tighten(PurgeExpire::DUE_NOW);
+        }
+
+        if (state.slices_purge.load(LoomOrdering::Acquire) & 0b10) != 0 {
+            assert_eq!(
+                state.arena_expire.load(LoomOrdering::Acquire),
+                PurgeExpire::DUE_NOW,
+                "stranded clockless arena: arena_expire not tightened to DUE_NOW"
+            );
+            assert_eq!(
+                state.subproc_expire.load(LoomOrdering::Acquire),
+                PurgeExpire::DUE_NOW,
+                "stranded clockless arena: subproc_expire wiped to Unscheduled"
+            );
+        }
+    });
+}
+
+/// Covers clockless `DUE_NOW` draining racing with a concurrent `Deferred`
+/// schedule and subsequent `set_purge_delay_ms(0)`: the deferred slice is never
+/// hidden behind `subproc_expire == Unscheduled`.
+#[test]
+fn clockless_try_purge_arenas_vs_schedule_never_strands_deferred_arena() {
+    run_clockless_try_purge_arenas_vs_schedule_model(true);
+}
+
+/// Negative witness: clearing `subproc_expire` after a clockless pass drops a
+/// concurrent `Deferred` schedule on `subproc_expire`, leaving it unreachable
+/// after `set_purge_delay_ms(0)`.
+#[test]
+#[should_panic(expected = "stranded clockless arena")]
+fn broken_clockless_post_scan_clear_strands_deferred_arena() {
+    run_clockless_try_purge_arenas_vs_schedule_model(false);
+}
+
+fn run_try_purge_arenas_rearm_vs_delay_tighten_model(use_seqcst_fence: bool) {
+    const LONG_DELAY: i64 = 60_000;
+    const SHORT_DELAY: i64 = 1;
+    const NOW_MS: i64 = 100;
+
+    struct State {
+        purge_delay_ms: LoomAtomicI64,
+        arena_expire: LoomAtomicPurgeExpire,
+        subproc_expire: LoomAtomicPurgeExpire,
+    }
+
+    for all_visited in [true, false] {
+        loom::model(move || {
+            let state = LoomArc::new(State {
+                purge_delay_ms: LoomAtomicI64::new(LONG_DELAY),
+                arena_expire: LoomAtomicPurgeExpire::new(PurgeExpire::schedule(
+                    Some(NOW_MS),
+                    LONG_DELAY,
+                )),
+                subproc_expire: LoomAtomicPurgeExpire::new(PurgeExpire::At(NOW_MS)),
+            });
+
+            // Thread 1: `try_purge_arenas` clears `subproc_expire`, observes a pending
+            // arena (or stops early on `purge_budget`), and re-arms `subproc_expire`.
+            let purger = {
+                let state = LoomArc::clone(&state);
+                thread::spawn(move || {
+                    let delay_ms = state.purge_delay_ms.load(LoomOrdering::Relaxed);
+                    let _ = state.subproc_expire.take();
+                    loom_fence(LoomOrdering::SeqCst);
+
+                    let throttle = PurgeExpire::schedule(Some(NOW_MS), (delay_ms / 10).max(1));
+                    let rearm = if all_visited {
+                        state
+                            .arena_expire
+                            .load(LoomOrdering::Acquire)
+                            .max_scheduled(throttle)
+                    } else {
+                        throttle
+                    };
+
+                    if state.subproc_expire.arm(rearm) {
+                        if use_seqcst_fence {
+                            loom_fence(LoomOrdering::SeqCst);
+                        }
+                        if state.purge_delay_ms.load(LoomOrdering::Relaxed) != delay_ms {
+                            loom_on_delay_changed(
+                                &state.purge_delay_ms,
+                                &state.arena_expire,
+                                &state.subproc_expire,
+                                NOW_MS,
+                                use_seqcst_fence,
+                                true,
+                            );
+                        }
+                    }
+                })
+            };
+
+            // Thread 2: `Config::set_purge_delay_ms(SHORT_DELAY)` tightens deadlines.
+            let setter = {
+                let state = LoomArc::clone(&state);
+                thread::spawn(move || {
+                    state
+                        .purge_delay_ms
+                        .store(SHORT_DELAY, LoomOrdering::Relaxed);
+                    loom_on_delay_changed(
+                        &state.purge_delay_ms,
+                        &state.arena_expire,
+                        &state.subproc_expire,
+                        NOW_MS,
+                        use_seqcst_fence,
+                        true,
+                    );
+                })
+            };
+
+            purger.join().expect("purger thread failed");
+            setter.join().expect("setter thread failed");
+
+            let expected = PurgeExpire::schedule(Some(NOW_MS), SHORT_DELAY);
+            assert_eq!(
+                state.arena_expire.load(LoomOrdering::Acquire),
+                expected,
+                "stale arena deadline after concurrent re-arm + set_purge_delay_ms"
+            );
+            assert_eq!(
+                state.subproc_expire.load(LoomOrdering::Acquire),
+                expected,
+                "stale subproc deadline after concurrent re-arm + set_purge_delay_ms (all_visited={all_visited})"
+            );
+        });
+    }
+}
+
+/// Covers `try_purge_arenas` re-arming `subproc_expire` (both from `min_pending`
+/// and from a budget-capped throttle) racing with `Config::set_purge_delay_ms`:
+/// the post-rearm `SeqCst` handshake guarantees neither arena nor subprocess
+/// retains a stale long deadline.
+#[test]
+fn try_purge_arenas_rearm_and_delay_tighten_never_leave_stale_deadline() {
+    run_try_purge_arenas_rearm_vs_delay_tighten_model(true);
+}
+
+/// Negative witness: omitting the post-rearm `SeqCst` handshake allows a stale
+/// throttle deadline written by `try_purge_arenas` to survive `set_purge_delay_ms`.
+#[test]
+#[should_panic(expected = "stale subproc deadline")]
+fn broken_try_purge_arenas_rearm_without_seqcst_leaves_stale_deadline() {
+    run_try_purge_arenas_rearm_vs_delay_tighten_model(false);
+}
+
+const THP_MODEL_THRESHOLD: usize = 32;
+
+/// Loom mirror of `Subproc::thp_pages_added`, `thp_pages_removed`, and
+/// `on_thp_enabled` (`src/allocator/arena.rs`).
+struct ThpModelState {
+    arena_page_bytes: LoomAtomicUsize,
+    allow_thp: LoomAtomicBool,
+    thp_armed: LoomAtomicBool,
+}
+
+impl ThpModelState {
+    fn new() -> Self {
+        Self {
+            arena_page_bytes: LoomAtomicUsize::new(0),
+            allow_thp: LoomAtomicBool::new(false),
+            thp_armed: LoomAtomicBool::new(false),
+        }
+    }
+
+    fn pages_added(&self, bytes: usize) {
+        if self.thp_armed.load(LoomOrdering::Relaxed) {
+            return;
+        }
+        let prev = self
+            .arena_page_bytes
+            .fetch_add(bytes, LoomOrdering::Relaxed);
+        if prev + bytes < THP_MODEL_THRESHOLD {
+            return;
+        }
+        if prev < THP_MODEL_THRESHOLD {
+            loom_fence(LoomOrdering::SeqCst);
+        }
+        if !self.allow_thp.load(LoomOrdering::Relaxed) {
+            return;
+        }
+        let _ = self.thp_armed.swap(true, LoomOrdering::AcqRel);
+    }
+
+    fn pages_removed(&self, bytes: usize) {
+        if !self.thp_armed.load(LoomOrdering::Relaxed) {
+            self.arena_page_bytes
+                .fetch_sub(bytes, LoomOrdering::Relaxed);
+        }
+    }
+
+    fn on_thp_enabled(&self) {
+        if !self.thp_armed.load(LoomOrdering::Relaxed) {
+            loom_fence(LoomOrdering::SeqCst);
+            if self.allow_thp.load(LoomOrdering::Relaxed)
+                && self.arena_page_bytes.load(LoomOrdering::Relaxed) >= THP_MODEL_THRESHOLD
+            {
+                let _ = self.thp_armed.swap(true, LoomOrdering::AcqRel);
+            }
+        }
+    }
+}
+
 /// Covers `Subproc::thp_pages_added` (using `Relaxed` `fetch_add` and emitting a
 /// `SeqCst` fence only on the `prev < THRESHOLD <= prev + bytes` crossing)
 /// racing against `Config::set_allow_thp(true)` -> `on_thp_enabled()` and steady-state
@@ -998,41 +1606,8 @@ fn broken_purge_delay_tighten_without_seqcst_fence_leaves_stale_deadline() {
 /// remain at or above `THRESHOLD`, `thp_armed` is guaranteed to latch.
 #[test]
 fn thp_threshold_crossing_fences_only_on_crossing_and_never_misses_arm() {
-    const THRESHOLD: usize = 32;
-
-    struct State {
-        arena_page_bytes: LoomAtomicUsize,
-        allow_thp: LoomAtomicBool,
-        options_lock: LoomAtomicUsize,
-        thp_armed: LoomAtomicBool,
-    }
-
-    fn thp_pages_added(state: &State, bytes: usize) {
-        if state.thp_armed.load(LoomOrdering::Relaxed) {
-            return;
-        }
-        let prev = state
-            .arena_page_bytes
-            .fetch_add(bytes, LoomOrdering::Relaxed);
-        if prev + bytes < THRESHOLD {
-            return;
-        }
-        if prev < THRESHOLD {
-            loom_fence(LoomOrdering::SeqCst);
-        }
-        if !state.allow_thp.load(LoomOrdering::Relaxed) {
-            return;
-        }
-        let _ = state.thp_armed.swap(true, LoomOrdering::AcqRel);
-    }
-
     loom::model(|| {
-        let state = LoomArc::new(State {
-            arena_page_bytes: LoomAtomicUsize::new(0),
-            allow_thp: LoomAtomicBool::new(false),
-            options_lock: LoomAtomicUsize::new(0),
-            thp_armed: LoomAtomicBool::new(false),
-        });
+        let state = LoomArc::new(ThpModelState::new());
 
         // Thread 1 crosses the threshold (`0 -> THRESHOLD`), executing the single
         // crossing `SeqCst` fence, then allocates another page above the threshold
@@ -1040,8 +1615,8 @@ fn thp_threshold_crossing_fences_only_on_crossing_and_never_misses_arm() {
         let crossed_and_steady = {
             let state = LoomArc::clone(&state);
             thread::spawn(move || {
-                thp_pages_added(&state, THRESHOLD);
-                thp_pages_added(&state, 8);
+                state.pages_added(THP_MODEL_THRESHOLD);
+                state.pages_added(8);
             })
         };
 
@@ -1049,18 +1624,11 @@ fn thp_threshold_crossing_fences_only_on_crossing_and_never_misses_arm() {
         let enabler = {
             let state = LoomArc::clone(&state);
             thread::spawn(move || {
-                assert_eq!(state.options_lock.swap(1, LoomOrdering::Acquire), 0);
+                let options_lock = LoomAtomicUsize::new(0);
+                assert_eq!(options_lock.swap(1, LoomOrdering::Acquire), 0);
                 state.allow_thp.store(true, LoomOrdering::Relaxed);
-                state.options_lock.store(0, LoomOrdering::Release);
-
-                if !state.thp_armed.load(LoomOrdering::Relaxed) {
-                    loom_fence(LoomOrdering::SeqCst);
-                    if state.allow_thp.load(LoomOrdering::Relaxed)
-                        && state.arena_page_bytes.load(LoomOrdering::Relaxed) >= THRESHOLD
-                    {
-                        let _ = state.thp_armed.swap(true, LoomOrdering::AcqRel);
-                    }
-                }
+                options_lock.store(0, LoomOrdering::Release);
+                state.on_thp_enabled();
             })
         };
 
@@ -1079,60 +1647,21 @@ fn thp_threshold_crossing_fences_only_on_crossing_and_never_misses_arm() {
 /// a fresh crossing fence) against concurrent `on_thp_enabled()`.
 #[test]
 fn thp_remove_churn_above_and_across_threshold_never_misses_arm() {
-    const THRESHOLD: usize = 32;
-
-    struct State {
-        arena_page_bytes: LoomAtomicUsize,
-        allow_thp: LoomAtomicBool,
-        thp_armed: LoomAtomicBool,
-    }
-
-    fn thp_pages_added(state: &State, bytes: usize) {
-        if state.thp_armed.load(LoomOrdering::Relaxed) {
-            return;
-        }
-        let prev = state
-            .arena_page_bytes
-            .fetch_add(bytes, LoomOrdering::Relaxed);
-        if prev + bytes < THRESHOLD {
-            return;
-        }
-        if prev < THRESHOLD {
-            loom_fence(LoomOrdering::SeqCst);
-        }
-        if !state.allow_thp.load(LoomOrdering::Relaxed) {
-            return;
-        }
-        let _ = state.thp_armed.swap(true, LoomOrdering::AcqRel);
-    }
-
-    fn thp_pages_removed(state: &State, bytes: usize) {
-        if !state.thp_armed.load(LoomOrdering::Relaxed) {
-            state
-                .arena_page_bytes
-                .fetch_sub(bytes, LoomOrdering::Relaxed);
-        }
-    }
-
     for dip_below in [false, true] {
         loom::model(move || {
-            let state = LoomArc::new(State {
-                arena_page_bytes: LoomAtomicUsize::new(0),
-                allow_thp: LoomAtomicBool::new(false),
-                thp_armed: LoomAtomicBool::new(false),
-            });
+            let state = LoomArc::new(ThpModelState::new());
 
             let churn = {
                 let state = LoomArc::clone(&state);
                 thread::spawn(move || {
                     if dip_below {
-                        thp_pages_added(&state, THRESHOLD);
-                        thp_pages_removed(&state, THRESHOLD);
-                        thp_pages_added(&state, THRESHOLD);
+                        state.pages_added(THP_MODEL_THRESHOLD);
+                        state.pages_removed(THP_MODEL_THRESHOLD);
+                        state.pages_added(THP_MODEL_THRESHOLD);
                     } else {
-                        thp_pages_added(&state, THRESHOLD);
-                        thp_pages_added(&state, THRESHOLD);
-                        thp_pages_removed(&state, THRESHOLD);
+                        state.pages_added(THP_MODEL_THRESHOLD);
+                        state.pages_added(THP_MODEL_THRESHOLD);
+                        state.pages_removed(THP_MODEL_THRESHOLD);
                     }
                 })
             };
@@ -1141,14 +1670,7 @@ fn thp_remove_churn_above_and_across_threshold_never_misses_arm() {
                 let state = LoomArc::clone(&state);
                 thread::spawn(move || {
                     state.allow_thp.store(true, LoomOrdering::Release);
-                    if !state.thp_armed.load(LoomOrdering::Relaxed) {
-                        loom_fence(LoomOrdering::SeqCst);
-                        if state.allow_thp.load(LoomOrdering::Relaxed)
-                            && state.arena_page_bytes.load(LoomOrdering::Relaxed) >= THRESHOLD
-                        {
-                            let _ = state.thp_armed.swap(true, LoomOrdering::AcqRel);
-                        }
-                    }
+                    state.on_thp_enabled();
                 })
             };
 

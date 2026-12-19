@@ -42,16 +42,24 @@ struct MessageThrottle {
 }
 
 impl MessageThrottle {
-    const fn new(limit: usize) -> Self {
+    const fn decode_limit(raw_limit: i64) -> usize {
+        if raw_limit < 0 {
+            usize::MAX
+        } else {
+            raw_limit as usize
+        }
+    }
+
+    const fn new(raw_limit: i64) -> Self {
         Self {
-            limit: AtomicUsize::new(limit),
+            limit: AtomicUsize::new(Self::decode_limit(raw_limit)),
             count: AtomicUsize::new(0),
         }
     }
 
     fn configure(&self, raw_limit: i64) {
-        let limit = usize::try_from(raw_limit).unwrap_or(usize::MAX);
-        self.limit.store(limit, Ordering::Release);
+        self.limit
+            .store(Self::decode_limit(raw_limit), Ordering::Release);
     }
 
     /// Always show when verbose; otherwise only when `show_errors` is enabled
@@ -72,8 +80,10 @@ impl MessageThrottle {
     }
 }
 
-static ERROR_THROTTLE: MessageThrottle = MessageThrottle::new(32);
-static WARNING_THROTTLE: MessageThrottle = MessageThrottle::new(32);
+static ERROR_THROTTLE: MessageThrottle =
+    MessageThrottle::new(storage::option_spec(OptionId::MaxErrors).default);
+static WARNING_THROTTLE: MessageThrottle =
+    MessageThrottle::new(storage::option_spec(OptionId::MaxWarnings).default);
 
 fn out_buf(msg: &[u8]) {
     let mut n = msg.len();
@@ -234,7 +244,7 @@ pub(crate) fn print() {
         None,
         format_args!("mem tracking: {}\n", crate::internal::TRACK_ENABLED),
     );
-    if crate::internal::GUARDED_MODE && OptionId::GuardedSampleRate.get() > 0 {
+    if super::guarded_sampling_enabled() {
         write_fmt(None, format_args!("guarded build: enabled\n"));
     } else {
         write_fmt(None, format_args!("guarded build: disabled\n"));

@@ -55,15 +55,28 @@ impl ArenaRef {
         // clock read and the compare-and-swap: as if the swap had run, and
         // failed, at this load.
         let _ = self.slices_purge().set_range(slice_index, slice_count);
+        // Order `slices_purge` publication (both word and chunkmap bits) before
+        // checking `arena_expire`, paired with `try_purge`'s `clear` + `SeqCst`
+        // fence before draining `slices_purge`.
+        core::sync::atomic::fence(Ordering::SeqCst);
         let arena_expire = self.purge_expire_cell();
         if arena_expire.load(Ordering::Acquire) == PurgeExpire::Unscheduled {
             let expire = PurgeExpire::schedule(crate::pal::clock_now_ms(), delay_ms);
             if arena_expire.try_schedule(expire) {
-                let subproc = self.subproc();
-                let _ = subproc.purge_expire_cell().try_schedule(expire);
-                // Order the newly published deadlines before re-reading `PurgeDelay`
-                // against a concurrent `Config::set_purge_delay_ms` -> `on_purge_delay_changed()`.
+                // Order `arena_expire` publication before checking/arming
+                // `subproc.purge_expire`, paired with `try_purge_arenas`'s
+                // pre-scan `clear` + `SeqCst` fence.
                 core::sync::atomic::fence(Ordering::SeqCst);
+                let subproc = self.subproc();
+                let armed_subproc = subproc.purge_expire_cell().arm(expire);
+                // If `subproc.purge_expire` was written, order that store too
+                // before re-reading `PurgeDelay` against a concurrent
+                // `Config::set_purge_delay_ms` -> `on_purge_delay_changed()`.
+                // Otherwise the fence above already orders `arena_expire`
+                // before the `purge_delay()` load below.
+                if armed_subproc {
+                    core::sync::atomic::fence(Ordering::SeqCst);
+                }
                 if purge_delay() != PurgeDelay::DelayedMs(delay_ms) {
                     on_purge_delay_changed();
                 }
@@ -260,7 +273,7 @@ enum PurgeOutcome {
     /// Arena is pinned, unscheduled, or had no slices to purge.
     Idle,
     /// Arena has a scheduled purge whose expiration has not elapsed yet.
-    Pending,
+    Pending(PurgeExpire),
     /// At least one scheduled range was claimed and purged (decommitted, or only
     /// reset when `purge_decommits` is off).
     Purged,
@@ -295,11 +308,15 @@ impl ArenaRef {
                 return PurgeOutcome::Idle;
             }
             if !ignore_deadline && expire.is_pending_at(now) {
-                return PurgeOutcome::Pending;
+                return PurgeOutcome::Pending(expire);
             }
         }
 
-        self.purge_expire_cell().clear(Ordering::Release);
+        let _ = self.purge_expire_cell().take();
+        // Order clearing `arena_expire` before scanning `slices_purge`
+        // (`chunkmap` + words), paired with `schedule_purge`'s `SeqCst` fence
+        // between `slices_purge.set_range` and `arena_expire.load`.
+        core::sync::atomic::fence(Ordering::SeqCst);
         let mut any_purged = false;
         let minslices = if mode == PurgeMode::Force {
             1
@@ -357,8 +374,10 @@ impl Subproc {
         // Common steady-state fast exit (`LocalClass::abandon`, `free_detached`,
         // `CollectMode::Normal`): when nothing is scheduled, skip `is_preloading()`,
         // option lookup, and clock reads in a single relaxed load.
-        let mut arenas_expire = self.purge_expire_cell().load(Ordering::Relaxed);
-        if !force && !visit_all && arenas_expire == PurgeExpire::Unscheduled {
+        if !force
+            && !visit_all
+            && self.purge_expire_cell().load(Ordering::Relaxed) == PurgeExpire::Unscheduled
+        {
             return;
         }
         if is_preloading() {
@@ -374,25 +393,26 @@ impl Subproc {
         // `schedule_purge`, so nothing remains once `Unscheduled`. Under
         // `DelayedMs` on a partial pass, `Deferred` waits for a forced
         // collection (or switching to `Immediate`) without reading the clock.
-        arenas_expire = self.purge_expire_cell().load(Ordering::Acquire);
-        if !force
-            && ((immediate_drain && arenas_expire == PurgeExpire::Unscheduled)
-                || (!immediate_drain
-                    && !visit_all
-                    && matches!(
-                        arenas_expire,
-                        PurgeExpire::Unscheduled | PurgeExpire::Deferred
-                    )))
+        let arenas_expire = self.purge_expire_cell().load(Ordering::Acquire);
+        if !force && immediate_drain && arenas_expire == PurgeExpire::Unscheduled {
+            return;
+        }
+        let check_partial_due = !force && !immediate_drain && !visit_all;
+        if check_partial_due
+            && matches!(
+                arenas_expire,
+                PurgeExpire::Unscheduled | PurgeExpire::Deferred
+            )
         {
             return;
         }
-        let now_ms = if immediate_drain {
+        let now_ms = if immediate_drain || (force && visit_all) {
             None
         } else {
             crate::pal::clock_now_ms()
         };
         let now = now_ms.unwrap_or(0);
-        if !force && !immediate_drain && !visit_all && !arenas_expire.is_due_at(now) {
+        if check_partial_due && !arenas_expire.is_due_at(now) {
             return;
         }
 
@@ -412,23 +432,16 @@ impl Subproc {
             return;
         };
 
-        // Under `Immediate`, clear `subproc.purge_expire` before loading
-        // `max_arena` and scanning arenas so a racing `schedule_purge` can
-        // re-arm it without being overwritten at the end of this pass; if this
-        // pass stops early on `purge_budget`, re-arm `DUE_NOW` below.
-        // Under `DelayedMs` with a monotonic clock, throttle passes to at most
-        // one per tenth of the delay (clockless backends never install a finite
-        // `At(...)` deadline because `clock_now()` stays `0`).
-        let mut throttled_subproc = false;
-        if immediate_drain {
-            self.purge_expire_cell().clear(Ordering::Release);
-        } else if let (Some(now_val), PurgeExpire::At(_)) = (now_ms, arenas_expire) {
-            self.purge_expire_cell().set_deadline(
-                PurgeExpire::schedule(Some(now_val), (delay_ms / 10).max(1)),
-                Ordering::Release,
-            );
-            throttled_subproc = true;
-        }
+        // Clear `subproc.purge_expire` before loading `max_arena` and scanning
+        // arenas on every path so a racing `schedule_purge` or
+        // `on_purge_delay_changed` can re-arm it without ever being overwritten
+        // by a post-scan `clear()`. Order this RMW before loading each arena's
+        // `purge_expire` (paired with `schedule_purge`'s and
+        // `on_purge_delay_changed`'s `SeqCst` fences between arena writes and
+        // `subproc.arm`). Other threads still fast-exit via `Unscheduled` or
+        // `PURGE_GUARD.is_locked()`.
+        let _ = self.purge_expire_cell().take();
+        core::sync::atomic::fence(Ordering::SeqCst);
 
         let max_arena = self.arena_count(Ordering::Acquire);
         if max_arena == 0 {
@@ -438,15 +451,15 @@ impl Subproc {
         let mut purge_budget = (max_arena / 4) + 1;
         let mut visited = 0usize;
         let mut all_visited = true;
-        let mut any_purged = false;
-        let mut any_pending = false;
+        let mut min_pending = PurgeExpire::Unscheduled;
         for arena in ArenaRingIter::for_subproc(self, max_arena, tseq) {
             visited += 1;
             match arena.try_purge(now, mode, immediate_drain) {
                 PurgeOutcome::Idle => {}
-                PurgeOutcome::Pending => any_pending = true,
+                PurgeOutcome::Pending(expire) => {
+                    min_pending = min_pending.min_scheduled(expire);
+                }
                 PurgeOutcome::Purged => {
-                    any_purged = true;
                     if !visit_all {
                         if purge_budget <= 1 {
                             all_visited = visited >= max_arena;
@@ -457,16 +470,32 @@ impl Subproc {
                 }
             }
         }
-        if immediate_drain {
-            if !all_visited || any_pending {
-                let _ = self.purge_expire_cell().try_schedule(PurgeExpire::DUE_NOW);
+
+        // Re-arm `subproc.purge_expire` monotonically via `arm` (never clearing
+        // post-scan). When all arenas were visited and none are pending, leave
+        // any concurrent schedule/tighten intact; when pending arenas remain,
+        // sleep until `max(min_pending, delay/10)` so we avoid wasted wakeups
+        // before the earliest deadline while still batching rapid expirations.
+        let throttle = || now_ms.map(|t| PurgeExpire::schedule(Some(t), (delay_ms / 10).max(1)));
+        let rearm = if immediate_drain {
+            if all_visited {
+                PurgeExpire::Unscheduled
+            } else {
+                PurgeExpire::DUE_NOW
             }
-        } else if all_visited
-            && !any_pending
-            && (!any_purged || now_ms.is_none() || arenas_expire == PurgeExpire::Deferred)
-        {
-            self.purge_expire_cell().clear(Ordering::Release);
-        } else if throttled_subproc {
+        } else if !all_visited {
+            if arenas_expire == PurgeExpire::DUE_NOW {
+                PurgeExpire::DUE_NOW
+            } else {
+                throttle().unwrap_or(arenas_expire)
+            }
+        } else if min_pending != PurgeExpire::Unscheduled {
+            throttle().map_or(min_pending, |t| min_pending.max_scheduled(t))
+        } else {
+            PurgeExpire::Unscheduled
+        };
+
+        if self.purge_expire_cell().arm(rearm) && rearm != PurgeExpire::DUE_NOW {
             core::sync::atomic::fence(Ordering::SeqCst);
             if purge_delay() != PurgeDelay::DelayedMs(delay_ms) {
                 on_purge_delay_changed();
@@ -493,10 +522,19 @@ pub(crate) fn on_purge_delay_changed() {
             PurgeExpire::Unscheduled | PurgeExpire::Deferred => return,
         },
     };
+    let mut any_tightened = false;
     for arena in ArenaRingIter::for_subproc(subproc, count, 0) {
-        let _ = arena.purge_expire_cell().try_tighten(target);
+        any_tightened |= arena.purge_expire_cell().try_tighten(target);
     }
-    let _ = subproc.purge_expire_cell().try_tighten(target);
+    if any_tightened {
+        // Order tightened arena deadlines before reading/arming
+        // `subproc.purge_expire`, paired with `try_purge_arenas`'s pre-scan
+        // `take()` + `SeqCst` fence before reading each arena's deadline.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let _ = subproc.purge_expire_cell().arm(target);
+    } else {
+        let _ = subproc.purge_expire_cell().try_tighten(target);
+    }
 }
 
 impl Tld {
@@ -516,22 +554,21 @@ mod tests {
     use crate::allocator::arena::Arena;
     use crate::allocator::options::{OptionId, OptionOverrides};
     use crate::allocator::scalar::AtomicPurgeExpire;
-    use crate::internal::bitmap::{BinnedBitmap, TestBinnedBitmap, TestBitmap};
+    use crate::internal::bitmap::{TestBinnedBitmap, TestBitmap};
 
     fn with_purge_fixture(test: impl FnOnce(ArenaRef)) {
         let mut free_storage = TestBinnedBitmap::<1>::zeroed();
         let mut committed_storage = TestBitmap::<1>::zeroed();
         let mut purge_storage = TestBitmap::<1>::zeroed();
+        let _ = free_storage.init(64);
+        let _ = committed_storage.init(64);
+        let _ = purge_storage.init(64);
         let free_ptr = free_storage.as_mut_ptr();
+        let committed_ptr = committed_storage.as_mut_ptr();
+        let purge_ptr = purge_storage.as_mut_ptr();
         // SAFETY: stack bitmaps and arena header stay live throughout `test`, and
         // `slices_committed` remains all clear so `purge_range` never touches OS memory.
         unsafe {
-            BinnedBitmap::init_in_place(free_ptr, 64);
-            let _ = committed_storage.init(64);
-            let _ = purge_storage.init(64);
-            let committed_ptr = committed_storage.as_mut_ptr();
-            let purge_ptr = purge_storage.as_mut_ptr();
-
             let mut arena = MaybeUninit::<Arena>::zeroed();
             let arena_raw = arena.as_mut_ptr();
             ptr::addr_of_mut!((*arena_raw).memid).write(MemId::None);
@@ -609,6 +646,10 @@ mod tests {
                 arena
                     .purge_expire_cell()
                     .try_schedule(PurgeExpire::At(10_000))
+            );
+            assert_eq!(
+                arena.try_purge(10, PurgeMode::Scheduled, false),
+                PurgeOutcome::Pending(PurgeExpire::At(10_000))
             );
             assert_eq!(
                 arena.try_purge(10, PurgeMode::Scheduled, true),

@@ -145,9 +145,6 @@ impl ThreadHeapPtr {
             let policy = options::thread_heap_policy();
             theap
                 .as_ref()
-                .set_allow_page_reclaim(policy.allow_page_reclaim());
-            theap
-                .as_ref()
                 .set_allow_page_abandon(policy.allow_page_abandon());
             theap
                 .as_ref()

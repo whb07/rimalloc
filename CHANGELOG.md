@@ -52,6 +52,12 @@ All notable changes to this repository should be recorded here.
 - Removed exclusive arenas, arena ids, the arena commit callback, block
   visiting, multiple subprocesses, and the statistics output callback from the
   core. None was reachable through the Rust or C API.
+- Removed C's `destroy_on_exit` values above 1, which skip the automatic exit
+  teardown so that the embedder can call `mi_process_done` itself; rimalloc has
+  no explicit teardown entry point, so they could only switch teardown off.
+  `RIMALLOC_DESTROY_ON_EXIT` takes `0` or `1`; any other value is invalid
+  (a warning under `show_errors` or `verbose`) and keeps `0` (see
+  `UPSTREAM_DIFF.md`).
 
 ### Fixed
 

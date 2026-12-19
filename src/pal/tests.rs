@@ -460,31 +460,43 @@ fn decommit_failure_returns_err() {
     any(target_os = "linux", target_os = "macos", target_os = "freebsd")
 ))]
 #[test]
-fn getenv_truncates_a_value_longer_than_the_buffer() {
+fn getenv_reports_too_long_present_and_missing() {
     const MARKER: &str = "RIMALLOC_TEST_GETENV_CHILD";
     const NAME: &str = "RIMALLOC_TEST_LONG_ENV";
+    const EMPTY: &str = "RIMALLOC_TEST_EMPTY_ENV";
     if std::env::var_os(MARKER).is_none() {
         let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .env(MARKER, "1")
             .env(NAME, "x".repeat(100))
+            .env(EMPTY, "")
+            .env_remove("RIMALLOC_TEST_UNSET_ENV")
             .args([
                 "--exact",
-                "pal::tests::getenv_truncates_a_value_longer_than_the_buffer",
+                "pal::tests::getenv_reports_too_long_present_and_missing",
             ])
             .status()
             .expect("spawn test child");
         assert!(status.success(), "getenv child failed: {status}");
         return;
     }
-    let mut buf = [0u8; 65];
-    let len = super::getenv(c"rimalloc_test_long_env", &mut buf).expect("variable is set");
-    assert_eq!(len, 64);
-    assert!(buf[..len].iter().all(|&b| b == b'x'));
+    let mut small = [0u8; 65];
+    assert_eq!(
+        super::getenv(c"rimalloc_test_long_env", &mut small),
+        Err(())
+    );
+    assert_eq!(
+        super::getenv(c"rimalloc_test_empty_env", &mut small),
+        Ok(Some(0))
+    );
 
-    let mut fits = [0u8; 101];
+    let mut fits = [0u8; 100];
     assert_eq!(
         super::getenv(c"RIMALLOC_TEST_LONG_ENV", &mut fits),
-        Some(100)
+        Ok(Some(100))
     );
-    assert_eq!(super::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut fits), None);
+    assert!(fits.iter().all(|&b| b == b'x'));
+    assert_eq!(
+        super::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut fits),
+        Ok(None)
+    );
 }

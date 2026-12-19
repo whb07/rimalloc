@@ -306,26 +306,66 @@ impl PageReclaimLimit {
     }
 }
 
-/// Number of full pages retained on a thread-heap normal queue (`-1..=32`).
+/// Decoded full-page retention policy derived from `page_full_retain`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FullPagePolicy {
+    /// Keep all full pages on the owner's full queue without abandoning (`-1`).
+    KeepAll,
+    /// Retain up to `n` full pages in the normal queue before moving them to
+    /// the full queue / abandoning (`0..=32`).
+    AbandonAfter(u8),
+}
+
+impl FullPagePolicy {
+    pub(crate) const ABANDON_IMMEDIATELY: Self = Self::AbandonAfter(0);
+
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: i64) -> Self {
+        if raw < 0 {
+            Self::KeepAll
+        } else if raw > 32 {
+            Self::AbandonAfter(32)
+        } else {
+            Self::AbandonAfter(raw as u8)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn allows_abandon(self) -> bool {
+        !matches!(self, Self::KeepAll)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn for_thread_pool(self) -> Self {
+        match self {
+            Self::KeepAll => Self::KeepAll,
+            Self::AbandonAfter(n) => Self::AbandonAfter(n / 4),
+        }
+    }
+}
+
+/// Stored 8-byte representation of [`FullPagePolicy`] inside `ThreadHeap`.
 ///
-/// Stored directly in `ThreadHeap` with the same 8-byte `i64` representation to
-/// preserve cache-line layout while keeping sentinel interpretation centralized.
+/// Keeps `ThreadHeap`'s cache-line layout and `PAGES_FREE_DIRECT_OFFSET == 0xf8`
+/// intact while confining the `-1` sentinel encoding to this wrapper.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct PageFullRetain(i64);
 
 impl PageFullRetain {
-    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const NONE: Self = Self::from_policy(FullPagePolicy::ABANDON_IMMEDIATELY);
 
     #[inline(always)]
-    pub(crate) const fn new(value: i64) -> Self {
-        Self(value)
+    pub(crate) const fn from_policy(policy: FullPagePolicy) -> Self {
+        match policy {
+            FullPagePolicy::KeepAll => Self(-1),
+            FullPagePolicy::AbandonAfter(n) => Self(n as i64),
+        }
     }
 
-    #[cfg(test)]
     #[inline(always)]
-    pub(crate) const fn get(self) -> i64 {
-        self.0
+    pub(crate) const fn policy(self) -> FullPagePolicy {
+        FullPagePolicy::from_raw(self.0)
     }
 
     #[inline(always)]
@@ -335,7 +375,7 @@ impl PageFullRetain {
 
     #[inline(always)]
     pub(crate) const fn for_thread_pool(self) -> Self {
-        if self.0 > 0 { Self(self.0 / 4) } else { self }
+        Self::from_policy(self.policy().for_thread_pool())
     }
 }
 
@@ -435,7 +475,7 @@ pub(crate) enum ThpPolicy {
     /// Transparent huge pages allowed (any nonzero value other than `2`).
     On,
     /// Allowed, and purges are no smaller than a huge page (`2`).
-    OnWithThpSizedPurge,
+    OnWithHugePagePurge,
 }
 
 impl ThpPolicy {
@@ -443,7 +483,7 @@ impl ThpPolicy {
     pub(crate) const fn from_raw(value: i64) -> Self {
         match value {
             0 => Self::Off,
-            2 => Self::OnWithThpSizedPurge,
+            2 => Self::OnWithHugePagePurge,
             _ => Self::On,
         }
     }
@@ -451,43 +491,6 @@ impl ThpPolicy {
     #[inline(always)]
     pub(crate) const fn is_enabled(self) -> bool {
         !matches!(self, Self::Off)
-    }
-}
-
-/// Process-exit teardown (`destroy_on_exit`).
-#[cfg(any(test, rimalloc_os_process))]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum DestroyOnExit {
-    /// Keep heaps alive at exit (`0`).
-    No,
-    /// Destroy every heap at exit (`1`, and negative values).
-    Yes,
-    /// Destroy heaps, but only when teardown is called explicitly: the
-    /// automatic exit hook does nothing (`> 1`).
-    YesWithoutAutoTeardown,
-}
-
-#[cfg(any(test, rimalloc_os_process))]
-impl DestroyOnExit {
-    #[inline(always)]
-    pub(crate) const fn from_raw(value: i64) -> Self {
-        if value == 0 {
-            Self::No
-        } else if value > 1 {
-            Self::YesWithoutAutoTeardown
-        } else {
-            Self::Yes
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn destroys_heaps(self) -> bool {
-        !matches!(self, Self::No)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn skips_auto_teardown(self) -> bool {
-        matches!(self, Self::YesWithoutAutoTeardown)
     }
 }
 
@@ -793,8 +796,8 @@ impl PageCapacity {
 pub(crate) enum NumaNode {
     /// Any NUMA node is acceptable.
     Any,
-    /// Specific NUMA node index.
-    Node(u32),
+    /// Specific NUMA node index (`0..u8::MAX`).
+    Node(u8),
 }
 
 impl NumaNode {

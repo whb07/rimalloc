@@ -101,7 +101,7 @@ def run_manifest(**fields: object) -> dict:
             "dirty": bool(capture(["git", "status", "--porcelain"])),
             "host": {"platform": platform.platform(), "logical_cpus": os.cpu_count(),
                      "affinity": sorted(os.sched_getaffinity(0)), "lscpu": capture(["lscpu"])},
-            "allocator_environment": {k: v for k, v in os.environ.items() if k.startswith(("MIMALLOC_", "MALLOC_"))
+            "allocator_environment": {k: v for k, v in os.environ.items() if k.startswith(("RIMALLOC_", "MIMALLOC_", "MALLOC_"))
                                       and not k.startswith("MIMALLOC_BENCH_")
                                       and k not in ("MIMALLOC_RUST_LIB", "MIMALLOC_C_LIB")},
             "caller_ld_preload_removed": os.environ.get("LD_PRELOAD")}
@@ -510,7 +510,7 @@ def compare(args: argparse.Namespace) -> int:
                         environment = without_preload()
                         worker["application_config"] = config
                     worker["environment"] = {k: v for k, v in environment.items()
-                                             if k.startswith("MIMALLOC_") or k == "CRITERION_HOME"}
+                                             if k.startswith(("RIMALLOC_", "MIMALLOC_")) or k == "CRITERION_HOME"}
                     manifest["workers"].append(worker)
                     write_json(path, manifest)
                     print(f"\nRound {repeat}/{args.repeats}: {scenario} / {allocator}", flush=True)

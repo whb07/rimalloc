@@ -423,28 +423,11 @@ fn thp_policy_decodes_option_values() {
     assert_eq!(ThpPolicy::from_raw(1), ThpPolicy::On);
     assert_eq!(ThpPolicy::from_raw(-1), ThpPolicy::On);
     assert_eq!(ThpPolicy::from_raw(3), ThpPolicy::On);
-    assert_eq!(ThpPolicy::from_raw(2), ThpPolicy::OnWithThpSizedPurge);
+    assert_eq!(ThpPolicy::from_raw(2), ThpPolicy::OnWithHugePagePurge);
 
     assert!(!ThpPolicy::Off.is_enabled());
     assert!(ThpPolicy::On.is_enabled());
-    assert!(ThpPolicy::OnWithThpSizedPurge.is_enabled());
-}
-
-#[test]
-fn destroy_on_exit_decodes_option_values() {
-    assert_eq!(DestroyOnExit::from_raw(0), DestroyOnExit::No);
-    assert_eq!(DestroyOnExit::from_raw(1), DestroyOnExit::Yes);
-    assert_eq!(DestroyOnExit::from_raw(-1), DestroyOnExit::Yes);
-    assert_eq!(
-        DestroyOnExit::from_raw(2),
-        DestroyOnExit::YesWithoutAutoTeardown
-    );
-
-    assert!(!DestroyOnExit::No.destroys_heaps());
-    assert!(DestroyOnExit::Yes.destroys_heaps());
-    assert!(DestroyOnExit::YesWithoutAutoTeardown.destroys_heaps());
-    assert!(!DestroyOnExit::Yes.skips_auto_teardown());
-    assert!(DestroyOnExit::YesWithoutAutoTeardown.skips_auto_teardown());
+    assert!(ThpPolicy::OnWithHugePagePurge.is_enabled());
 }
 
 #[test]

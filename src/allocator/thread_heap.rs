@@ -66,7 +66,6 @@ pub struct ThreadHeap {
     hnext: UnsafeCell<Link<ThreadHeap>>,
     hprev: UnsafeCell<Link<ThreadHeap>>,
     page_full_retain: Cell<PageFullRetain>,
-    allow_page_reclaim: Cell<bool>,
     allow_page_abandon: Cell<bool>,
     #[cfg(feature = "guarded")]
     guarded: UnsafeCell<GuardedSampler>,
@@ -131,7 +130,6 @@ pub(crate) struct StaticThreadHeap {
     pub(crate) heap: Option<NonNull<HeapMeta>>,
     pub(crate) random: RandomCtx,
     pub(crate) page_full_retain: PageFullRetain,
-    pub(crate) allow_page_reclaim: bool,
 }
 
 impl ThreadHeap {
@@ -156,7 +154,6 @@ impl ThreadHeap {
             hnext: UnsafeCell::new(None),
             hprev: UnsafeCell::new(None),
             page_full_retain: Cell::new(config.page_full_retain),
-            allow_page_reclaim: Cell::new(config.allow_page_reclaim),
             allow_page_abandon: Cell::new(true),
             #[cfg(feature = "guarded")]
             guarded: UnsafeCell::new(GuardedSampler::DISABLED),
@@ -441,16 +438,6 @@ impl ThreadHeap {
     #[inline(always)]
     pub(crate) unsafe fn dec_page_count(&self) {
         self.page_count.set(self.page_count.get() - 1);
-    }
-
-    #[inline(always)]
-    pub(crate) fn allow_page_reclaim(&self) -> bool {
-        self.allow_page_reclaim.get()
-    }
-
-    #[inline(always)]
-    pub(crate) fn set_allow_page_reclaim(&self, value: bool) {
-        self.allow_page_reclaim.set(value);
     }
 
     #[inline(always)]

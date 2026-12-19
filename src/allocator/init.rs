@@ -84,7 +84,6 @@ crate::pal::elf_hidden_static! {
             heap: None,
             random: RandomCtx::EMPTY,
             page_full_retain: PageFullRetain::NONE,
-            allow_page_reclaim: false,
         },
         empty_page().as_non_null(),
     ));
@@ -98,7 +97,6 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap::new_static(
         )),
         random: RandomCtx::MAIN_INIT,
         page_full_retain: PageFullRetain::NONE,
-        allow_page_reclaim: true,
     },
     empty_page().as_non_null(),
 ));
@@ -108,6 +106,11 @@ static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta::new_main(static_a
 )));
 
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn is_process_initialized() -> bool {
+    PROCESS_INITIALIZED.load(Ordering::Acquire)
+}
 
 #[inline(never)]
 pub(crate) fn current_thread_id() -> usize {
@@ -239,15 +242,6 @@ pub(crate) unsafe fn process_init() {
     }
 }
 
-#[cfg(rimalloc_os_process)]
-#[inline(never)]
-pub(crate) unsafe fn auto_process_done() {
-    if options::destroy_on_exit().skips_auto_teardown() {
-        return;
-    }
-    unsafe { process_done() };
-}
-
 /// How an interposed C allocation entry point is served.
 #[cfg(all(
     rimalloc_os_process,
@@ -301,7 +295,7 @@ pub(crate) unsafe fn process_done() {
     }
 
     unsafe {
-        let destroy_on_exit = options::destroy_on_exit().destroys_heaps();
+        let destroy_on_exit = options::destroy_on_exit();
         if destroy_on_exit {
             thread_local::done();
             crate::pal::thread_exit_hook_remove();

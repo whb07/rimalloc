@@ -322,7 +322,7 @@ pub(super) fn print(stats: &LocalStats) {
         out.print(format_args!(
             "  {:<10}: {:>5}\n",
             "numa nodes",
-            os::numa_node_count()
+            usize::from(os::numa_node_count())
         ));
         process_info_print_out(out);
     }

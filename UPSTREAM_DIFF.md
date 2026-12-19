@@ -65,7 +65,7 @@ accumulated at the queue's end: `rptestN` used 29% more memory than C on Axion
 and `glibc-thread` lost 1-2% to the extra pages its frees touched. Evicting
 the newest full page instead of the oldest was slower on three Ryzen tests.
 
-Compatibility: `MIMALLOC_PAGE_FULL_RETAIN=0` restores X16's behaviour (no page
+Compatibility: `RIMALLOC_PAGE_FULL_RETAIN=0` restores X16's behaviour (no page
 waits); `-1` keeps full pages in the full queue and never abandons them, as in
 C.
 
@@ -312,3 +312,25 @@ and its `MIMALLOC_ARENA_PURGE_MULT` environment variable are removed. Changing
 `purge_delay` downwards or to `0` (`Immediate`) also tightens already-scheduled
 arena purge deadlines so previously queued slices drain without requiring a
 forced `collect(true)`.
+
+### `RIMALLOC_*` environment prefix, strict option parsing, and `rimalloc:` diagnostics (C 3.3.2: `MIMALLOC_*` prefix, permissive numeric parser)
+
+Adopted 2026-12-18. Environment options read `RIMALLOC_<NAME>` exclusively
+(no `MIMALLOC_*` fallback or legacy aliases). Option values are validated
+according to each option's `OptionKind` (`Bool`, `Signed`, `Unsigned`, `Bytes`,
+or `Enum`) rather than accepting boolean words for numeric options or malformed
+size suffixes; size options are stored internally in bytes, `destroy_on_exit` is
+a boolean (`0`/`1`, see below), and diagnostic messages use the `rimalloc:`
+prefix.
+
+### `destroy_on_exit` is `0`/`1` only (C 3.3.2: `> 1` skips the automatic teardown)
+
+Adopted 2026-12-18. In C, `destroy_on_exit` above 1 makes the exit hook
+(`_mi_auto_process_done`) return without running `mi_process_done`, so that an
+embedder can call `mi_process_done` itself at a time it chooses. rimalloc has
+no explicit teardown entry point (none in the C API or `Config`), so the mode
+could only ever switch exit teardown off: no exit statistics, thread-state
+cleanup or heap destruction. It is removed. `RIMALLOC_DESTROY_ON_EXIT=2` (or
+any value other than `0`/`1`) is an invalid value, reported under `show_errors`
+or `verbose`, and keeps the default `0`: teardown runs at exit, and heaps are
+not destroyed.

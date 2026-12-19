@@ -321,8 +321,9 @@ pub(crate) fn arena_min_size() -> usize {
 }
 /// See [`Memory::FOREIGN_POINTERS`].
 pub(crate) const HAS_FOREIGN_POINTERS: bool = <Os as Memory>::FOREIGN_POINTERS;
-/// See [`Memory::ARENA_RESERVE_KIB_BY_DEFAULT`].
-pub(crate) const ARENA_RESERVE_KIB_BY_DEFAULT: usize = <Os as Memory>::ARENA_RESERVE_KIB_BY_DEFAULT;
+/// See [`Memory::ARENA_RESERVE_BYTES_BY_DEFAULT`].
+pub(crate) const ARENA_RESERVE_BYTES_BY_DEFAULT: usize =
+    <Os as Memory>::ARENA_RESERVE_BYTES_BY_DEFAULT;
 /// See [`Memory::ALLOW_THP_BY_DEFAULT`].
 pub(crate) const ALLOW_THP_BY_DEFAULT: bool = <Os as Memory>::ALLOW_THP_BY_DEFAULT;
 /// See [`Memory::PAGEMAP_COMMIT_BY_DEFAULT`].
@@ -417,7 +418,7 @@ pub(crate) fn missing_cpu_feature() -> Option<&'static str> {
 }
 
 #[inline(always)]
-pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
+pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
     <Os as Services>::getenv(name, result)
 }
 
@@ -482,7 +483,7 @@ pub(crate) unsafe extern "C" fn process_attach() {
 #[cfg(rimalloc_os_process)]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn process_detach() {
-    unsafe { crate::allocator::init::auto_process_done() }
+    unsafe { crate::allocator::init::process_done() }
 }
 
 #[cfg(test)]

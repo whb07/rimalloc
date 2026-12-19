@@ -57,7 +57,7 @@ def main():
             assert not aliases, (
                 f"interposition targets must resolve to libmalloc/libc++, not this dylib: {aliases}"
             )
-            environment = dict(os.environ, DYLD_INSERT_LIBRARIES=str(dylib), MIMALLOC_SHOW_ERRORS="0")
+            environment = dict(os.environ, DYLD_INSERT_LIBRARIES=str(dylib), RIMALLOC_SHOW_ERRORS="0")
             environment.pop("DYLD_FORCE_FLAT_NAMESPACE", None)
             if "guarded" in features:
                 environment["RIMALLOC_TEST_GUARDED"] = "1"
@@ -71,8 +71,8 @@ def main():
             # The Apple process constructor registers teardown with atexit.
             stats = subprocess.run([str(consumers[0]), str(plugin)], cwd=ROOT, check=True,
                                    timeout=300, capture_output=True, text=True,
-                                   env=dict(environment, MIMALLOC_SHOW_STATS="1"))
-            assert "subproc 0" in stats.stderr, "MIMALLOC_SHOW_STATS printed nothing at exit"
+                                   env=dict(environment, RIMALLOC_SHOW_STATS="1"))
+            assert "subproc 0" in stats.stderr, "RIMALLOC_SHOW_STATS printed nothing at exit"
     print("ok: native macOS DYLD injection passed in release and secure/guarded modes")
 
 

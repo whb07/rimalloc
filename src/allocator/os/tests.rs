@@ -663,7 +663,7 @@ fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
                 .arg("--nocapture")
                 .env(CHILD_ENV, "1")
                 .env(EXPECT_THP_ENV, if host_has_thp { "1" } else { "0" })
-                .env("MIMALLOC_ALLOW_THP", "0")
+                .env("RIMALLOC_ALLOW_THP", "0")
                 .status()
                 .expect("run THP probe child process");
             assert!(
@@ -673,7 +673,7 @@ fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
             return;
         }
 
-        // Fresh process with `MIMALLOC_ALLOW_THP=0`: `pal::mem_init()` must still
+        // Fresh process with `RIMALLOC_ALLOW_THP=0`: `pal::mem_init()` must still
         // probe host THP support so toggling `AllowThp` later takes effect.
         assert!(!crate::allocator::options::thp_policy().is_enabled());
         let expected_host_thp = std::env::var_os(EXPECT_THP_ENV).as_deref() == Some("1".as_ref());

@@ -25,7 +25,7 @@ impl contract::Memory for Os {
     const SUPPORTS_ALIGNED_HINT: bool = false;
     const HAS_VIRTUAL_RESERVE: bool = false;
     // Keeps the interpreter's footprint small: an arena is one zeroed block.
-    const ARENA_RESERVE_KIB_BY_DEFAULT: usize = 64 * 1024;
+    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 64 * 1024 * 1024;
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
 
     fn mem_init() -> OsMemConfig {

@@ -55,7 +55,7 @@ pub(in crate::allocator) const fn align_adjust(
 /// the aligned allocation path.
 #[inline(always)]
 pub(crate) const fn malloc_satisfies_alignment(size: usize, alignment: usize) -> bool {
-    // Under `feature = "guarded"` with `MIMALLOC_GUARDED_PRECISE=1`, plain
+    // Under `feature = "guarded"` with `RIMALLOC_GUARDED_PRECISE=1`, plain
     // `malloc` places the object at `guard_page - size`, which violates
     // `alignment` whenever `size` is not a multiple of `alignment`.
     if GUARDED_MODE && alignment > 1 && !size.is_multiple_of(alignment) {

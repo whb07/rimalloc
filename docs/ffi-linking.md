@@ -196,7 +196,7 @@ scripts/check-release-ld-preload.py
 That script compiles a C probe, runs it under `LD_PRELOAD`, verifies
 malloc-family allocation ownership through `rimalloc_owns`, checks
 alignment-sensitive allocation APIs, and verifies shutdown stats when
-`mimalloc_show_stats=1`.
+`rimalloc_show_stats=1`.
 
 ## C++ Operator Override Modes
 

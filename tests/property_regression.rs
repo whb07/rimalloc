@@ -229,7 +229,7 @@ fn prop_large_overaligned_and_singleton_page_map_boundaries() {
     }
 }
 
-/// Regression: `MIMALLOC_DISALLOW_ARENA_ALLOC=1` + `MIMALLOC_PAGE_COMMIT_ON_DEMAND=1`
+/// Regression: `RIMALLOC_DISALLOW_ARENA_ALLOC=1` + `RIMALLOC_PAGE_COMMIT_ON_DEMAND=1`
 /// must fall back to committed OS pages cleanly (never aborting, failing with OOM, or
 /// underflowing committed stats) and must register the trailing slice of colocated OS
 /// singleton pages.
@@ -240,8 +240,8 @@ fn disallow_arena_alloc_with_page_commit_on_demand_os_fallback() {
         let exe = std::env::current_exe().expect("current test exe");
         let status = std::process::Command::new(exe)
             .env(CHILD_ENV, "1")
-            .env("MIMALLOC_DISALLOW_ARENA_ALLOC", "1")
-            .env("MIMALLOC_PAGE_COMMIT_ON_DEMAND", "1")
+            .env("RIMALLOC_DISALLOW_ARENA_ALLOC", "1")
+            .env("RIMALLOC_PAGE_COMMIT_ON_DEMAND", "1")
             .args([
                 "--exact",
                 "disallow_arena_alloc_with_page_commit_on_demand_os_fallback",

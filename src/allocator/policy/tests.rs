@@ -1,6 +1,6 @@
 use crate::allocator::page::{MEDIUM_MAX_OBJ_SIZE, SMALL_MAX_OBJ_SIZE};
 use crate::allocator::scalar::{
-    BlockSize, PageCapacity, PageReclaimLimit, ReservedBlockCount, UsedBlockCount,
+    BlockSize, FullPagePolicy, PageCapacity, PageReclaimLimit, ReservedBlockCount, UsedBlockCount,
 };
 
 use super::{CompatPolicy, MIN_EXTEND};
@@ -160,32 +160,46 @@ fn option_interpretation_preserves_clamps_and_signed_sentinels() {
             crate::allocator::scalar::PageReclaimOnFree::from_raw(raw).is_cross_thread_allowed(),
             raw == 1
         );
-        let actual = CompatPolicy::thread_heap_policy_from_raw(raw, raw);
-        assert_eq!(actual.allow_page_reclaim(), raw >= 0);
+        let actual = CompatPolicy::thread_heap_policy_from_raw(raw);
+        let expected_policy = if raw < 0 {
+            FullPagePolicy::KeepAll
+        } else {
+            FullPagePolicy::AbandonAfter(raw.min(32) as u8)
+        };
+        assert_eq!(actual.full_page_policy(), expected_policy);
         assert_eq!(actual.allow_page_abandon(), raw >= 0);
-        assert_eq!(actual.page_full_retain().get(), raw.clamp(-1, 32));
+        assert_eq!(actual.page_full_retain().policy(), expected_policy);
     }
 }
 
 #[test]
 fn thread_pool_retain_adjustment_matches_integer_division() {
-    for (raw, expected) in [(-1, -1), (0, 0), (1, 0), (2, 0), (3, 0), (4, 1), (32, 8)] {
-        let policy = CompatPolicy::thread_heap_policy_from_raw(0, raw);
-        assert_eq!(policy.page_full_retain().for_thread_pool().get(), expected);
+    for (raw, expected) in [
+        (-1, FullPagePolicy::KeepAll),
+        (0, FullPagePolicy::AbandonAfter(0)),
+        (1, FullPagePolicy::AbandonAfter(0)),
+        (2, FullPagePolicy::AbandonAfter(0)),
+        (3, FullPagePolicy::AbandonAfter(0)),
+        (4, FullPagePolicy::AbandonAfter(1)),
+        (32, FullPagePolicy::AbandonAfter(8)),
+    ] {
+        let policy = CompatPolicy::thread_heap_policy_from_raw(raw);
+        assert_eq!(
+            policy.page_full_retain().for_thread_pool().policy(),
+            expected
+        );
     }
 }
 
 #[test]
-fn thread_heap_policy_reads_reclaim_separately_and_derives_abandon_from_full_retain() {
-    let policy = CompatPolicy::thread_heap_policy_from_raw(-1, 33);
-    assert!(!policy.allow_page_reclaim());
+fn thread_heap_policy_derives_abandon_from_full_page_policy() {
+    let policy = CompatPolicy::thread_heap_policy_from_raw(33);
     assert!(policy.allow_page_abandon());
-    assert_eq!(policy.page_full_retain().get(), 32);
+    assert_eq!(policy.full_page_policy(), FullPagePolicy::AbandonAfter(32));
 
-    let policy = CompatPolicy::thread_heap_policy_from_raw(0, -1);
-    assert!(policy.allow_page_reclaim());
+    let policy = CompatPolicy::thread_heap_policy_from_raw(-1);
     assert!(!policy.allow_page_abandon());
-    assert_eq!(policy.page_full_retain().get(), -1);
+    assert_eq!(policy.full_page_policy(), FullPagePolicy::KeepAll);
 }
 
 #[test]

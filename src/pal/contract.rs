@@ -262,9 +262,9 @@ pub(crate) trait Memory {
         crate::allocator::arena::ARENA_MIN_SIZE
     }
 
-    /// Default of the `arena_reserve` option, in KiB: how much address space
+    /// Default of the `arena_reserve` option, in bytes: how much address space
     /// an arena reserves at a time.
-    const ARENA_RESERVE_KIB_BY_DEFAULT: usize = 1024 * 1024;
+    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 1024 * 1024 * 1024;
 
     /// Default of the `allow_thp` option: false except on backends that support
     /// transparent huge pages.
@@ -362,15 +362,14 @@ pub(crate) trait Services {
     /// still loading.
     const GETENV_DURING_PRELOAD: bool = true;
 
-    /// Copies the value of environment variable `name` into `result` without
-    /// a trailing NUL and returns its byte length, or `None` if unset. A value
-    /// that does not fit follows upstream per platform: backends that read the
-    /// environment block directly truncate it to `result.len() - 1` bytes (as
-    /// upstream's `environ` path does with `strlcpy`), so the option parser
-    /// still sees and reports it; backends that ask the C library or OS reject
-    /// it with `None`.
-    fn getenv(_name: &CStr, _result: &mut [u8]) -> Option<usize> {
-        None
+    /// Looks up environment variable `name` and copies its value into `result`
+    /// without a trailing NUL.
+    ///
+    /// - `Ok(None)`: the variable is unset (or unavailable).
+    /// - `Ok(Some(len))`: the full value was copied into `result[..len]`.
+    /// - `Err(())`: the variable is set, but its value does not fit in `result`.
+    fn getenv(_name: &CStr, _result: &mut [u8]) -> Result<Option<usize>, ()> {
+        Ok(None)
     }
 
     fn numa_node() -> usize {

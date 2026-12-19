@@ -6,7 +6,7 @@ mod tests;
 
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use crate::allocator::arena::ARENA_SLICE_SIZE;
 use crate::allocator::config::{GIB, KIB, MAX_VA_BITS, MIB};
@@ -25,7 +25,7 @@ use crate::pal::{self, CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig
 
 use geometry::{OsAlignment, OsCommitChargeMode, OsFreeBackingRange, OsPageRange};
 
-static NUMA_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NUMA_NODE_COUNT: AtomicU8 = AtomicU8::new(0);
 
 /// A successful primitive OS allocation result.
 ///
@@ -127,7 +127,7 @@ pub(crate) fn minimal_purge_size() -> usize {
     if let Some(minsize) = options::minimal_purge_size() {
         align_up(minsize, cfg.page_size)
     } else if cfg.has_transparent_huge_pages
-        && options::thp_policy() == ThpPolicy::OnWithThpSizedPurge
+        && options::thp_policy() == ThpPolicy::OnWithHugePagePurge
     {
         if cfg.large_page_size != 0 {
             cfg.large_page_size
@@ -1004,7 +1004,7 @@ pub(crate) unsafe fn alloc_aligned_at_offset(
 /// initialization before NUMA queries become reachable, and never mutates the
 /// platform NUMA dispatch statics afterward.
 #[inline(never)]
-pub(crate) fn numa_node_count() -> usize {
+pub(crate) fn numa_node_count() -> u8 {
     let mut count = NUMA_NODE_COUNT.load(Ordering::Acquire);
     if count == 0 {
         count = if let Some(configured) = options::numa_node_override() {
@@ -1015,18 +1015,14 @@ pub(crate) fn numa_node_count() -> usize {
             // Windows dynamic-dispatch statics. The primitive synchronously owns
             // every syscall/path/output buffer used by this query.
             let n = pal::numa_node_count();
-            if n == 0 || n > i32::MAX as usize {
-                1
-            } else {
-                n
-            }
+            n.clamp(1, usize::from(u8::MAX)) as u8
         };
         NUMA_NODE_COUNT.store(count, Ordering::Release);
         if count > 1 {
-            verbose_message(format_args!("using {} numa regions\n", count));
+            verbose_message(format_args!("using {} numa regions\n", usize::from(count)));
         }
     }
-    alloc_debug_assert!(count > 0 && count <= i32::MAX as usize);
+    alloc_debug_assert!(count > 0);
     count
 }
 
@@ -1037,16 +1033,13 @@ pub(crate) fn current_numa_node() -> NumaNode {
     let node = if NUMA_NODE_COUNT.load(Ordering::Relaxed) == 1 {
         0
     } else {
-        let numa_count = numa_node_count();
+        let numa_count = usize::from(numa_node_count());
         if numa_count <= 1 {
             0
         } else {
             let n = pal::numa_node();
-            let mut numa_node = if n < i32::MAX as usize { n } else { 0 };
-            if numa_node >= numa_count {
-                numa_node %= numa_count;
-            }
-            numa_node as u32
+            let numa_node = if n < numa_count { n } else { n % numa_count };
+            numa_node as u8
         }
     };
     NumaNode::Node(node)

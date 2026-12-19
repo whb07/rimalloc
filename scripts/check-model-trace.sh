@@ -28,13 +28,13 @@ target_root="$(cd "$target_root" && pwd)"
 # (the default here), reserved uncommitted, pages that commit on demand,
 # immediate purges, and full pages kept in the full queue rather than
 # abandoned.
-configs=("" MIMALLOC_ARENA_EAGER_COMMIT=0 MIMALLOC_PAGE_COMMIT_ON_DEMAND=1 MIMALLOC_PURGE_DELAY=0
-  MIMALLOC_PAGE_FULL_RETAIN=-1)
+configs=("" RIMALLOC_ARENA_EAGER_COMMIT=0 RIMALLOC_PAGE_COMMIT_ON_DEMAND=1 RIMALLOC_PURGE_DELAY=0
+  RIMALLOC_PAGE_FULL_RETAIN=-1)
 # mutant:profile:environment. `abandoned-local-free` changes the slow free
 # path, which release builds bypass; debug assertions catch `lost-free-count`
 # first; `skip-reconcile` needs pages that commit on demand; `skip-direct-sync`
 # leaves a page that joined an empty queue out of the direct cache.
-mutants=(abandoned-local-free:debug: lost-free-count:release: skip-reconcile:debug:MIMALLOC_PAGE_COMMIT_ON_DEMAND=1
+mutants=(abandoned-local-free:debug: lost-free-count:release: skip-reconcile:debug:RIMALLOC_PAGE_COMMIT_ON_DEMAND=1
   skip-direct-sync:debug:)
 
 (cd formal && run lake build replay)

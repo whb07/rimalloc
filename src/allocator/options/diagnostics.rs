@@ -189,7 +189,7 @@ pub(crate) fn verbose_message(args: fmt::Arguments<'_>) {
     if !OptionId::Verbose.is_enabled() {
         return;
     }
-    write_fmt(Some("mimalloc: "), args);
+    write_fmt(Some("rimalloc: "), args);
 }
 
 #[inline(never)]
@@ -197,13 +197,13 @@ pub(crate) fn warning_message(args: fmt::Arguments<'_>) {
     if !WARNING_THROTTLE.should_show() {
         return;
     }
-    write_thread_prefixed("mimalloc: warning: ", args);
+    write_thread_prefixed("rimalloc: warning: ", args);
 }
 
 #[inline(never)]
 pub(crate) fn error_message(err: DiagnosticError, args: fmt::Arguments<'_>) {
     if ERROR_THROTTLE.should_show() {
-        write_thread_prefixed("mimalloc: error: ", args);
+        write_thread_prefixed("rimalloc: error: ", args);
     }
     if err == DiagnosticError::Corruption && (DEBUG_MODE || cfg!(feature = "secure")) {
         pal::abort();
@@ -219,10 +219,10 @@ pub(crate) fn print() {
     for option in storage::all_options() {
         let value = option.get();
         let spec = storage::option_spec(option);
-        let unit = if spec.uses_kib() { "KiB" } else { "" };
+        let unit = spec.display_unit();
         write_fmt(
             None,
-            format_args!("option '{}': {value} {unit}\n", spec.name),
+            format_args!("option '{}': {value}{unit}\n", spec.name),
         );
     }
 
@@ -258,13 +258,13 @@ pub(crate) fn assert_fail(assertion: &str, file: &str, line: u32, func: Option<&
     // Write the failure straight to the platform's diagnostic output first:
     // the buffered output path below may itself be what is broken.
     let msg = StackStr::<512>::format(format_args!(
-        "mimalloc PANIC or ASSERT FAILED: at {file}:{line}, {func}\n  assertion: {assertion}\n"
+        "rimalloc PANIC or ASSERT FAILED: at {file}:{line}, {func}\n  assertion: {assertion}\n"
     ));
     pal::write_stderr(msg.as_bytes());
     write_fmt(
         None,
         format_args!(
-            "mimalloc: assertion failed: at \"{file}\":{line}, {func}\n  assertion: \"{assertion}\"\n"
+            "rimalloc: assertion failed: at \"{file}\":{line}, {func}\n  assertion: \"{assertion}\"\n"
         ),
     );
     pal::abort();
@@ -325,7 +325,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(miri))]
+    #[cfg(rimalloc_os_process)]
     #[test]
     fn startup_max_warnings_zero_suppresses_invalid_env_warnings() {
         const CHILD_ENV: &str = "RIMALLOC_MAX_WARNINGS_ZERO_CHILD";
@@ -338,15 +338,24 @@ mod tests {
         }
 
         let current_exe = std::env::current_exe().expect("current test executable path");
-        let output = std::process::Command::new(current_exe)
+        let mut cmd = std::process::Command::new(current_exe);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_str()
+                .is_some_and(|k| k.to_ascii_uppercase().starts_with("RIMALLOC_"))
+            {
+                cmd.env_remove(key);
+            }
+        }
+        let output = cmd
             .arg("--exact")
             .arg(TEST_NAME)
             .arg("--nocapture")
             .env(CHILD_ENV, "1")
-            .env("MIMALLOC_SHOW_ERRORS", "1")
-            .env("MIMALLOC_MAX_WARNINGS", "0")
-            .env("MIMALLOC_MAX_ERRORS", "bogus")
-            .env("MIMALLOC_PURGE_DELAY", "bogus")
+            .env("RIMALLOC_SHOW_ERRORS", "1")
+            .env("RIMALLOC_MAX_WARNINGS", "0")
+            .env("RIMALLOC_MAX_ERRORS", "bogus")
+            .env("RIMALLOC_PURGE_DELAY", "bogus")
             .output()
             .expect("run max_warnings=0 child process");
         assert!(
@@ -356,7 +365,7 @@ mod tests {
         );
         assert!(
             output.stderr.is_empty(),
-            "expected zero stderr warnings when MIMALLOC_MAX_WARNINGS=0, got: {}",
+            "expected zero stderr warnings when RIMALLOC_MAX_WARNINGS=0, got: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }

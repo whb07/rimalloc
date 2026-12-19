@@ -6,41 +6,34 @@ use core::num::NonZeroU16;
 
 use crate::allocator::config::SMALL_SIZE_MAX;
 use crate::allocator::page::SMALL_MAX_OBJ_SIZE;
-use crate::allocator::scalar::{BlockSize, PageCapacity, PageFullRetain, ReservedBlockCount};
+use crate::allocator::scalar::{
+    BlockSize, FullPagePolicy, PageCapacity, PageFullRetain, ReservedBlockCount,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ThreadHeapPolicy {
-    allow_page_reclaim: bool,
-    allow_page_abandon: bool,
-    page_full_retain: PageFullRetain,
+    full_page_policy: FullPagePolicy,
 }
 
 impl ThreadHeapPolicy {
-    const fn new(
-        allow_page_reclaim: bool,
-        allow_page_abandon: bool,
-        page_full_retain: PageFullRetain,
-    ) -> Self {
-        Self {
-            allow_page_reclaim,
-            allow_page_abandon,
-            page_full_retain,
-        }
+    const fn new(full_page_policy: FullPagePolicy) -> Self {
+        Self { full_page_policy }
     }
 
+    #[cfg(test)]
     #[inline(always)]
-    pub(crate) const fn allow_page_reclaim(self) -> bool {
-        self.allow_page_reclaim
+    pub(crate) const fn full_page_policy(self) -> FullPagePolicy {
+        self.full_page_policy
     }
 
     #[inline(always)]
     pub(crate) const fn allow_page_abandon(self) -> bool {
-        self.allow_page_abandon
+        self.full_page_policy.allows_abandon()
     }
 
     #[inline(always)]
     pub(crate) const fn page_full_retain(self) -> PageFullRetain {
-        self.page_full_retain
+        PageFullRetain::from_policy(self.full_page_policy)
     }
 }
 
@@ -121,15 +114,8 @@ impl CompatPolicy {
     }
 
     #[inline(always)]
-    pub(crate) const fn thread_heap_policy_from_raw(
-        reclaim_on_free: i64,
-        full_retain: i64,
-    ) -> ThreadHeapPolicy {
-        ThreadHeapPolicy::new(
-            reclaim_on_free >= 0,
-            full_retain >= 0,
-            PageFullRetain::new(clamp_i64(full_retain, -1, 32)),
-        )
+    pub(crate) const fn thread_heap_policy_from_raw(full_retain: i64) -> ThreadHeapPolicy {
+        ThreadHeapPolicy::new(FullPagePolicy::from_raw(full_retain))
     }
 
     #[inline(always)]

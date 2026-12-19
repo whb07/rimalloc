@@ -10,8 +10,6 @@ use super::OptionId;
 use crate::allocator::policy::{
     CompatPolicy, GenericMaintenanceInterval, ReclaimContext, ThreadHeapPolicy,
 };
-#[cfg(rimalloc_os_process)]
-use crate::allocator::scalar::DestroyOnExit;
 use crate::allocator::scalar::{
     ArenaEagerCommit, PageCommitOnDemand, PageReclaimLimit, PageReclaimOnFree, PurgeDelay,
     ThpPolicy,
@@ -37,8 +35,8 @@ pub(crate) fn verbose() -> bool {
 
 #[cfg(rimalloc_os_process)]
 #[inline]
-pub(crate) fn destroy_on_exit() -> DestroyOnExit {
-    DestroyOnExit::from_raw(OptionId::DestroyOnExit.get())
+pub(crate) fn destroy_on_exit() -> bool {
+    OptionId::DestroyOnExit.is_enabled()
 }
 
 // OS memory.
@@ -75,11 +73,11 @@ pub(crate) fn disallow_os_alloc() -> bool {
     !crate::pal::os_alloc_available() || OptionId::DisallowOsAlloc.is_enabled()
 }
 
-/// A configured NUMA node count, or `None` to ask the OS.
+/// A configured NUMA node count (`1..=u8::MAX`), or `None` to ask the OS.
 #[inline]
-pub(crate) fn numa_node_override() -> Option<usize> {
+pub(crate) fn numa_node_override() -> Option<u8> {
     let count = OptionId::UseNumaNodes.get();
-    (count > 0 && count < i64::from(i32::MAX)).then_some(count as usize)
+    (count > 0 && count <= i64::from(u8::MAX)).then_some(count as u8)
 }
 
 /// A configured virtual address width, or `None` to ask the OS.
@@ -165,10 +163,7 @@ pub(crate) fn generic_collect_limit() -> GenericMaintenanceInterval {
 
 #[inline]
 pub(crate) fn thread_heap_policy() -> ThreadHeapPolicy {
-    CompatPolicy::thread_heap_policy_from_raw(
-        OptionId::PageReclaimOnFree.get(),
-        OptionId::PageFullRetain.get(),
-    )
+    CompatPolicy::thread_heap_policy_from_raw(OptionId::PageFullRetain.get())
 }
 
 /// How many pages a queue search inspects. Read with a plain load: the page
@@ -200,7 +195,14 @@ pub(crate) fn reclaim_limit(context: ReclaimContext) -> PageReclaimLimit {
 
 #[inline]
 pub(crate) fn guarded_precise() -> bool {
-    crate::internal::GUARDED_MODE && OptionId::GuardedPrecise.is_enabled()
+    #[cfg(feature = "guarded")]
+    {
+        OptionId::GuardedPrecise.is_enabled()
+    }
+    #[cfg(not(feature = "guarded"))]
+    {
+        false
+    }
 }
 
 /// One in how many eligible allocations is guarded; `0` disables sampling.
@@ -223,7 +225,7 @@ pub(crate) fn guarded_sample_seed() -> Option<usize> {
 #[inline]
 pub(crate) fn guarded_size_range() -> (usize, usize) {
     (
-        OptionId::GuardedMin.get_clamp(0, i64::MAX) as usize,
-        OptionId::GuardedMax.get_clamp(0, i64::MAX) as usize,
+        OptionId::GuardedMin.get_size(),
+        OptionId::GuardedMax.get_size(),
     )
 }

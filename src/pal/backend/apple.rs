@@ -145,7 +145,7 @@ impl contract::Services for Os {
         posix::write_stderr(msg);
     }
 
-    fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
+    fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
         posix::getenv(name, result)
     }
 

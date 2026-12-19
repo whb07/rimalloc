@@ -166,11 +166,6 @@ impl OwnedAbandonedPage {
         // SAFETY: the peek returns the current thread's initialized heap for the
         // page's heap, which stays so through the reclaim decision and transition.
         let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, associated) };
-        if !owner.allow_page_reclaim() {
-            #[cfg(feature = "bench-diagnostics")]
-            bench_diagnostics::abandoned_reclaim_fail_reclaim_disabled();
-            return Err(self);
-        }
 
         let max_reclaim = if associated.as_ptr() == page_ptr.theap_raw() {
             let context = if owner.tld().is_in_threadpool() {

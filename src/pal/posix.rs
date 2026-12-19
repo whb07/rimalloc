@@ -327,14 +327,14 @@ pub(crate) fn write_stderr(bytes: &[u8]) {
 /// C library's `getenv` may allocate or not be ready this early.
 #[cfg(not(target_os = "android"))]
 #[inline]
-pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
+pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
     let name_bytes = name.to_bytes();
     if name_bytes.is_empty() {
-        return None;
+        return Ok(None);
     }
     let env = sys::environ_block();
     if env.is_null() {
-        return None;
+        return Ok(None);
     }
     for i in 0..10_000usize {
         // SAFETY: `environ` is a null-terminated array of C strings.
@@ -348,13 +348,14 @@ pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
             && entry[..name_bytes.len()].eq_ignore_ascii_case(name_bytes)
         {
             let value = &entry[name_bytes.len() + 1..];
-            // Truncate to `result.len() - 1` bytes rather than dropping the value.
-            let len = value.len().min(result.len().saturating_sub(1));
-            result[..len].copy_from_slice(&value[..len]);
-            return Some(len);
+            if value.len() > result.len() {
+                return Err(());
+            }
+            result[..value.len()].copy_from_slice(value);
+            return Ok(Some(value.len()));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Zero-extends 32-bit `pthread_key_t` (including signed Android/FreeBSD `i32`)

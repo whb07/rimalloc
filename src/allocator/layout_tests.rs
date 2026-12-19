@@ -100,7 +100,7 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(Option<core::num::NonZeroU8>, u8);
     assert_layout!(Option<ThreadLocalKey>, usize);
     assert_layout!(Option<Alignment>, usize);
-    assert_eq!(size_of::<NumaNode>(), 8);
+    assert_eq!(size_of::<NumaNode>(), 2);
     assert_layout!(OsPageSize, NonZeroUsize);
     assert_layout!(PageMapIndex, usize);
     assert_layout!(PageMapSubIndex, usize);

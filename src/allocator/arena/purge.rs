@@ -585,8 +585,11 @@ mod tests {
     #[test]
     fn contended_aligned_purge_retains_purge_bits_without_splitting() {
         let mut options = OptionOverrides::lock();
-        // 2 MiB = 32 slices; forces aligned stride 32 with `preserve_alignment = true`.
-        options.set(OptionId::MinimalPurgeSize, 2048);
+        // 2 MiB = 32 slices; forces aligned stride 32.
+        options.set(
+            OptionId::MinimalPurgeSize,
+            (2 * crate::allocator::config::MIB) as i64,
+        );
         with_purge_fixture(|arena| {
             // Queue slices [0..32), with slice 0 still allocated (clear in `slices_free`)
             // and slices [1..32) free.
@@ -617,7 +620,10 @@ mod tests {
     fn force_purge_and_immediate_drain_clear_sub_stride_queued_slices() {
         let mut options = OptionOverrides::lock();
         // 192 KiB = 3 slices, normalized to power-of-two stride 4 (256 KiB).
-        options.set(OptionId::MinimalPurgeSize, 192);
+        options.set(
+            OptionId::MinimalPurgeSize,
+            (192 * crate::allocator::config::KIB) as i64,
+        );
         with_purge_fixture(|arena| {
             arena.slices_free().set_range(0, 3);
             arena.slices_purge().set_range(0, 3);

@@ -1918,7 +1918,7 @@ mod claim_tests {
             .arg(TEST_NAME)
             .arg("--nocapture")
             .env(CHILD_ENV, "1")
-            .env("MIMALLOC_ALLOW_THP", "0")
+            .env("RIMALLOC_ALLOW_THP", "0")
             .status()
             .expect("run THP latch child process");
         assert!(

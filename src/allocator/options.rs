@@ -28,13 +28,19 @@ pub(crate) enum OptionId {
     OsTag,
     MaxErrors,
     MaxWarnings,
+    #[cfg(rimalloc_os_process)]
     DestroyOnExit,
     ArenaReserve,
     DisallowArenaAlloc,
+    #[cfg(feature = "guarded")]
     GuardedMin,
+    #[cfg(feature = "guarded")]
     GuardedMax,
+    #[cfg(feature = "guarded")]
     GuardedPrecise,
+    #[cfg(feature = "guarded")]
     GuardedSampleRate,
+    #[cfg(feature = "guarded")]
     GuardedSampleSeed,
     GenericCollect,
     PageReclaimOnFree,
@@ -52,7 +58,7 @@ pub(crate) enum OptionId {
 }
 
 impl OptionId {
-    pub(crate) const COUNT: usize = 33;
+    pub(crate) const COUNT: usize = storage::OPTION_COUNT;
 
     #[inline(always)]
     pub(crate) const fn index(self) -> usize {
@@ -63,7 +69,14 @@ impl OptionId {
 /// Whether this build includes guarded allocations and sampling is active.
 #[inline]
 fn guarded_sampling_enabled() -> bool {
-    crate::internal::GUARDED_MODE && OptionId::GuardedSampleRate.get() > 0
+    #[cfg(feature = "guarded")]
+    {
+        OptionId::GuardedSampleRate.get() > 0
+    }
+    #[cfg(not(feature = "guarded"))]
+    {
+        false
+    }
 }
 
 #[inline(never)]

@@ -334,7 +334,7 @@ impl contract::Memory for Os {
     /// A freestanding page allocator hands out committed memory, so default
     /// arena reservation starts at the 2 MiB floor (clamped up to
     /// `Platform::MIN_ARENA_SIZE` when reserving).
-    const ARENA_RESERVE_KIB_BY_DEFAULT: usize = api::MIN_ARENA_SIZE_FLOOR / 1024;
+    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = api::MIN_ARENA_SIZE_FLOOR;
     /// The null pointer and anything else outside the configured span reach
     /// page lookups, which must therefore check.
     const FOREIGN_POINTERS: bool = true;

@@ -301,14 +301,14 @@ impl contract::Services for Os {
     }
 
     #[cfg(target_os = "linux")]
-    fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
+    fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
         posix::getenv(name, result)
     }
 
     /// bionic guards `environ`, so ask its `getenv`, also for the upper-case
     /// spelling of the name.
     #[cfg(target_os = "android")]
-    fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
+    fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
         // SAFETY: `name` is nul-terminated.
         let mut value = unsafe { sys::getenv(name.as_ptr()) };
         if value.is_null() {
@@ -322,15 +322,15 @@ impl contract::Services for Os {
             value = unsafe { sys::getenv(upper.as_ptr().cast::<c_char>()) };
         }
         if value.is_null() {
-            return None;
+            return Ok(None);
         }
         // SAFETY: `sys::getenv` returned a valid nul-terminated C string.
         let val_bytes = unsafe { CStr::from_ptr(value) }.to_bytes();
         if val_bytes.len() > result.len() {
-            return None;
+            return Err(());
         }
         result[..val_bytes.len()].copy_from_slice(val_bytes);
-        Some(val_bytes.len())
+        Ok(Some(val_bytes.len()))
     }
 
     // Android has one node: its sandbox need not allow the NUMA system calls,
@@ -363,7 +363,7 @@ impl contract::Services for Os {
             return 1;
         }
         let mut node: usize = 0;
-        while node < 256 {
+        while node < usize::from(u8::MAX - 1) {
             let path =
                 StackStr::<64>::format(format_args!("/sys/devices/system/node/node{}\0", node + 1));
             // SAFETY: `path` holds a NUL-terminated ASCII path (<= 33 bytes).

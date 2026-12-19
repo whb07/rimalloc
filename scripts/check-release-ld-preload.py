@@ -122,7 +122,7 @@ def preload_env(library: pathlib.Path, *, stats: bool) -> dict[str, str]:
     env = os.environ.copy()
     env["LD_PRELOAD"] = str(library)
     if stats:
-        env["mimalloc_show_stats"] = "1"
+        env["rimalloc_show_stats"] = "1"
     return env
 
 
@@ -157,7 +157,7 @@ def main() -> int:
         output = (stats_run.stdout + "\n" + stats_run.stderr).lower()
         expected_stats_sections = ("subproc", "pages", "arenas", "process")
         if not all(section in output for section in expected_stats_sections):
-            raise SystemExit("mimalloc_show_stats=1 did not emit shutdown stats")
+            raise SystemExit("rimalloc_show_stats=1 did not emit shutdown stats")
     print("ok: focused LD_PRELOAD interposition checks passed")
     return 0
 

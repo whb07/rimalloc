@@ -378,20 +378,22 @@ impl contract::Services for Os {
         }
     }
 
-    fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
+    fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
         #[cfg(miri)]
         {
             let _ = (name, result);
-            None
+            Ok(None)
         }
         #[cfg(not(miri))]
         {
             let size = u32::try_from(result.len()).unwrap_or(u32::MAX);
             if size == 0 {
-                return None;
+                return Ok(None);
             }
-            // SAFETY: `name` is nul-terminated and `result` is writable for
-            // `size` bytes.
+            let _last_error = PreserveLastError::enter();
+            // SAFETY: `SetLastError` and `GetLastError` have no preconditions;
+            // `name` is nul-terminated and `result` is writable for `size` bytes.
+            unsafe { sys::SetLastError(0) };
             let len = unsafe {
                 sys::GetEnvironmentVariableA(
                     name.as_ptr(),
@@ -399,7 +401,17 @@ impl contract::Services for Os {
                     size,
                 )
             };
-            (len > 0 && len < size).then_some(len as usize)
+            let err = unsafe { sys::GetLastError() };
+            if len == 0 {
+                // Only `err == 0` indicates an explicitly empty variable; any
+                // Win32 error (including `ERROR_ENVVAR_NOT_FOUND`) is treated
+                // as missing rather than a truthy empty string.
+                if err == 0 { Ok(Some(0)) } else { Ok(None) }
+            } else if len < size {
+                Ok(Some(len as usize))
+            } else {
+                Err(())
+            }
         }
     }
 

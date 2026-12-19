@@ -440,14 +440,17 @@ int main(int argc, char** argv) {
     // Immediate purge for the pressure/refault experiment, set the one way
     // both libraries read: the environment, before the library is loaded.
     const bool immediate_purge = c.scenario == "decommit-oscillation";
-    if (immediate_purge && (setenv("MIMALLOC_PURGE_DELAY", "0", 1) || setenv("MIMALLOC_ARENA_PURGE_MULT", "1", 1)))
+    if (immediate_purge &&
+        (setenv("RIMALLOC_PURGE_DELAY", "0", 1) ||
+         setenv("MIMALLOC_PURGE_DELAY", "0", 1) ||
+         setenv("MIMALLOC_ARENA_PURGE_MULT", "1", 1)))
       throw std::runtime_error("cannot set the purge environment");
     Api api(c.library);
     std::cout.precision(17);
     if (c.scenario == "burst-idle") { burst_idle(api, c); return 0; }
     long purge_delay = api.option_get(mi_option_purge_delay);
     if (immediate_purge) {
-      if (purge_delay > 0) throw std::runtime_error("the library ignored MIMALLOC_PURGE_DELAY");
+      if (purge_delay > 0) throw std::runtime_error("the library ignored purge_delay env");
       purge_delay = 0;
     }
     std::cout << "{\"phase\":\"baseline\",\"cycle\":0,\"elapsed_ns\":0,\"operations\":0,\"live_bytes\":0,\"rss_bytes\":"

@@ -169,13 +169,28 @@ All notable changes to this repository should be recorded here.
   the allocator's own code (profiled). On an ARMv8.0 CPU the library stops at
   initialization with a message; `RUSTFLAGS="-C target-feature=-lse"` builds
   for it. See `docs/platforms.md`.
-- Zero fills of 256 bytes or more on hosted arm64 (`calloc`, zeroed
-  reallocation, metadata) use `DC ZVA`, which zeroes a cache line without
-  reading it, laid out as glibc's `__memset_zva64`; `faststrings`' memset
-  stored every byte. Google Axion: zeroed allocation of 256 B - 1 KiB -26%,
-  2-5.6 KiB -25% (level with glibc's memset), `rptestN` -6.0%. Only where
-  `DCZID_EL0` allows it with 64-byte blocks; not on bare metal, where memory
+- Large zero fills on hosted arm64 (`calloc`, zeroed reallocation, metadata)
+  use `DC ZVA`, which zeroes a cache line without reading it; `faststrings`'
+  memset stored every byte (sizes and layout: next entry). Google Axion:
+  zeroed allocation of 256 B - 1 KiB -26%, 2-5.6 KiB -25% (level with glibc's
+  memset), `rptestN` -6.0%. Only where `DCZID_EL0` allows it with 64-byte
+  blocks; not on bare metal or with the embedder hooks backend, where memory
   may be device memory.
+- Zero fills run dedicated zero-only kernels instead of `faststrings`' memset
+  (no byte splat, no dispatch hop), which return the pointer, so that
+  `rimalloc_zalloc` and the x86-64 assembly `calloc` tail-jump into them
+  without a frame. x86-64 (AVX2 behind a cached CPUID check, SSE2 fallback):
+  `calloc` of a reused block -4% to -8% at 16-256 B and -14% to -17% at
+  320-512 B on a Ryzen 9 5950X, -13% to -20% at 320 B-1 KiB on a Xeon
+  Platinum 8581C, nothing slower beyond noise. arm64: GPR stores to 64 B,
+  NEON `stp q0, q0` to 255 B, and below 1.5 KiB `DC ZVA` with ordinary
+  stores on only the first and last line, written before it, so that the
+  first accesses to the block do not wait for a `DC ZVA`; glibc's layout from
+  1.5 KiB. Neoverse N3 (Google Axion) `calloc` -7% to -14% at 16-256 B,
+  -12% to -24% at 320 B-1 KiB and -3% to -10% at 1.25-4 KiB. Apple cores keep
+  GPR stores up to 1 KiB: Apple M5 `rimalloc_zalloc` -6% to -16% at 16-256 B
+  and 1.25-2 KiB, -10% at 512 B, +4% at 320 B. Bare metal and the hooks
+  backend use GPR stores only, as FP/SIMD may be disabled there.
 - An arena purge pass that starts on a due deadline moves it a tenth of the
   purge delay ahead (at least 1 ms), as C's comment intends ("at most one purge
   per delay cycle"); C's store sits behind a condition the due check rules out,

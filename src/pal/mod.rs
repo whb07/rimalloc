@@ -109,7 +109,11 @@ mod fmt_windows;
 
 mod arch;
 
-pub(crate) use arch::{memcpy_fast, memset_fast, static_addr};
+/// The native `x86_64` SysV zero kernel, for the Linux `calloc` assembly fast
+/// path in `src/raw/libc_unix.rs` (`rimalloc_c_malloc_fast` implies it).
+#[cfg(rimalloc_c_malloc_fast)]
+pub(crate) use arch::zero::memzero as memzero_asm;
+pub(crate) use arch::{memcpy_fast, memset_fast, memzero_fast, static_addr};
 
 /// Highest virtual address bits of a user-space pointer: x86-64 canonical
 /// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).

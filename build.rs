@@ -317,6 +317,7 @@ fn main() {
     let cxx_overrides = feature_enabled("CXX_OVERRIDES") || feature_enabled("INTERPOSE");
     let interpose = feature_enabled("INTERPOSE");
     let sanitizer_runtime = env::var_os("CARGO_CFG_RIMALLOC_SANITIZER_RUNTIME").is_some();
+    let miri = env::var_os("CARGO_CFG_MIRI").is_some();
     let macos_interpose = target_os == "macos" && interpose && !sanitizer_runtime;
     // Unix C and Itanium C++ allocator names exported from Rust. Mach-O
     // two-level namespaces bind such definitions only to the defining image's
@@ -350,6 +351,14 @@ fn main() {
     let export_libc_aliases = unix_alias_target && interpose;
     let export_cxx_aliases = unix_alias_target && cxx_overrides;
     let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    // The native zero-fill kernels in `src/pal/arch.rs`: x86-64 System V with
+    // SSE2 and every aarch64 target, outside Miri and sanitizer runtimes.
+    let zero_asm = !miri
+        && !sanitizer_runtime
+        && (target_arch == "aarch64"
+            || (target_arch == "x86_64"
+                && target_os != "windows"
+                && target_features.split(',').any(|feature| feature == "sse2")));
     let export_msvc_aliases = !hooks
         && target_os == "windows"
         && target_features
@@ -364,6 +373,7 @@ fn main() {
         && !hooks
         && profile == "release"
         && target_arch == "x86_64"
+        && zero_asm
         && interpose
         && env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none()
         && !sanitizer_runtime
@@ -411,6 +421,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(rimalloc_atomic_calls)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_no_bootstrap)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_tso)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_zero_asm)");
 
     if target_os == "none" && !hooks_backend {
         println!("cargo:rustc-cfg=rimalloc_pal=\"hooks\"");
@@ -425,11 +436,14 @@ fn main() {
     if target_arch == "aarch64" && !target_features.split(',').any(|feature| feature == "lse") {
         println!("cargo:rustc-cfg=rimalloc_atomic_calls");
     }
+    if zero_asm {
+        println!("cargo:rustc-cfg=rimalloc_zero_asm");
+    }
     // `rimalloc_os_process`: the allocator runs in an ordinary OS process, so it has
     // process teardown, exit statistics and process information, and tests may
     // spawn children. Not so on the no-OS backend, nor under Miri. `src/lib.rs`
     // rejects a build where this disagrees with the flags the compiler was given.
-    if !hooks && env::var_os("CARGO_CFG_MIRI").is_none() {
+    if !hooks && !miri {
         println!("cargo:rustc-cfg=rimalloc_os_process");
     }
 

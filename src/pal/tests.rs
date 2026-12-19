@@ -189,8 +189,9 @@ fn memcpy_and_memset_accept_null_and_dangling_for_zero_length() {
     let dangling_mut = ptr::dangling_mut::<u8>();
     let dangling_const = ptr::dangling::<u8>();
 
-    // SAFETY: zero-length `memcpy_fast` and `memset_fast` must not dereference
-    // either pointer, allowing null or dangling inputs per their contract.
+    // SAFETY: zero-length `memcpy_fast`, `memset_fast`, and `memzero_fast` must
+    // not dereference either pointer, allowing null or dangling inputs per their
+    // contract.
     unsafe {
         super::memcpy_fast(ptr::null_mut(), ptr::null(), 0);
         super::memcpy_fast(valid_mut, ptr::null(), 0);
@@ -198,42 +199,155 @@ fn memcpy_and_memset_accept_null_and_dangling_for_zero_length() {
         super::memcpy_fast(dangling_mut, dangling_const, 0);
         super::memset_fast(ptr::null_mut(), 0xaa, 0);
         super::memset_fast(dangling_mut, 0xaa, 0);
+        super::memset_fast(ptr::null_mut(), 0, 0);
+        assert_eq!(super::memzero_fast(ptr::null_mut(), 0), ptr::null_mut());
+        assert_eq!(super::memzero_fast(dangling_mut, 0), dangling_mut);
     }
     assert_eq!(byte, 0x5a);
 }
 
-// Not under Miri, which has no `DC ZVA` path and spent ten minutes interpreting
-// these fills.
+/// Fills `buf` with `0xa5`, zeroes `len` bytes from `buf[start]` with `f`, and
+/// checks that `f` returned that pointer and zeroed exactly that range.
+fn check_zero_fill(
+    buf: &mut [u8],
+    start: usize,
+    len: usize,
+    f: unsafe fn(*mut u8, usize) -> *mut u8,
+    label: &str,
+) {
+    assert!(start + len <= buf.len());
+    buf.fill(0xa5);
+    // SAFETY: `start + len <= buf.len()`, checked above.
+    let dst = unsafe { buf.as_mut_ptr().add(start) };
+    // SAFETY: `dst..dst + len` lies inside the writable `buf`.
+    let ret = unsafe { f(dst, len) };
+    assert_eq!(ret, dst, "{label}: return pointer, len {len} start {start}");
+    assert!(
+        buf[..start].iter().all(|&b| b == 0xa5),
+        "{label} before: len {len} start {start}"
+    );
+    assert!(
+        buf[start..start + len].iter().all(|&b| b == 0),
+        "{label} inside: len {len} start {start}"
+    );
+    assert!(
+        buf[start + len..].iter().all(|&b| b == 0xa5),
+        "{label} after: len {len} start {start}"
+    );
+}
+
+#[test]
+fn memzero_fast_zeroes_small_ranges_and_returns_dst() {
+    let mut buf = [0u8; 320];
+    for len in [0, 1, 3, 7, 8, 15, 16, 31, 32, 63, 64, 128, 256] {
+        for off in [0, 1, 7] {
+            check_zero_fill(&mut buf, 16 + off, len, super::memzero_fast, "memzero_fast");
+        }
+    }
+}
+
+// Not under Miri, which uses the portable fallback and spent ten minutes
+// interpreting these fills.
 #[test]
 #[cfg(not(miri))]
 fn memset_fast_zero_fills_large_ranges_at_every_alignment() {
     #[repr(C, align(64))]
-    struct Buf([u8; 4096 + 192]);
-    let mut buf = Buf([0; 4096 + 192]);
-    // Around every length the `DC ZVA` path treats differently: its threshold,
-    // one, two and three blocks, and lengths that end just before or after a
-    // block boundary.
+    struct Buf([u8; 4096 + 256]);
+    const GUARD: usize = 64;
+    let mut buf = Buf([0; 4096 + 256]);
+
+    // Exhaustive small-to-medium byte lengths covering every tier boundary.
+    for len in 0..=300 {
+        for off in [0, 1, 5, 15, 16, 31, 32, 63] {
+            check_zero_fill(
+                &mut buf.0,
+                GUARD + off,
+                len,
+                super::memzero_fast,
+                "memzero_fast",
+            );
+        }
+    }
+
+    unsafe fn memset_zero(dst: *mut u8, n: usize) -> *mut u8 {
+        // SAFETY: forwarded from `check_zero_fill`.
+        unsafe { super::memset_fast(dst, 0, n) };
+        dst
+    }
+
+    // Around every length the `DC ZVA` and 128B-loop paths treat differently:
+    // thresholds (256 B, Apple's 1 KiB, the 1.5 KiB layout split), one/two/three
+    // blocks, and lengths ending just before or after a 64B boundary, tested at
+    // all 64 start alignments.
     let lens = [
         0, 64, 128, 255, 256, 257, 300, 319, 320, 321, 383, 384, 385, 447, 448, 511, 512, 513,
-        1000, 1023, 1024, 1025, 2047, 4033, 4095, 4096,
+        1000, 1023, 1024, 1025, 1535, 1536, 1537, 2047, 2048, 2049, 3072, 4033, 4095, 4096,
     ];
     for len in lens {
         for off in 0..64 {
-            buf.0.fill(0xa5);
-            // SAFETY: `off + len <= 63 + 4096 < buf.0.len()`.
-            unsafe { super::memset_fast(buf.0.as_mut_ptr().add(off), 0, len) };
-            assert!(
-                buf.0[..off].iter().all(|&b| b == 0xa5),
-                "before: len {len} off {off}"
+            check_zero_fill(
+                &mut buf.0,
+                GUARD + off,
+                len,
+                super::memzero_fast,
+                "memzero_fast",
             );
-            assert!(
-                buf.0[off..off + len].iter().all(|&b| b == 0),
-                "inside: len {len} off {off}"
+            check_zero_fill(&mut buf.0, GUARD + off, len, memset_zero, "memset_fast(0)");
+        }
+    }
+
+    // Multi-page fills crossing 4 KiB and 16 KiB page boundaries.
+    let mut page_buf = vec![0u8; 65536 + 256];
+    for len in [16384, 16385, 65536] {
+        for off in [0, 1, 31, 63] {
+            check_zero_fill(
+                &mut page_buf,
+                GUARD + off,
+                len,
+                super::memzero_fast,
+                "multi-page",
             );
-            assert!(
-                buf.0[off + len..].iter().all(|&b| b == 0xa5),
-                "after: len {len} off {off}"
-            );
+        }
+    }
+
+    // Directly exercise architecture fallback kernels even on AVX2 / ZVA64 hosts.
+    #[cfg(all(rimalloc_zero_asm, target_arch = "x86_64"))]
+    {
+        unsafe fn sse2_wrap(dst: *mut u8, n: usize) -> *mut u8 {
+            // SAFETY: forwarded from `check_zero_fill`.
+            unsafe { super::arch::zero::memzero_sse2(dst, n) }
+        }
+        assert_eq!(unsafe { sse2_wrap(ptr::null_mut(), 0) }, ptr::null_mut());
+        for len in 0..=300 {
+            for off in [0, 1, 5, 15, 16, 31, 63] {
+                check_zero_fill(&mut buf.0, GUARD + off, len, sse2_wrap, "x86_sse2");
+            }
+        }
+        for len in [128, 129, 255, 256, 511, 512, 513, 1024, 4096] {
+            for off in 0..32 {
+                check_zero_fill(&mut buf.0, GUARD + off, len, sse2_wrap, "x86_sse2");
+            }
+        }
+    }
+
+    #[cfg(all(rimalloc_zero_asm, target_arch = "aarch64"))]
+    {
+        unsafe fn gpr_large_wrap(dst: *mut u8, n: usize) -> *mut u8 {
+            // SAFETY: forwarded from `check_zero_fill` (`len >= 128`).
+            unsafe { super::arch::zero::memzero_gpr_large(dst, n) }
+        }
+        for len in [
+            128, 129, 160, 192, 193, 255, 256, 257, 319, 320, 384, 511, 512, 513, 1024, 3072, 4096,
+        ] {
+            for off in 0..64 {
+                check_zero_fill(
+                    &mut buf.0,
+                    GUARD + off,
+                    len,
+                    gpr_large_wrap,
+                    "aarch64_gpr_large",
+                );
+            }
         }
     }
 }

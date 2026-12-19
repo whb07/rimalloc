@@ -278,7 +278,7 @@ mod c_fast_aliases {
         "mov rdx, qword ptr [r8]",
         "add word ptr [rax + 0x10], 1",
         "cmp byte ptr [rax + 0x17], 0",
-        "mov rcx, qword ptr [rax + 0x28]",
+        "mov rsi, qword ptr [rax + 0x28]",
         "mov qword ptr [rax + 0x8], rdx",
         "je .Lrimalloc_calloc_zero",
         "mov qword ptr [r8], 0",
@@ -292,9 +292,7 @@ mod c_fast_aliases {
         "jmp {calloc_overflow}",
         ".Lrimalloc_calloc_zero:",
         "mov rdi, r8",
-        "xor esi, esi",
-        "mov rdx, rcx",
-        "jmp {memset}",
+        "jmp {memzero}",
         ".size calloc, .-calloc",
         ".globl __libc_calloc",
         ".type __libc_calloc,@function",
@@ -306,7 +304,7 @@ mod c_fast_aliases {
         generic_mt = sym free_generic_remote_c,
         malloc_generic = sym malloc_generic_c_slow,
         calloc_overflow = sym calloc_overflow_slow,
-        memset = sym faststrings::memset,
+        memzero = sym crate::pal::memzero_asm,
     );
 }
 

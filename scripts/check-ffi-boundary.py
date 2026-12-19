@@ -13,6 +13,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXPORT_FILE_CLASSIFICATION = {
     "capi/src/lib.rs": "c-abi",
     "src/allocator/bench_diagnostics/ffi.rs": "benchmark-diagnostics",
+    "src/pal/arch.rs": "runtime-boundary",
     "src/pal/backend/hooks.rs": "embedder-hooks",
     "src/pal/mod.rs": "runtime-boundary",
     "src/pal/tls/elf.rs": "runtime-boundary",

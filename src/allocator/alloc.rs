@@ -226,7 +226,7 @@ impl ThreadHeapLocal<'_> {
             stats.malloc_requested.increase(req_size);
         }
 
-        if zeroed == Zeroed::No {
+        let result_ptr = if zeroed == Zeroed::No {
             // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
             // writable, so its allocation tag may be initialized.
             unsafe { BlockTag::write_aligned_to(block_ptr) };
@@ -238,18 +238,22 @@ impl ThreadHeapLocal<'_> {
                     ptr::write_bytes(block.cast::<u8>(), DEBUG_UNINIT_BYTE, bsize);
                 }
             }
+            block_ptr.as_non_null().cast::<u8>()
         } else if !page.free_is_zero() {
             // SAFETY: the popped block is aligned and exclusively writable for its
             // full usable size. Under tracking, unpoison the slack only while
-            // zeroing and re-poison it immediately after.
+            // zeroing and re-poison it immediately after. Threading the returned
+            // pointer lets release entry points tail-call `memzero_fast` without
+            // saving `block` in a callee-saved register or building a stack frame.
             unsafe {
                 if TRACK_ENABLED && PADDING_ENABLED && bsize > req_size {
                     tracking::mem_undefined(block.cast::<u8>().add(req_size), bsize - req_size);
                 }
-                crate::pal::memset_fast(block.cast::<u8>(), 0, bsize);
+                let zeroed_ptr = crate::pal::memzero_fast(block.cast::<u8>(), bsize);
                 if TRACK_ENABLED && PADDING_ENABLED && bsize > req_size {
-                    tracking::mem_noaccess(block.cast::<u8>().add(req_size), bsize - req_size);
+                    tracking::mem_noaccess(zeroed_ptr.add(req_size), bsize - req_size);
                 }
+                ptr::NonNull::new_unchecked(zeroed_ptr)
             }
         } else {
             // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
@@ -258,7 +262,8 @@ impl ThreadHeapLocal<'_> {
             // SAFETY: the zero-state metadata proves the exclusively owned usable
             // block range is initialized.
             unsafe { tracking::mem_defined(block, track_size) };
-        }
+            block_ptr.as_non_null().cast::<u8>()
+        };
 
         if PADDING_ENABLED {
             // SAFETY: the popped block is nonnull and aligned, and its usable-size
@@ -296,7 +301,7 @@ impl ThreadHeapLocal<'_> {
             }
         }
 
-        AllocatedBlock::new(block_ptr.as_non_null().cast::<u8>(), bsize)
+        AllocatedBlock::new(result_ptr, bsize)
     }
 }
 

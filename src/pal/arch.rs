@@ -424,17 +424,14 @@ pub(super) mod zero {
     }
 }
 
-/// Dedicated `aarch64` zero-fill kernels (`memzero`), returning `dst` in `x0`
-/// (never modified) without touching `x18`. All share a GPR `<= 64 B` front end
-/// (`stp xzr, xzr`, `tbz` sub-16 B tiers); above it:
-///
-/// - Hosted (every backend but `hooks`): `65..=255 B` with 4, 6 or 8 NEON
-///   `stp q0, q0`, and `>= 256 B` with 64-byte `DC ZVA`. On Apple
-///   (`apple_else!`), `65..=128 B` and `193 B..1 KiB` take GPR stores
-///   instead, the latter the GPR store loop (`memzero_gpr_large`), as Apple
-///   cores retire them faster than NEON pairs or `DC ZVA` there.
-/// - Bare metal and the embedder hooks backend: GPR only. Memory there may be
-///   device memory, where `DC ZVA` faults, and FP/SIMD may be disabled.
+/// Dedicated hosted `aarch64` zero-fill kernel (`memzero`), returning `dst` in
+/// `x0` (never modified) without touching `x18`. A GPR `<= 64 B` front end
+/// (`stp xzr, xzr`, `tbz` sub-16 B tiers); above it, `65..=255 B` with 4, 6 or
+/// 8 NEON `stp q0, q0`, and `>= 256 B` with 64-byte `DC ZVA`. On Apple
+/// (`apple_else!`), `65..=128 B` and `193 B..1 KiB` take GPR stores instead,
+/// the latter the GPR store loop (`memzero_gpr_large`), as Apple cores retire
+/// them faster than NEON pairs or `DC ZVA` there. Bare metal and the hooks
+/// backend use the portable fallback below instead (no `DC ZVA`).
 ///
 /// `DC ZVA` runs where `DCZID_EL0` permits it with 64-byte blocks (probed once,
 /// cached in `ZVA64_STATE`); otherwise the GPR store loop. Below 1.5 KiB (on
@@ -448,7 +445,7 @@ pub(super) mod zero {
 pub(super) mod zero {
     use core::arch::naked_asm;
 
-    /// The shared `0..=64 B` GPR front end (`x0 = dst`, `x1 = n`, `x2 = dst +
+    /// The `0..=64 B` GPR front end (`x0 = dst`, `x1 = n`, `x2 = dst +
     /// n`). `n > 64` continues at label `30:` with `$gt64`.
     macro_rules! aarch64_memzero {
         (gt64 = [$($gt64:expr,)*], syms = [$($syms:tt)*]) => {
@@ -551,7 +548,6 @@ pub(super) mod zero {
         )
     }
 
-    #[cfg(not(any(rimalloc_pal = "hooks", target_os = "none")))]
     mod hosted {
         use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -775,48 +771,27 @@ pub(super) mod zero {
         }
     }
 
-    #[cfg(not(any(rimalloc_pal = "hooks", target_os = "none")))]
     pub(super) use hosted::memzero;
-
-    /// GPR-only zeroing for bare metal (`target_os = "none"`) and the embedder
-    /// hooks backend (`rimalloc_pal = "hooks"`). Preserves `x0` (`dst`).
-    ///
-    /// # Safety
-    /// For `n > 0`, `dst..dst + n` must be valid for writes. For `n == 0`,
-    /// `dst` is not accessed.
-    #[cfg(any(rimalloc_pal = "hooks", target_os = "none"))]
-    #[unsafe(naked)]
-    pub(super) unsafe extern "C" fn memzero(_dst: *mut u8, _n: usize) -> *mut u8 {
-        aarch64_memzero!(
-            gt64 = [
-                // 65..=128 bytes: 8x 16B `stp xzr, xzr`.
-                "cmp x1, #128",
-                "b.hi 35f",
-                "stp xzr, xzr, [x0]",
-                "stp xzr, xzr, [x0, #16]",
-                "stp xzr, xzr, [x0, #32]",
-                "stp xzr, xzr, [x0, #48]",
-                "stp xzr, xzr, [x2, #-64]",
-                "stp xzr, xzr, [x2, #-48]",
-                "stp xzr, xzr, [x2, #-32]",
-                "stp xzr, xzr, [x2, #-16]",
-                "ret",
-                "35:",
-                "b {gpr}",
-            ],
-            syms = [gpr = sym memzero_gpr_large,]
-        )
-    }
 }
 
-/// Portable zero-fill fallback (Miri, sanitizers, Windows `x86_64`, `riscv64`).
+/// Portable zero-fill fallback: Miri, sanitizer runtimes, Windows `x86_64`,
+/// `riscv64`, and `aarch64` bare metal and hooks backend. Memory handed to the
+/// hooks backend need not be Normal cacheable memory, where `DC ZVA` faults,
+/// so there it is `faststrings`' NEON memset, which never issues one.
 #[cfg(not(rimalloc_zero_asm))]
 mod zero {
     #[inline(always)]
     pub(super) unsafe fn memzero(dst: *mut u8, n: usize) -> *mut u8 {
-        // SAFETY: forwarded from `memzero_fast`'s contract.
-        unsafe { super::fill(dst, 0, n) };
-        dst
+        if super::USE_FASTSTRINGS {
+            // SAFETY: forwarded from `memzero_fast`'s contract. `faststrings::memset`
+            // does not dereference `dst` when `n == 0` and returns `dst`, which
+            // keeps zeroing callers frameless (a tail call).
+            unsafe { faststrings::memset(dst, 0, n) }
+        } else {
+            // SAFETY: forwarded from `memzero_fast`'s contract.
+            unsafe { super::fill(dst, 0, n) };
+            dst
+        }
     }
 }
 

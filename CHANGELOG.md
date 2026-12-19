@@ -189,8 +189,10 @@ All notable changes to this repository should be recorded here.
   1.5 KiB. Neoverse N3 (Google Axion) `calloc` -7% to -14% at 16-256 B,
   -12% to -24% at 320 B-1 KiB and -3% to -10% at 1.25-4 KiB. Apple cores keep
   GPR stores up to 1 KiB: Apple M5 `rimalloc_zalloc` -6% to -16% at 16-256 B
-  and 1.25-2 KiB, -10% at 512 B, +4% at 320 B. Bare metal and the hooks
-  backend use GPR stores only, as FP/SIMD may be disabled there.
+  and 1.25-2 KiB, -10% at 512 B, +4% at 320 B. On aarch64 bare metal and
+  with the hooks backend, zero fills stay on `faststrings`' NEON memset, which
+  never uses `DC ZVA`: the embedder's memory need not be Normal memory, where
+  it works.
 - An arena purge pass that starts on a due deadline moves it a tenth of the
   purge delay ahead (at least 1 ms), as C's comment intends ("at most one purge
   per delay cycle"); C's store sits behind a condition the due check rules out,

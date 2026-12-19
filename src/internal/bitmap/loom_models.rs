@@ -16,6 +16,7 @@
 //! copies of the protocol with one part removed and must fail, which shows
 //! the models can see those bugs.
 
+use core::ops::ControlFlow;
 use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicUsize as StdAtomicUsize, Ordering as StdOrdering};
 
@@ -23,7 +24,7 @@ use loom::sync::Arc;
 use loom::sync::atomic::{AtomicUsize, Ordering};
 use loom::thread;
 
-use super::{BinnedBitmapRef, BitChunk, BitmapRef, ChunkBin};
+use super::{BinnedBitmapRef, BitChunk, BitmapRef, ChunkBin, DrainAction};
 
 /// One chunk with its chunkmap, bins and counters, as loom values.
 struct Map {
@@ -251,5 +252,83 @@ fn broken_rollback_without_remark() {
             empty_check,
         ],
         Map::assert_no_hidden_bit,
+    );
+}
+
+/// `drain_aligned_ranges` consumes every aligned run and runs `try_mark_chunk_empty`
+/// while a concurrent free sets a new bit in the chunk.
+#[test]
+fn drain_aligned_all_consumed_vs_free() {
+    model(
+        || Map::new([0b11, 0], true),
+        &[
+            |map| {
+                let _ = map
+                    .base()
+                    .drain_aligned_ranges(2, |_, _| ControlFlow::Continue(DrainAction::Consumed));
+            },
+            free_bit5,
+        ],
+        |map| {
+            assert_ne!(map.word(0) & (1 << 5), 0, "concurrently freed bit 5 lost");
+            map.assert_no_hidden_bit();
+        },
+    );
+}
+
+/// `drain_aligned_ranges` consumes one aligned run and retains a contended run
+/// (`DrainAction::Retain`) while a concurrent free sets another bit.
+#[test]
+fn drain_aligned_retained_run_vs_free() {
+    model(
+        || Map::new([0b11_0011, 0], true),
+        &[
+            |map| {
+                let _ = map.base().drain_aligned_ranges(2, |idx, _| {
+                    if idx == 0 {
+                        ControlFlow::Continue(DrainAction::Consumed)
+                    } else {
+                        ControlFlow::Continue(DrainAction::Retain)
+                    }
+                });
+            },
+            |map| {
+                assert!(map.base().set_bit(8));
+            },
+        ],
+        |map| {
+            assert_eq!(
+                map.word(0),
+                0b1_0011_0000,
+                "consumed [0..2) must clear while retained [4..6) and freed bit 8 stay set"
+            );
+            map.assert_no_hidden_bit();
+        },
+    );
+}
+
+/// `drain_aligned_ranges` breaks early (`ControlFlow::Break`) and restores
+/// unvisited + partial bits while a concurrent empty check inspects the chunk.
+#[test]
+fn drain_aligned_break_restore_vs_empty_check() {
+    model(
+        || Map::new([0b11_0111, 0], true),
+        &[
+            |map| {
+                let flow = map
+                    .base()
+                    .drain_aligned_ranges(2, |_, _| ControlFlow::Break(()));
+                assert!(flow.is_break());
+            },
+            empty_check,
+        ],
+        |map| {
+            assert_eq!(
+                map.word(0),
+                0b11_0100,
+                "visited [0..2) clears while partial bit 2 and unvisited [4..6) restore"
+            );
+            map.assert_no_hidden_bit();
+        },
     );
 }

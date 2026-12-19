@@ -108,9 +108,9 @@ pub(crate) fn has_overcommit() -> bool {
     mem_config().has_overcommit
 }
 
-#[inline]
-pub(crate) fn has_virtual_reserve() -> bool {
-    mem_config().has_virtual_reserve
+#[inline(always)]
+pub(crate) const fn has_virtual_reserve() -> bool {
+    pal::HAS_VIRTUAL_RESERVE
 }
 
 #[inline]
@@ -740,7 +740,6 @@ unsafe fn alloc_aligned_overreserve(
     commit_mem: bool,
     cfg: &OsMemConfig,
 ) -> Option<OsAllocation> {
-    let has_virtual_reserve = cfg.has_virtual_reserve;
     let over_size = alignment.overreserve(size)?;
     // Without partial free: if virtual reserve is available, reserve
     // uncommitted and commit only `aligned_p..aligned_p+size`; otherwise
@@ -749,7 +748,7 @@ unsafe fn alloc_aligned_overreserve(
     let over_commit = if cfg.has_partial_free {
         commit_mem
     } else {
-        !has_virtual_reserve
+        !pal::HAS_VIRTUAL_RESERVE
     };
     // SAFETY: checked `over_size` remains a nonzero page multiple; OS
     // configuration and subprocess statistics are live for the attempt.
@@ -768,7 +767,7 @@ unsafe fn alloc_aligned_overreserve(
 
     if !cfg.has_partial_free {
         let mut uncommitted_tail_pages = 0u32;
-        if has_virtual_reserve {
+        if pal::HAS_VIRTUAL_RESERVE {
             alloc_debug_assert!(post_size.is_multiple_of(cfg.page_size));
             uncommitted_tail_pages = u32::try_from(post_size / cfg.page_size).unwrap_or(0);
             if commit_mem {
@@ -869,7 +868,7 @@ pub(crate) unsafe fn alloc_aligned(
     // committed whatever was asked. Record that, so a caller zeroes memory the
     // platform did not report as zero instead of expecting a later commit to
     // produce zeroes, and `os::commit` is only called after a real decommit.
-    let commit = commit || !pal::can_decommit() || !cfg.has_virtual_reserve;
+    let commit = commit || !pal::can_decommit() || !pal::HAS_VIRTUAL_RESERVE;
 
     let size = good_alloc_size_for_page_size(size, cfg.page_size);
     alloc_debug_assert!(cfg.page_size > 0);

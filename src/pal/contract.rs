@@ -79,7 +79,6 @@ impl fmt::Display for OsError {
 
 /// What a backend reports about its memory system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct OsMemConfig {
     pub(crate) page_size: usize,
     pub(crate) large_page_size: usize,
@@ -87,7 +86,6 @@ pub(crate) struct OsMemConfig {
     pub(crate) virtual_address_bits: usize,
     pub(crate) has_overcommit: bool,
     pub(crate) has_partial_free: bool,
-    pub(crate) has_virtual_reserve: bool,
     pub(crate) has_transparent_huge_pages: bool,
 }
 
@@ -99,7 +97,6 @@ impl OsMemConfig {
         virtual_address_bits: crate::allocator::config::MAX_VA_BITS,
         has_overcommit: true,
         has_partial_free: false,
-        has_virtual_reserve: true,
         has_transparent_huge_pages: false,
     };
 }

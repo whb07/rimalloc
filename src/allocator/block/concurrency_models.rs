@@ -1,8 +1,12 @@
 use crate::allocator::block::{ThreadFreeOwner, ThreadFreeWord};
 use crate::allocator::page::{PageFlags, PageOwnerId, PageThreadId};
+use crate::allocator::scalar::PurgeExpire;
 use loom::cell::UnsafeCell as LoomUnsafeCell;
 use loom::sync::Arc as LoomArc;
-use loom::sync::atomic::{AtomicUsize as LoomAtomicUsize, Ordering as LoomOrdering};
+use loom::sync::atomic::{
+    AtomicBool as LoomAtomicBool, AtomicI64 as LoomAtomicI64, AtomicUsize as LoomAtomicUsize,
+    Ordering as LoomOrdering, fence as loom_fence,
+};
 use loom::thread;
 
 const HEAD_A: usize = 0x10;
@@ -854,4 +858,307 @@ fn relaxed_xthread_id_cas_and_unown_release_publish_theap() {
         assert!(final_tid.is_abandoned_mapped());
         assert!(final_tid.flags().contains(PageFlags::HAS_INTERIOR_POINTERS));
     });
+}
+
+fn loom_try_schedule(cell: &LoomAtomicI64, deadline: PurgeExpire) -> bool {
+    cell.compare_exchange(
+        0,
+        deadline.into_raw(),
+        LoomOrdering::AcqRel,
+        LoomOrdering::Acquire,
+    )
+    .is_ok()
+}
+
+fn loom_try_tighten(cell: &LoomAtomicI64, target: PurgeExpire) -> bool {
+    let PurgeExpire::At(target_raw) = target else {
+        return false;
+    };
+    let mut cur = cell.load(LoomOrdering::Acquire);
+    while cur != 0 && cur > target_raw {
+        match cell.compare_exchange_weak(
+            cur,
+            target_raw,
+            LoomOrdering::AcqRel,
+            LoomOrdering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+    false
+}
+
+fn run_purge_delay_tighten_vs_schedule_model(use_seqcst_fence: bool) {
+    const LONG_DELAY: i64 = 60_000;
+    const SHORT_DELAY: i64 = 1;
+    const NOW_MS: i64 = 100;
+
+    struct State {
+        // Models `OPTION_VALUES[PurgeDelay]` + `OPTIONS_LOCK` release/unlock.
+        purge_delay_ms: LoomAtomicI64,
+        options_lock: LoomAtomicUsize,
+        arena_expire: LoomAtomicI64,
+        subproc_expire: LoomAtomicI64,
+    }
+
+    let on_delay_changed = move |state: &State| {
+        if use_seqcst_fence {
+            loom_fence(LoomOrdering::SeqCst);
+        }
+        let delay = state.purge_delay_ms.load(LoomOrdering::Relaxed);
+        let target = if delay == 0 {
+            PurgeExpire::DUE_NOW
+        } else {
+            PurgeExpire::schedule(Some(NOW_MS), delay)
+        };
+        let _ = loom_try_tighten(&state.arena_expire, target);
+        let _ = loom_try_tighten(&state.subproc_expire, target);
+    };
+
+    loom::model(move || {
+        let state = LoomArc::new(State {
+            purge_delay_ms: LoomAtomicI64::new(LONG_DELAY),
+            options_lock: LoomAtomicUsize::new(0),
+            arena_expire: LoomAtomicI64::new(0),
+            subproc_expire: LoomAtomicI64::new(0),
+        });
+
+        let setter = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                // `OptionId::PurgeDelay.set(SHORT_DELAY)` stores under `OPTIONS_LOCK`.
+                assert_eq!(state.options_lock.swap(1, LoomOrdering::Acquire), 0);
+                state
+                    .purge_delay_ms
+                    .store(SHORT_DELAY, LoomOrdering::Relaxed);
+                state.options_lock.store(0, LoomOrdering::Release);
+                on_delay_changed(&state);
+            })
+        };
+
+        let scheduler = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                let delay_ms = state.purge_delay_ms.load(LoomOrdering::Relaxed);
+                if state.arena_expire.load(LoomOrdering::Acquire) == 0 {
+                    let expire = PurgeExpire::schedule(Some(NOW_MS), delay_ms);
+                    if loom_try_schedule(&state.arena_expire, expire) {
+                        let _ = loom_try_schedule(&state.subproc_expire, expire);
+                        if use_seqcst_fence {
+                            loom_fence(LoomOrdering::SeqCst);
+                        }
+                        if state.purge_delay_ms.load(LoomOrdering::Relaxed) != delay_ms {
+                            on_delay_changed(&state);
+                        }
+                    }
+                }
+            })
+        };
+
+        setter.join().expect("setter thread failed");
+        scheduler.join().expect("scheduler thread failed");
+
+        let expected = PurgeExpire::schedule(Some(NOW_MS), SHORT_DELAY);
+        assert_eq!(
+            PurgeExpire::from_raw(state.arena_expire.load(LoomOrdering::Acquire)),
+            expected,
+            "stale long deadline survived concurrent set_purge_delay_ms"
+        );
+        assert_eq!(
+            PurgeExpire::from_raw(state.subproc_expire.load(LoomOrdering::Acquire)),
+            expected,
+            "stale long subproc deadline survived concurrent set_purge_delay_ms"
+        );
+    });
+}
+
+/// Covers the `SeqCst`-fenced handshake between `ArenaRef::schedule_purge` and
+/// `Config::set_purge_delay_ms` -> `on_purge_delay_changed`: lowering `PurgeDelay`
+/// concurrently with an `Unscheduled -> Scheduled` transition never leaves a
+/// stale long deadline on the arena or subprocess cell.
+#[test]
+fn purge_delay_tighten_and_schedule_never_leave_stale_long_deadline() {
+    run_purge_delay_tighten_vs_schedule_model(true);
+}
+
+/// Negative witness: without the `SeqCst` handshake fences, C11 weak memory
+/// allows `on_purge_delay_changed` to observe `Unscheduled` (`0`) while
+/// `schedule_purge` still observes `LONG_DELAY`, stranding `At(NOW_MS + LONG_DELAY)`.
+#[test]
+#[should_panic(expected = "stale long deadline")]
+fn broken_purge_delay_tighten_without_seqcst_fence_leaves_stale_deadline() {
+    run_purge_delay_tighten_vs_schedule_model(false);
+}
+
+/// Covers `Subproc::thp_pages_added` (using `Relaxed` `fetch_add` and emitting a
+/// `SeqCst` fence only on the `prev < THRESHOLD <= prev + bytes` crossing)
+/// racing against `Config::set_allow_thp(true)` -> `on_thp_enabled()` and steady-state
+/// allocations above the threshold: whenever `allow_thp` is enabled and live bytes
+/// remain at or above `THRESHOLD`, `thp_armed` is guaranteed to latch.
+#[test]
+fn thp_threshold_crossing_fences_only_on_crossing_and_never_misses_arm() {
+    const THRESHOLD: usize = 32;
+
+    struct State {
+        arena_page_bytes: LoomAtomicUsize,
+        allow_thp: LoomAtomicBool,
+        options_lock: LoomAtomicUsize,
+        thp_armed: LoomAtomicBool,
+    }
+
+    fn thp_pages_added(state: &State, bytes: usize) {
+        if state.thp_armed.load(LoomOrdering::Relaxed) {
+            return;
+        }
+        let prev = state
+            .arena_page_bytes
+            .fetch_add(bytes, LoomOrdering::Relaxed);
+        if prev + bytes < THRESHOLD {
+            return;
+        }
+        if prev < THRESHOLD {
+            loom_fence(LoomOrdering::SeqCst);
+        }
+        if !state.allow_thp.load(LoomOrdering::Relaxed) {
+            return;
+        }
+        let _ = state.thp_armed.swap(true, LoomOrdering::AcqRel);
+    }
+
+    loom::model(|| {
+        let state = LoomArc::new(State {
+            arena_page_bytes: LoomAtomicUsize::new(0),
+            allow_thp: LoomAtomicBool::new(false),
+            options_lock: LoomAtomicUsize::new(0),
+            thp_armed: LoomAtomicBool::new(false),
+        });
+
+        // Thread 1 crosses the threshold (`0 -> THRESHOLD`), executing the single
+        // crossing `SeqCst` fence, then allocates another page above the threshold
+        // (`prev >= THRESHOLD`, no fence).
+        let crossed_and_steady = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                thp_pages_added(&state, THRESHOLD);
+                thp_pages_added(&state, 8);
+            })
+        };
+
+        // Thread 2 concurrently enables `AllowThp` and runs `on_thp_enabled()`.
+        let enabler = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                assert_eq!(state.options_lock.swap(1, LoomOrdering::Acquire), 0);
+                state.allow_thp.store(true, LoomOrdering::Relaxed);
+                state.options_lock.store(0, LoomOrdering::Release);
+
+                if !state.thp_armed.load(LoomOrdering::Relaxed) {
+                    loom_fence(LoomOrdering::SeqCst);
+                    if state.allow_thp.load(LoomOrdering::Relaxed)
+                        && state.arena_page_bytes.load(LoomOrdering::Relaxed) >= THRESHOLD
+                    {
+                        let _ = state.thp_armed.swap(true, LoomOrdering::AcqRel);
+                    }
+                }
+            })
+        };
+
+        crossed_and_steady.join().expect("allocator thread failed");
+        enabler.join().expect("enabler thread failed");
+
+        assert!(
+            state.thp_armed.load(LoomOrdering::Acquire),
+            "THP failed to arm despite allow_thp=true and arena_page_bytes >= THRESHOLD"
+        );
+    });
+}
+
+/// Covers `thp_pages_added` + `thp_pages_removed` churn (both staying above
+/// `THRESHOLD` via `2*T -> T` without re-fencing and dipping `T -> 0 -> T` with
+/// a fresh crossing fence) against concurrent `on_thp_enabled()`.
+#[test]
+fn thp_remove_churn_above_and_across_threshold_never_misses_arm() {
+    const THRESHOLD: usize = 32;
+
+    struct State {
+        arena_page_bytes: LoomAtomicUsize,
+        allow_thp: LoomAtomicBool,
+        thp_armed: LoomAtomicBool,
+    }
+
+    fn thp_pages_added(state: &State, bytes: usize) {
+        if state.thp_armed.load(LoomOrdering::Relaxed) {
+            return;
+        }
+        let prev = state
+            .arena_page_bytes
+            .fetch_add(bytes, LoomOrdering::Relaxed);
+        if prev + bytes < THRESHOLD {
+            return;
+        }
+        if prev < THRESHOLD {
+            loom_fence(LoomOrdering::SeqCst);
+        }
+        if !state.allow_thp.load(LoomOrdering::Relaxed) {
+            return;
+        }
+        let _ = state.thp_armed.swap(true, LoomOrdering::AcqRel);
+    }
+
+    fn thp_pages_removed(state: &State, bytes: usize) {
+        if !state.thp_armed.load(LoomOrdering::Relaxed) {
+            state
+                .arena_page_bytes
+                .fetch_sub(bytes, LoomOrdering::Relaxed);
+        }
+    }
+
+    for dip_below in [false, true] {
+        loom::model(move || {
+            let state = LoomArc::new(State {
+                arena_page_bytes: LoomAtomicUsize::new(0),
+                allow_thp: LoomAtomicBool::new(false),
+                thp_armed: LoomAtomicBool::new(false),
+            });
+
+            let churn = {
+                let state = LoomArc::clone(&state);
+                thread::spawn(move || {
+                    if dip_below {
+                        thp_pages_added(&state, THRESHOLD);
+                        thp_pages_removed(&state, THRESHOLD);
+                        thp_pages_added(&state, THRESHOLD);
+                    } else {
+                        thp_pages_added(&state, THRESHOLD);
+                        thp_pages_added(&state, THRESHOLD);
+                        thp_pages_removed(&state, THRESHOLD);
+                    }
+                })
+            };
+
+            let enabler = {
+                let state = LoomArc::clone(&state);
+                thread::spawn(move || {
+                    state.allow_thp.store(true, LoomOrdering::Release);
+                    if !state.thp_armed.load(LoomOrdering::Relaxed) {
+                        loom_fence(LoomOrdering::SeqCst);
+                        if state.allow_thp.load(LoomOrdering::Relaxed)
+                            && state.arena_page_bytes.load(LoomOrdering::Relaxed) >= THRESHOLD
+                        {
+                            let _ = state.thp_armed.swap(true, LoomOrdering::AcqRel);
+                        }
+                    }
+                })
+            };
+
+            churn.join().expect("churn thread failed");
+            enabler.join().expect("enabler thread failed");
+
+            assert!(
+                state.thp_armed.load(LoomOrdering::Acquire),
+                "THP failed to arm after churn (dip_below={dip_below})"
+            );
+        });
+    }
 }

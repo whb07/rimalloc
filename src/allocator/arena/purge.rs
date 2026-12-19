@@ -61,8 +61,9 @@ impl ArenaRef {
             if arena_expire.try_schedule(expire) {
                 let subproc = self.subproc();
                 let _ = subproc.purge_expire_cell().try_schedule(expire);
-                // Re-check against a concurrent `Config::set_purge_delay_ms`
-                // that ran while this arena was still `Unscheduled`.
+                // Order the newly published deadlines before re-reading `PurgeDelay`
+                // against a concurrent `Config::set_purge_delay_ms` -> `on_purge_delay_changed()`.
+                core::sync::atomic::fence(Ordering::SeqCst);
                 if purge_delay() != PurgeDelay::DelayedMs(delay_ms) {
                     on_purge_delay_changed();
                 }
@@ -348,8 +349,18 @@ impl Subproc {
     /// Purge due ranges in this subprocess's arenas, within a budget unless
     /// asked to visit all of them.
     fn try_purge_arenas(&'static self, mode: PurgeMode, scope: VisitScope, tseq: usize) {
+        if !crate::pal::can_decommit() {
+            return;
+        }
         let force = mode == PurgeMode::Force;
         let visit_all = scope == VisitScope::All;
+        // Common steady-state fast exit (`LocalClass::abandon`, `free_detached`,
+        // `CollectMode::Normal`): when nothing is scheduled, skip `is_preloading()`,
+        // option lookup, and clock reads in a single relaxed load.
+        let mut arenas_expire = self.purge_expire_cell().load(Ordering::Relaxed);
+        if !force && !visit_all && arenas_expire == PurgeExpire::Unscheduled {
+            return;
+        }
         if is_preloading() {
             return;
         }
@@ -359,13 +370,27 @@ impl Subproc {
             PurgeDelay::DelayedMs(ms) => (ms, false),
         };
 
-        let arenas_expire = self.purge_expire_cell().load(Ordering::Acquire);
-        // Fast exit before reading the clock: under `Immediate`, newly freed
-        // slices purge in `schedule_purge`, so nothing remains once `Unscheduled`.
-        if !force && (immediate_drain || !visit_all) && arenas_expire == PurgeExpire::Unscheduled {
+        // Under `Immediate`, newly freed slices purge synchronously in
+        // `schedule_purge`, so nothing remains once `Unscheduled`. Under
+        // `DelayedMs` on a partial pass, `Deferred` waits for a forced
+        // collection (or switching to `Immediate`) without reading the clock.
+        arenas_expire = self.purge_expire_cell().load(Ordering::Acquire);
+        if !force
+            && ((immediate_drain && arenas_expire == PurgeExpire::Unscheduled)
+                || (!immediate_drain
+                    && !visit_all
+                    && matches!(
+                        arenas_expire,
+                        PurgeExpire::Unscheduled | PurgeExpire::Deferred
+                    )))
+        {
             return;
         }
-        let now_ms = crate::pal::clock_now_ms();
+        let now_ms = if immediate_drain {
+            None
+        } else {
+            crate::pal::clock_now_ms()
+        };
         let now = now_ms.unwrap_or(0);
         if !force && !immediate_drain && !visit_all && !arenas_expire.is_due_at(now) {
             return;
@@ -394,6 +419,7 @@ impl Subproc {
         // Under `DelayedMs` with a monotonic clock, throttle passes to at most
         // one per tenth of the delay (clockless backends never install a finite
         // `At(...)` deadline because `clock_now()` stays `0`).
+        let mut throttled_subproc = false;
         if immediate_drain {
             self.purge_expire_cell().clear(Ordering::Release);
         } else if let (Some(now_val), PurgeExpire::At(_)) = (now_ms, arenas_expire) {
@@ -401,6 +427,7 @@ impl Subproc {
                 PurgeExpire::schedule(Some(now_val), (delay_ms / 10).max(1)),
                 Ordering::Release,
             );
+            throttled_subproc = true;
         }
 
         let max_arena = self.arena_count(Ordering::Acquire);
@@ -439,8 +466,11 @@ impl Subproc {
             && (!any_purged || now_ms.is_none() || arenas_expire == PurgeExpire::Deferred)
         {
             self.purge_expire_cell().clear(Ordering::Release);
-        } else if purge_delay() != PurgeDelay::DelayedMs(delay_ms) {
-            on_purge_delay_changed();
+        } else if throttled_subproc {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if purge_delay() != PurgeDelay::DelayedMs(delay_ms) {
+                on_purge_delay_changed();
+            }
         }
     }
 }
@@ -449,6 +479,7 @@ impl Subproc {
 /// `PurgeDelay` is reduced or switched to immediate purging.
 #[inline(never)]
 pub(crate) fn on_purge_delay_changed() {
+    core::sync::atomic::fence(Ordering::SeqCst);
     let subproc = crate::allocator::init::current_subproc();
     let count = subproc.arena_count(Ordering::Acquire);
     if count == 0 {

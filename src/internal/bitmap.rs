@@ -1055,6 +1055,7 @@ impl BitmapRef<'_> {
         let stride_log2 =
             ((min_slices.clamp(2, BFIELD_BITS) - 1).ilog2() + 1).min(BFIELD_BITS.trailing_zeros());
         let stride = 1usize << stride_log2;
+        let align_mask = !(stride - 1);
         alloc_debug_assert!(BFIELD_BITS.is_multiple_of(stride));
         let base_mask = field_mask(stride, 0);
         self.for_each_nonempty_chunk(|chunk_idx, chunk| {
@@ -1069,9 +1070,11 @@ impl BitmapRef<'_> {
                     continue;
                 }
                 let mut skipped = 0usize;
-                let mut shift = 0usize;
-                while shift < BFIELD_BITS {
+                let mut rem = b;
+                while rem != 0 {
+                    let shift = (rem.trailing_zeros() as usize) & align_mask;
                     let rngmask = base_mask << shift;
+                    rem &= !rngmask;
                     if (b & rngmask) == rngmask {
                         match visit(base_idx + shift, stride) {
                             ControlFlow::Continue(DrainAction::Consumed) => {}
@@ -1079,13 +1082,8 @@ impl BitmapRef<'_> {
                                 skipped |= rngmask;
                             }
                             ControlFlow::Break(()) => {
-                                let notyet_visited = if shift + stride < BFIELD_BITS {
-                                    b & (!0usize << (shift + stride))
-                                } else {
-                                    0
-                                };
-                                alloc_debug_assert!((notyet_visited & skipped) == 0);
-                                let restore = notyet_visited | skipped;
+                                alloc_debug_assert!((rem & skipped) == 0);
+                                let restore = rem | skipped;
                                 if restore != 0 {
                                     field.fetch_or(restore, Ordering::AcqRel);
                                 }
@@ -1098,7 +1096,6 @@ impl BitmapRef<'_> {
                     } else {
                         skipped |= b & rngmask;
                     }
-                    shift += stride;
                 }
                 if skipped != 0 {
                     any_skipped = true;

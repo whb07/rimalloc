@@ -34,7 +34,6 @@ impl contract::Memory for Os {
             alloc_granularity: PAGE_SIZE,
             has_overcommit: false,
             has_partial_free: false,
-            has_virtual_reserve: false,
             ..OsMemConfig::DEFAULT
         }
     }

@@ -1555,13 +1555,17 @@ impl Subproc {
         if THP_ARMED.load(Ordering::Relaxed) {
             return;
         }
-        let total = ARENA_PAGE_BYTES.fetch_add(bytes, Ordering::SeqCst) + bytes;
-        if total < THP_ARENA_THRESHOLD {
+        let prev = ARENA_PAGE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        if prev + bytes < THP_ARENA_THRESHOLD {
             return;
         }
-        // Order the `ARENA_PAGE_BYTES` update before checking `AllowThp` against
-        // a concurrent `Config::set_allow_thp(true)` -> `on_thp_enabled()`.
-        core::sync::atomic::fence(Ordering::SeqCst);
+        // Only the threshold crossing (`prev < THP_ARENA_THRESHOLD`) needs a
+        // `SeqCst` fence against a concurrent `Config::set_allow_thp(true)` ->
+        // `on_thp_enabled()`; once already above the threshold, `on_thp_enabled()`
+        // observes `ARENA_PAGE_BYTES >= THP_ARENA_THRESHOLD` directly.
+        if prev < THP_ARENA_THRESHOLD {
+            core::sync::atomic::fence(Ordering::SeqCst);
+        }
         if !options::thp_policy().is_enabled() {
             return;
         }
@@ -1577,7 +1581,7 @@ pub(crate) fn on_thp_enabled() {
     }
     core::sync::atomic::fence(Ordering::SeqCst);
     if !options::thp_policy().is_enabled()
-        || ARENA_PAGE_BYTES.load(Ordering::Acquire) < THP_ARENA_THRESHOLD
+        || ARENA_PAGE_BYTES.load(Ordering::Relaxed) < THP_ARENA_THRESHOLD
     {
         return;
     }

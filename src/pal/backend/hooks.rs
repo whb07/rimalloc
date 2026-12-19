@@ -359,7 +359,6 @@ impl contract::Memory for Os {
             virtual_address_bits: config.address_span.trailing_zeros() as usize,
             has_overcommit: false,
             has_partial_free: false,
-            has_virtual_reserve: false,
             has_transparent_huge_pages: false,
         }
     }

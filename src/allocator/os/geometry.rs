@@ -139,7 +139,7 @@ pub(super) enum OsCommitChargeMode {
 impl OsCommitChargeMode {
     #[inline]
     pub(super) fn from_config(cfg: &OsMemConfig) -> Self {
-        if cfg.has_partial_free || cfg.has_virtual_reserve {
+        if cfg.has_partial_free || crate::pal::HAS_VIRTUAL_RESERVE {
             Self::UsableSubrange
         } else {
             Self::FullBacking

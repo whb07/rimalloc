@@ -369,6 +369,17 @@ impl<S> OwnedAbandonedPage<S> {
 }
 
 impl OwnedAbandonedPage<Unpublished> {
+    /// True when the page's queue/list links are both clear. Sound because an
+    /// unpublished claim owns the page outside any thread queue or
+    /// `heap.os_abandoned` list.
+    #[cfg(debug_assertions)]
+    #[inline(always)]
+    pub(crate) fn is_unlinked(&self) -> bool {
+        let page = self.page();
+        // SAFETY: an unpublished claim owns the page exclusively outside any list.
+        unsafe { page.queue_next().is_none() && page.queue_prev().is_none() }
+    }
+
     /// # Safety
     /// The caller must have reassigned this live page's heap owner to `target`,
     /// collected its abandoned lists into local state, and established exclusive,
@@ -421,19 +432,46 @@ impl<'h, S> AllFreePage<'h, S> {
     pub(crate) fn held(&self) -> HeldPage<'_> {
         self.page.held()
     }
+}
 
-    /// Consume the all-free proof after the arena released this page's raw
-    /// metadata and backing allocation.
+impl AllFreePage<'_, Abandoned> {
+    /// True when the page's queue/list links are both clear. Sound because an
+    /// all-free abandoned page is unpublished and in neither a thread queue nor
+    /// `heap.os_abandoned`.
+    #[cfg(debug_assertions)]
+    #[inline(always)]
+    pub(crate) fn is_unlinked(&self) -> bool {
+        let page = self.page();
+        // SAFETY: an all-free abandoned capability owns the page outside any list.
+        unsafe { page.queue_next().is_none() && page.queue_prev().is_none() }
+    }
+
+    /// Consume the all-free proof to finish teardown: clear the separated arena
+    /// metadata slot's block size when `clear_block_size` is set, run
+    /// `free_backing`, and return the terminal [`DestroyedPage`] witness.
+    ///
+    /// Consuming `self` statically prevents any [`HeldPage`] view from being
+    /// used after `block_size` is zeroed or after the backing is released.
     ///
     /// # Safety
-    /// The caller must have unregistered and released this page's arena backing;
-    /// the page pointer is retained only as a terminal identity and must not be
-    /// dereferenced through the resulting witness.
+    /// The page must already be unregistered from the page map and removed from
+    /// its heap's arena page table. `free_backing` must release the page's
+    /// backing exactly once.
     #[inline(always)]
-    pub(crate) unsafe fn into_destroyed_after_arena_free(self) -> DestroyedPage {
+    pub(crate) unsafe fn destroy_after_unregister(
+        self,
+        clear_block_size: bool,
+        free_backing: impl FnOnce(),
+    ) -> DestroyedPage {
+        let page = self.page();
+        if clear_block_size {
+            // SAFETY: `self` is consumed, so no view of the page remains.
+            unsafe { page.set_block_size_raw(0) };
+        }
+        free_backing();
         // SAFETY: the caller completed arena release; this terminal witness
         // preserves only the consumed page identity and grants no access.
-        unsafe { DestroyedPage::new_unchecked(self.page()) }
+        unsafe { DestroyedPage::new_unchecked(page) }
     }
 }
 

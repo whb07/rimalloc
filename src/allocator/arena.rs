@@ -243,11 +243,11 @@ impl<'a> PendingFreshPage<'a> {
     /// # Safety
     /// The pending page metadata and ownership word must be fully initialized,
     /// and the page-map lifecycle must remain initialized through registration.
-    unsafe fn register(self, page: PagePtr) -> Option<RegisteredFreshPage<'a>> {
-        if unsafe { page.register_in_page_map() } {
+    unsafe fn register(self, page: HeldPage<'_>) -> Option<RegisteredFreshPage<'a>> {
+        if unsafe { page.live().register_in_page_map() } {
             Some(RegisteredFreshPage {
                 _pending: self,
-                page,
+                page: page.ptr(),
             })
         } else {
             None
@@ -342,7 +342,7 @@ impl Drop for RegisteredFreshPage<'_> {
     fn drop(&mut self) {
         // SAFETY: construction proves this exact page is registered; the
         // pending allocation remains live until its field drops afterward.
-        unsafe { self.page.unregister_from_page_map() };
+        unsafe { self.page.as_live().unregister_from_page_map() };
     }
 }
 
@@ -1169,7 +1169,7 @@ impl HeapToken<'_> {
         pending.set_initially_zero(memid.initially_zero());
         // SAFETY: all page metadata and the owner word are initialized above; the
         // pending backing and page-map lifecycle remain live through registration.
-        let registered = (unsafe { pending.register(page_ptr) })?;
+        let registered = (unsafe { pending.register(fresh) })?;
 
         let stats = self.stats();
         stats.pages.increase(1);
@@ -1236,7 +1236,7 @@ impl HeapToken<'_> {
                 // detached page with no used blocks; returning its owner to the
                 // abandoned state preserves the claimed thread-free owner bit.
                 unsafe { page.held().set_theap(None) };
-                model_event!(Abandon, page.ptr().as_ptr().addr());
+                model_event!(Abandon, page.held().addr());
                 // SAFETY: the failed-init page remains registered with stable MemId
                 // and geometry, has no used blocks or queue links, and the owner
                 // transition above established abandoned claimed ownership.
@@ -1371,17 +1371,15 @@ impl AllFreePage<'_, Abandoned> {
         // given up exactly once here, in the order the protocol requires.
 
         #[cfg(debug_assertions)]
-        unsafe {
+        {
             alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
             alloc_debug_assert!(
-                page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr.ptr())
+                unsafe { page_map::lookup(page_ptr.start().as_ptr()) } == Some(page_ptr.ptr())
             );
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.all_free());
             alloc_debug_assert!(page_ptr.is_abandoned());
-            alloc_debug_assert!(
-                page_ptr.ptr().queue_next().is_none() && page_ptr.ptr().queue_prev().is_none()
-            );
+            alloc_debug_assert!(self.is_unlinked());
         }
         let arena_membership = if page_ptr.memid().is_arena() {
             // SAFETY: an arena page keeps its start bit in its heap's table until
@@ -1424,19 +1422,19 @@ impl AllFreePage<'_, Abandoned> {
         }
 
         // Unregister the page before clearing its arena publication or backing.
-        model_event!(Release, page_ptr.ptr().as_ptr().addr());
+        model_event!(Release, page_ptr.addr());
         // SAFETY: the page is still registered, and this release is the only
         // one (see above).
-        unsafe { page_ptr.ptr().unregister_from_page_map() };
-        if crate::pal::HAS_TRANSPARENT_HUGE_PAGES && arena_membership.is_some() {
-            thp_pages_removed(unsafe { page_ptr.ptr().full_size() }.get());
-        }
+        unsafe { page_ptr.live().unregister_from_page_map() };
         // The page's backing, read while its metadata still describes a page:
         // an arena page's metadata slot is given up below.
         let slice_start = page_ptr.slice_start();
-        // SAFETY: the page is still live, with its memory identity set.
-        let full_size = unsafe { page_ptr.ptr().full_size() }.get();
+        let full_size = page_ptr.live().full_size().get();
         let memid = page_ptr.memid();
+        let is_arena = arena_membership.is_some();
+        if crate::pal::HAS_TRANSPARENT_HUGE_PAGES && is_arena {
+            thp_pages_removed(full_size);
+        }
         if let Some(membership) = arena_membership {
             let arena = membership.arena();
             let range = membership.range();
@@ -1462,17 +1460,13 @@ impl AllFreePage<'_, Abandoned> {
             } else {
                 alloc_debug_assert!(arena.slices_committed().all_set(slice_index, slice_count));
             }
-            // SAFETY: every arena page stores separated metadata in `pages_meta`;
-            // clear its block size immediately before releasing the backing. No
-            // view of the page is used after this: the slot no longer holds one.
-            unsafe { page_ptr.ptr().set_block_size_raw(0) };
         }
         // SAFETY: all registration and arena publication has been removed in the
-        // required order. Consume the backing once, and terminalize the all-free
-        // capability without any subsequent page access.
+        // required order. Clear separated arena metadata (when arena-backed),
+        // consume the backing once, and terminalize the all-free capability
+        // without any subsequent page access.
         unsafe {
-            free_slices(slice_start, full_size, memid);
-            self.into_destroyed_after_arena_free()
+            self.destroy_after_unregister(is_arena, || free_slices(slice_start, full_size, memid))
         }
     }
 }

@@ -817,6 +817,15 @@ impl Page {
     }
 
     /// # Safety
+    /// The page must be an abandoned arena page held by this thread that is
+    /// about to be published in its arena's abandoned bitmap.
+    #[inline(always)]
+    pub(crate) unsafe fn set_abandoned_mapped(&self) {
+        alloc_debug_assert!(self.is_abandoned() && !self.is_abandoned_mapped());
+        self.xthread_id.store_owner(PageOwnerId::AbandonedMapped);
+    }
+
+    /// # Safety
     /// The page must be abandoned-mapped, and the caller must have taken it
     /// out of its arena's abandoned map.
     #[inline(always)]

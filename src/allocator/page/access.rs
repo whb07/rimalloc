@@ -83,6 +83,12 @@ impl<'a> PageRef<'a> {
         self.page
     }
 
+    /// The page metadata's address, without escaping to a raw handle.
+    #[inline(always)]
+    pub(crate) fn addr(self) -> usize {
+        self.page.as_ptr().addr()
+    }
+
     /// The start of the page's slice range: the block area's aligned base in
     /// an arena, or the page metadata itself for an OS-backed page. It carries
     /// the provenance of the page's backing, which a reference to the metadata
@@ -136,6 +142,13 @@ impl<'a> HeldPage<'a> {
     #[inline(always)]
     pub(crate) const fn live(self) -> PageRef<'a> {
         self.page
+    }
+
+    /// The page metadata's address, for model trace events.
+    #[cfg(rimalloc_model_trace)]
+    #[inline(always)]
+    pub(crate) fn addr(self) -> usize {
+        self.page.addr()
     }
 
     /// The page's heap, live while the page is held: a heap is destroyed only

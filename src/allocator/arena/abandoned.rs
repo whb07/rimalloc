@@ -18,7 +18,7 @@ use crate::allocator::init::current_thread_id;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::page::{
     Abandoned, AbandonedPage, AllFreePage, OwnedAbandonedPage, PageAbandonOutcome,
-    PageFreeListOwner, PageOwnerId, Published, Unpublished, bin_from_block_size,
+    PageFreeListOwner, Published, Unpublished, bin_from_block_size,
 };
 #[cfg(debug_assertions)]
 use crate::allocator::page_map;
@@ -158,19 +158,16 @@ impl OwnedAbandonedPage<Unpublished> {
     pub(crate) fn abandon_to_arena(self, current_theap: ThreadHeapLocal<'_>) -> PageAbandonOutcome {
         let page_ptr = self.held();
         #[cfg(debug_assertions)]
-        // SAFETY: the owned abandon witness and caller contract keep this detached, non-all-free
-        // page's geometry, page-map entry, ownership, and links live and stable.
-        unsafe {
+        {
             alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
             alloc_debug_assert!(
-                page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr.ptr())
+                // SAFETY: a live page's block area is registered in the page map.
+                unsafe { page_map::lookup(page_ptr.start().as_ptr()) } == Some(page_ptr.ptr())
             );
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
             alloc_debug_assert!(!page_ptr.all_free());
-            alloc_debug_assert!(
-                page_ptr.ptr().queue_next().is_none() && page_ptr.ptr().queue_prev().is_none()
-            );
+            alloc_debug_assert!(self.is_unlinked());
         }
 
         let heap_ptr = page_ptr.heap();
@@ -202,12 +199,11 @@ impl OwnedAbandonedPage<Unpublished> {
                 alloc_debug_assert!(arena.slices_dirty().all_set(slice_index, slice_count));
             }
 
-            // SAFETY: the owned page keeps its aligned atomic thread-id field live;
-            // this owner publication precedes the arena abandoned bit.
-            let atomic_tid = unsafe { page_ptr.ptr().thread_id_cell() };
-            atomic_tid.store_owner(PageOwnerId::AbandonedMapped);
+            // SAFETY: the claimed live arena page is unpublished; this owner
+            // publication precedes setting its arena abandoned bit below.
+            unsafe { page_ptr.set_abandoned_mapped() };
             // Recorded before the bit is set, so no `find` can be stamped first.
-            model_event!(Map, page_ptr.ptr().as_ptr().addr());
+            model_event!(Map, page_ptr.addr());
             // The claim holds the page, so this transition alone sets its bit.
             let was_clear = arena_pages.abandoned(bin).set_bit(slice_index);
             let _ = was_clear;
@@ -301,7 +297,7 @@ impl OwnedAbandonedPage<Published> {
             // SAFETY: the claimed live page's aligned atomic owner field remains
             // stable; clearing mapped state preserves its abandoned ownership.
             unsafe { page_ptr.clear_abandoned_mapped() };
-            model_event!(Unmap, page_ptr.ptr().as_ptr().addr());
+            model_event!(Unmap, page_ptr.addr());
             // Decremented after the bitmap removal above.
             heap_ptr
                 .abandoned_count_cell(bin)

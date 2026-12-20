@@ -40,12 +40,14 @@ pub(crate) mod states;
 
 pub(crate) use access::{HeldPage, PageRef};
 pub(crate) use batch::{BatchValidationError, RemoteFreeBatch, detach_local_free_batch};
+#[cfg(any(test, feature = "bench-diagnostics"))]
+pub(crate) use model::PageOwnerId;
 #[cfg(any(test, rimalloc_c_malloc_fast))]
 pub(crate) use model::offsets;
 #[cfg(test)]
 pub(crate) use model::{AtomicPageThreadId, PageFlags, PageStart, PageThreadId};
 pub(crate) use model::{
-    FreePathKind, Page, PageBlockLayout, PageBlockRange, PageOwnerId, PagePtr, ThreadId, empty_page,
+    FreePathKind, Page, PageBlockLayout, PageBlockRange, PagePtr, ThreadId, empty_page,
 };
 pub(crate) use queues::{
     LocalNormalQueue, NormalPageQueue, PageQueue, PageQueueKind, PageQueuePtr,

@@ -14,7 +14,7 @@ use crate::allocator::memid::MemId;
 use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, Pinned, ReservedBytes};
 use crate::allocator::options::{self, error_message, warning_message};
 use crate::allocator::os;
-use crate::allocator::page::{LARGE_PAGE_SIZE, Page, PagePtr};
+use crate::allocator::page::{LARGE_PAGE_SIZE, Page, PagePtr, PageRef};
 #[cfg(rimalloc_os_process)]
 use crate::allocator::ptr::OsMemPtr;
 use crate::allocator::ptr::ptr_is_aligned;
@@ -138,7 +138,7 @@ unsafe fn lookup_unchecked<T>(p: *const T) -> Option<PagePtr> {
         let location = PageMapLocation::from_ptr(p).unwrap_unchecked();
         // SAFETY: valid-pointer lookups are already ordered after
         // `page_map::init`, `ensure_submap_at`, and
-        // `PagePtr::register_in_page_map` via allocation + hand-off
+        // `PageRef::register_in_page_map` via allocation + hand-off
         // (`free_resolves` / `userView` in the Lean model), and none of the
         // three slots is mutated again until after `p` is freed.
         // Arbitrary-pointer callers without hand-off must use
@@ -324,15 +324,11 @@ pub(super) fn registered_slices(first_slice_offset: usize, byte_len: usize) -> O
     Some(slices_for_size(first_slice_offset.checked_add(page_size)?))
 }
 
-/// # Safety
-/// `page` must identify live initialized page metadata whose allocation area, slice start, size, and
-/// backing remain readable and stable through coordinate derivation. Its area and slice start must
-/// belong to the same allocation with the area start no earlier than the slice start. Concurrent
-/// page-map teardown, page metadata relink, or backing release must be excluded.
-unsafe fn slice_range(page: PagePtr) -> Option<PageMapSliceSpan> {
-    // SAFETY: `PagePtr` proves live initialized page metadata for the
-    // registered block-area range.
-    let area = unsafe { page.as_live().area()? };
+/// The page-map entries that register `page`: from the slice its block area
+/// starts in, the [`registered_slices`] that cover it. `None` when the page has
+/// no block area or the span has no page-map coordinates.
+fn slice_range(page: PageRef<'_>) -> Option<PageMapSliceSpan> {
+    let area = page.area()?;
     let page_start = area.start();
     let first_slice_offset = page_start.as_ptr().addr() % ARENA_SLICE_SIZE;
     let slices = SliceCount::from_usize(registered_slices(first_slice_offset, area.byte_len())?)?;
@@ -721,23 +717,25 @@ unsafe fn clear_range(span: PageMapSliceSpan) {
     });
 }
 
-impl PagePtr {
+impl PageRef<'_> {
     /// # Safety
     ///
-    /// `self` must point to a live page whose page area and slice metadata are
-    /// initialized and stable for registration.
+    /// The page-map lifecycle must remain valid through registration, and the
+    /// page must not already be registered. Once this returns `true` other
+    /// threads reach the page through the map, so it must be fully initialized
+    /// and stay live until it is unregistered.
     #[inline(never)]
     pub(crate) unsafe fn register_in_page_map(self) -> bool {
-        alloc_debug_assert!(unsafe { ptr_is_aligned(self.as_live().slice_start(), PAGE_ALIGN) });
+        alloc_debug_assert!(ptr_is_aligned(self.slice_start(), PAGE_ALIGN));
         if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { init() } {
             return false;
         }
         alloc_debug_assert!(PAGE_MAP.load(Ordering::Acquire) != empty_top());
-        let Some(span) = (unsafe { slice_range(self) }) else {
+        let Some(span) = slice_range(self) else {
             alloc_debug_assert!(false);
             return false;
         };
-        if !unsafe { publish_range(self, span) } {
+        if !unsafe { publish_range(self.ptr(), span) } {
             unsafe { clear_range(span) };
             return false;
         }
@@ -746,17 +744,17 @@ impl PagePtr {
 
     /// # Safety
     ///
-    /// `self` must point to a previously registered live page whose slice metadata
-    /// remains valid for unregistering.
+    /// `self` must be a previously registered live page that is not
+    /// unregistered again.
     #[inline(never)]
     pub(crate) unsafe fn unregister_from_page_map(self) {
         let base = PAGE_MAP.load(Ordering::Acquire);
         alloc_debug_assert!(base != empty_top());
-        alloc_debug_assert!(unsafe { ptr_is_aligned(self.as_live().slice_start(), PAGE_ALIGN) });
+        alloc_debug_assert!(ptr_is_aligned(self.slice_start(), PAGE_ALIGN));
         if base == empty_top() {
             return;
         }
-        let Some(span) = (unsafe { slice_range(self) }) else {
+        let Some(span) = slice_range(self) else {
             alloc_debug_assert!(false);
             return;
         };
@@ -994,7 +992,7 @@ mod tests {
                 page.set_start_raw(ptr::without_provenance_mut::<u8>(page_start_addr));
                 page.set_block_size_raw(block_size);
                 page.set_reserved(crate::allocator::scalar::ReservedBlockCount::new(reserved));
-                slice_range(page).expect("valid page map coords")
+                slice_range(page.as_live()).expect("valid page map coords")
             };
 
             let registered_first_slice =

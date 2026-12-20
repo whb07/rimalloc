@@ -717,7 +717,7 @@ fn page_map_release_store_and_acquire_lookup_publish_page_metadata() {
                     Ok(0)
                 );
 
-                // `PagePtr::register_in_page_map` initializes page metadata before `store_release`.
+                // `PageRef::register_in_page_map` initializes page metadata before `store_release`.
                 cell_write(&state.page_meta, 0x1234);
                 state.submap_slot.store(1, LoomOrdering::Release);
             })

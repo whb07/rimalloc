@@ -321,7 +321,7 @@ fn os_free_backing_range_validates_interior_usable_geometry() {
 
     // With an uncommitted tail (Windows over-reserve without partial unmap),
     // the tail is excluded from `committed` even when `usable_size` spans to
-    // the end of the reservation (`PagePtr::full_size`).
+    // the end of the reservation (`PageRef::full_size`).
     let mut os_with_tail = os_memid(base, 64);
     os_with_tail.uncommitted_tail_pages = 1;
     let tailed =

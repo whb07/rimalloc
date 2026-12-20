@@ -584,7 +584,7 @@ impl<'a> PageArenaMembership<'a> {
 }
 
 fn page_full_size_from_base(
-    page_raw: *const Page,
+    page_addr: usize,
     base: Option<OsMemPtr>,
     os_size: usize,
 ) -> ReservedBytes {
@@ -592,7 +592,6 @@ fn page_full_size_from_base(
         return ReservedBytes::new(0);
     };
     let base_addr = base.as_ptr().addr();
-    let page_addr = page_raw.addr();
     alloc_debug_assert!(base_addr <= page_addr);
     let Some(presize) = page_addr.checked_sub(base_addr) else {
         return ReservedBytes::new(0);
@@ -601,18 +600,18 @@ fn page_full_size_from_base(
     ReservedBytes::new(os_size.saturating_sub(presize))
 }
 
-impl PagePtr {
-    pub(super) unsafe fn full_size(self) -> ReservedBytes {
-        let page_raw = self.as_ptr();
-        let memid = unsafe { self.as_live().memid() };
-        match memid {
+impl PageRef<'_> {
+    #[inline(always)]
+    pub(super) fn full_size(self) -> ReservedBytes {
+        let page_addr = self.addr();
+        match self.memid() {
             MemId::Arena { range, .. } => {
                 ReservedBytes::new(range.count_usize() * ARENA_SLICE_SIZE)
             }
-            MemId::Os { base, size, .. } => page_full_size_from_base(page_raw, base, size.get()),
+            MemId::Os { base, size, .. } => page_full_size_from_base(page_addr, base, size.get()),
             #[cfg(any(test, rimalloc_pal = "hooks"))]
             MemId::External { base, size, .. } => {
-                page_full_size_from_base(page_raw, base, size.get())
+                page_full_size_from_base(page_addr, base, size.get())
             }
             _ => ReservedBytes::new(0),
         }

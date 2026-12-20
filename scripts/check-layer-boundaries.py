@@ -113,7 +113,7 @@ def backend_modules_used(text: str) -> set[str]:
     return modules
 
 
-# Where target predicates may appear (see ARCHITECTURE.md).
+# Where target predicates may appear.
 PLATFORM_LAYER = ("src/pal/",)
 # Tier C: C ABI symbol aliases and fast-override assembly. `src/lib.rs` holds
 # the supported-target gate.

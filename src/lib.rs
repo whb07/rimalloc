@@ -102,19 +102,19 @@ compile_error!(
 #[cfg(any(feature = "std", miri))]
 extern crate std;
 
-// Target support, see `docs/platforms.md`. A target is claimed by exactly one
-// platform backend or rejected here with one error; `supported_target!` keeps
-// the rest of the crate out of the build so that error is the only one. The
-// claimed set repeats the backend selection in `src/pal/mod.rs`.
+// Target support: a target is claimed by exactly one platform backend or
+// rejected here with one error; `supported_target!` keeps the rest of the crate
+// out of the build so that error is the only one. The claimed set repeats the
+// backend selection in `src/pal/mod.rs`.
 macro_rules! supported_target {
     (@emit $claimed:meta; $($item:item)*) => {
         #[cfg(not(target_pointer_width = "64"))]
         compile_error!(
-            "rimalloc does not support this target: only 64-bit targets are supported (see docs/platforms.md)"
+            "rimalloc does not support this target: only 64-bit targets are supported"
         );
         #[cfg(all(target_pointer_width = "64", not($claimed)))]
         compile_error!(
-            "rimalloc does not support this target: no platform backend claims it (see docs/platforms.md)"
+            "rimalloc does not support this target: no platform backend claims it"
         );
         $(
             #[cfg(all(target_pointer_width = "64", $claimed))]
@@ -393,7 +393,7 @@ pub mod __capi {
 }
 
 /// The embedder interface of the no-OS backend, selected on `target_os =
-/// "none"` targets or with `--cfg rimalloc_pal="hooks"`. See `docs/platforms.md`.
+/// "none"` targets or with `--cfg rimalloc_pal="hooks"`.
 #[cfg(any(rimalloc_pal = "hooks", target_os = "none"))]
 pub use pal::hooks;
 

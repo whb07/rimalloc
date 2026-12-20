@@ -1522,7 +1522,7 @@ impl OwnedAbandonedPage<Published> {
     }
 }
 
-// Lazy transparent huge pages (Rust-only; `UPSTREAM_DIFF.md`).
+// Lazy transparent huge pages (Rust-only).
 /// Arena page bytes in use above which huge pages are requested.
 const THP_ARENA_THRESHOLD: usize = 32 * MIB;
 

@@ -116,7 +116,7 @@ fn upstream_bin4(size: usize) -> u8 {
     ((b << 1) + ((wsize >> (b - 1)) & 0x01) as u8) + 3
 }
 
-/// An owner free is reused by the next allocation of its size (LIFO, `UPSTREAM_DIFF.md`), and
+/// An owner free is reused by the next allocation of its size (LIFO), and
 /// `calloc` still zeroes it although its page's free list was fresh before.
 #[test]
 fn owner_frees_are_reused_first_and_calloc_still_zeroes() {

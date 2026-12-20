@@ -88,8 +88,8 @@ impl<'h> FullPage<'h> {
     }
 }
 
-/// Set once a thread other than the main thread initializes its allocator state (Rust-only;
-/// `UPSTREAM_DIFF.md`). Until then no other thread can reclaim an abandoned page, so full pages
+/// Set once a thread other than the main thread initializes its allocator state
+/// (Rust-only). Until then no other thread can reclaim an abandoned page, so full pages
 /// stay in their owner's full queue, where the owner's next free returns them without atomics.
 pub(crate) static PROCESS_MULTI_THREADED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -620,7 +620,7 @@ impl HeapToken<'_> {
         let mut count = 0usize;
         let mut candidate_limit = 0usize;
         // Full pages the search meets wait at the end of the queue, at most
-        // `retain` of them (`UPSTREAM_DIFF.md`); the walk stops when it reaches
+        // `retain` of them; the walk stops when it reaches
         // the first one it moved there.
         let retain = CompatPolicy::initial_full_retain(block_size, self.page_full_retain());
         let mut first_moved: Option<PagePtr> = None;

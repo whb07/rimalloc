@@ -407,7 +407,7 @@ fn validate_pointer_accepts_odd_offset_aligned_allocation() {
 /// Under the default reclaim-on-free mode, a free from another thread leaves an
 /// abandoned page abandoned even when that thread holds no page of its size;
 /// the page's own thread still reclaims it. C 3.3.2 adopts it into the empty
-/// queue there (`UPSTREAM_DIFF.md`).
+/// queue there.
 #[test]
 fn cross_thread_free_does_not_adopt_an_abandoned_page_into_an_empty_queue() {
     use crate::allocator::alloc::malloc;

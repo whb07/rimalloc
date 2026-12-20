@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile gate for the target matrix in docs/platforms.md.
+"""Compile gate for the supported and rejected target matrix.
 
 Each row names a target, a feature set and what `cargo build --lib` must do:
 
@@ -58,7 +58,7 @@ def status_of(target: str, features: tuple[str, ...]) -> str:
     return EXPECTED_FAIL if (target, features) in PENDING else REQUIRED
 
 
-# (target, features, status). Keep in step with docs/platforms.md.
+# (target, features, status). Keep in step with `supported_target!` in `src/lib.rs`.
 MATRIX: list[tuple[str, tuple[str, ...], str]] = [
     *[
         (target, features, status_of(target, features))

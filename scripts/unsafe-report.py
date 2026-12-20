@@ -3,7 +3,7 @@
 
 `unsafe` is meant to live only at the boundary (`BOUNDARY`: entry points, the
 OS and FFI, which cannot lose it) and in the trusted kernels listed in
-`KERNELS` (docs/unsafe-audit.md); every other module should reach zero and
+`KERNELS`; every other module should reach zero and
 then carry `#![deny(unsafe_code)]`, which the compiler enforces. This script
 only reports: lexical counts are a guide to the remaining work, not a safety
 result. The figures that track what callers still have to promise are the

@@ -195,12 +195,6 @@ def main() -> int:
         "docs/api-snapshots/tier-s-u.txt drifted; run scripts/check-api-inventory.py --write-tier-su-snapshot",
     )
 
-    api_doc = (ROOT / "docs/api-inventory.md").read_text()
-    for name in sorted(CORE_ROOT_ITEMS | FREESTANDING_ROOT_ITEMS):
-        require(f"`{name}`" in api_doc, f"docs/api-inventory.md must document `{name}`")
-    for macro in sorted(EXPECTED_EXPORTED_MACROS):
-        require(f"`{macro}!`" in api_doc, f"docs/api-inventory.md must document `{macro}!`")
-
     print(
         f"ok: minimalist Rust API verified ({len(CORE_ROOT_ITEMS)} core types, "
         f"{len(FREESTANDING_ROOT_ITEMS)} embedder module, {len(EXPECTED_EXPORTED_MACROS)} macro, "

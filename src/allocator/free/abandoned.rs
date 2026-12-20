@@ -185,7 +185,7 @@ impl OwnedAbandonedPage {
             // out: it stays abandoned for a thread that allocates its size
             // (`try_find_abandoned_page`). C 3.3.2 falls through here with a
             // limit of 0, which adopts the page whenever this thread has none
-            // of its size, past every check above (`UPSTREAM_DIFF.md`).
+            // of its size, past every check above.
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::abandoned_reclaim_fail_reclaim_disabled();
             return Err(self);

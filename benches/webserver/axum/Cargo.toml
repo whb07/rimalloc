@@ -1,7 +1,7 @@
 # TechEmpower FrameworkBenchmarks axum test (frameworks/Rust/axum, revision 57d92fbe),
 # trimmed to the json, plaintext, and fortunes tests. Fortunes reads SQLite instead of
 # Postgres, and the server uses the system allocator so the benchmark runner can inject the
-# allocator under test with LD_PRELOAD. See README.md.
+# allocator under test with LD_PRELOAD.
 [package]
 name = "axum-techempower"
 version = "0.3.0"

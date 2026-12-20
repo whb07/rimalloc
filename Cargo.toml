@@ -21,18 +21,13 @@ include = [
   "/clippy.toml",
   "/README.md",
   "/LICENSE",
-  "/CHANGELOG.md",
-  "/SECURITY.md",
-  "/CONTRIBUTING.md",
   "/src/**",
   "/include/**",
   "/tests/**",
   "/examples/**",
   "/benches/**",
   "/benchmarks/**",
-  "/docs/**",
   "/build.rs",
-  "/UPSTREAM_DIFF.md",
 ]
 
 [lib]

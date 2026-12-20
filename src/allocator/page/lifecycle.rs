@@ -60,7 +60,7 @@ unsafe fn collect_page_free_lists<O: PageFreeListOwner>(owner: &O, force: bool) 
     let remote = unsafe { page_ptr.thread_free_cell().detach_head() };
     if !remote.is_empty() {
         #[cfg(rimalloc_model_trace)]
-        let collect = crate::allocator::model_trace::CollectStamp::new(page_ptr);
+        let collect = crate::allocator::model_trace::CollectStamp::new(owner.held());
         let local = owner.held().local_free();
         unsafe { owner.collect_remote(remote, local) };
         #[cfg(rimalloc_model_trace)]
@@ -175,7 +175,7 @@ impl<S> OwnedAbandonedPage<S> {
         model_event!(
             Partly,
             page_ptr.ptr().as_ptr().addr(),
-            crate::allocator::model_trace::used(page_ptr.ptr())
+            page_ptr.used().get()
         );
 
         remote_head.leave_published();

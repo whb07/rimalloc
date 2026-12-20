@@ -184,7 +184,7 @@ impl<'h> AllFreePage<'h, Active> {
             // SAFETY: no block of an all-free page is in use, interior or not;
             // a page linked in a queue is not abandoned.
             let theap_ptr = unsafe {
-                page_ptr.set_has_interior_pointers(false);
+                page_ptr.clear_has_interior_pointers();
                 page_ptr.theap()
             };
             page_ptr.set_retire_expire(Some(CompatPolicy::retire_expire(page_ptr.block_size())));
@@ -195,12 +195,14 @@ impl<'h> AllFreePage<'h, Active> {
                 if STATS_ENABLED {
                     theap_ptr.as_ref().stats().pages_retire.increase(1);
                 }
-                let index = theap_ptr.queue_index(queue);
-                alloc_debug_assert!(index < BIN_FULL);
-                let (min, max) = theap_ptr.as_ref().retired_bounds();
-                theap_ptr
-                    .as_ref()
-                    .set_retired_bounds(min.min(index), max.max(index));
+                let index = theap_ptr.as_ref().queue_index_of(queue.as_ref());
+                alloc_debug_assert!(index.is_some_and(|i| i < BIN_FULL));
+                if let Some(index) = index {
+                    let (min, max) = theap_ptr.as_ref().retired_bounds();
+                    theap_ptr
+                        .as_ref()
+                        .set_retired_bounds(min.min(index), max.max(index));
+                }
             }
             alloc_debug_assert!(page_ptr.all_free());
             return;
@@ -224,7 +226,7 @@ impl<'h> AllFreePage<'h, Detached> {
     fn free_detached(self) -> DestroyedPage {
         alloc_debug_assert!(self.held().all_free());
         // SAFETY: no block of an all-free page is in use, interior or not.
-        unsafe { self.held().set_has_interior_pointers(false) };
+        unsafe { self.held().clear_has_interior_pointers() };
         let scope = ThreadScope::new();
         let owner = self.owner(&scope);
         let tld = owner.tld();
@@ -461,7 +463,7 @@ impl HeapToken<'_> {
 
         // SAFETY: the caller exclusively owns the current-thread page's capacity/free-list mutation;
         // backing and commit callback state remain valid. Failure leaves the same Uninit capability.
-        model_event!(@record_init page_ptr);
+        model_event!(@record_init page.live());
         if self.extend_page_free(page).is_err() {
             return Err(page_uninit);
         }
@@ -762,8 +764,8 @@ impl HeapToken<'_> {
         alloc_debug_assert!(queue.ptr() == unsafe { candidate.page().queue() });
         let queued = candidate.move_to_front();
         queued.held().reset_retire_expire();
-        model_event!(@lpage LSelect, queued.page());
-        model_event!(@record_queue self.ptr(), queue.ptr());
+        model_event!(@lpage LSelect, &queued.held());
+        model_event!(@record_queue self, &local_queue);
         #[cfg(feature = "bench-diagnostics")]
         {
             bench_diagnostics::page_queue_search(count, true, failed_extend);

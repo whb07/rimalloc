@@ -172,7 +172,7 @@ impl ThreadHeapLocal<'_> {
                 {
                     return Err(crate::AllocError);
                 }
-                model_event!(@record_extend page_ptr.ptr(), needed_commit - committed.get());
+                model_event!(@record_commit page_ptr.memid(), needed_commit - committed.get());
                 unsafe {
                     page_ptr.set_slice_committed(core::num::NonZeroUsize::new(needed_commit));
                 }
@@ -204,7 +204,7 @@ impl ThreadHeapLocal<'_> {
             Extend,
             page_ptr.ptr().as_ptr().addr(),
             extend,
-            crate::allocator::model_trace::capacity(page_ptr.ptr())
+            page_ptr.capacity().get()
         );
         if STATS_ENABLED {
             self.stats().page_committed.increase(extend * bsize);

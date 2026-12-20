@@ -590,6 +590,18 @@ impl SharedPage {
         self.flags().contains(PageFlags::HAS_INTERIOR_POINTERS)
     }
 
+    /// Marks the page as having interior (over-aligned or guarded) user pointers.
+    ///
+    /// Valid for any live page, even if already abandoned (`markInterior` in
+    /// `formal/Rimalloc/Model/Protocol.lean`): the update is an atomic `fetch_or`
+    /// on `xthread_id`, and conservatively setting the flag cannot break safety.
+    #[inline(always)]
+    pub(crate) fn mark_has_interior_pointers(&self) {
+        self.0
+            .xthread_id
+            .set_flags(PageFlags::HAS_INTERIOR_POINTERS, true);
+    }
+
     #[inline(always)]
     pub(crate) fn is_in_full(&self) -> bool {
         self.flags().contains(PageFlags::IN_FULL_QUEUE)
@@ -625,14 +637,6 @@ impl SharedPage {
 /// does when unsafe code relies on its value: a free list must be made of this
 /// page's free blocks, `used` must count its allocated blocks, and so on.
 impl Page {
-    /// This page as a raw handle, for trace events.
-    #[cfg(rimalloc_model_trace)]
-    #[inline(always)]
-    fn traced(&self) -> PagePtr {
-        // SAFETY: a reference is not null.
-        unsafe { PagePtr::new_unchecked(ptr::from_ref(self).cast_mut()) }
-    }
-
     #[inline(always)]
     pub(crate) fn used(&self) -> UsedBlockCount {
         UsedBlockCount::new(self.used.get())
@@ -773,7 +777,7 @@ impl Page {
     #[inline(always)]
     pub(crate) fn set_retire_expire(&self, expire: Option<NonZeroU8>) {
         self.retire_expire.set(expire.map_or(0, NonZeroU8::get));
-        model_event!(@lpage LRetire, self.traced());
+        model_event!(@lpage LRetire, self);
     }
 
     #[inline(always)]
@@ -792,16 +796,17 @@ impl Page {
         next
     }
 
+    /// Clears the interior-pointer flag on a held page (`clearInterior` in
+    /// `formal/Rimalloc/Model/Protocol.lean`).
+    ///
     /// # Safety
     /// The page must have no block allocated from it with an interior
-    /// (over-aligned) user pointer when `has_aligned` is false.
+    /// (over-aligned or guarded) user pointer.
     #[inline(always)]
-    pub(crate) unsafe fn set_has_interior_pointers(&self, has_aligned: bool) {
+    pub(crate) unsafe fn clear_has_interior_pointers(&self) {
         self.xthread_id
-            .set_flags(PageFlags::HAS_INTERIOR_POINTERS, has_aligned);
-        if !has_aligned {
-            model_event!(Uninterior, ptr::from_ref(self).addr());
-        }
+            .set_flags(PageFlags::HAS_INTERIOR_POINTERS, false);
+        model_event!(Uninterior, ptr::from_ref(self).addr());
     }
 
     /// # Safety

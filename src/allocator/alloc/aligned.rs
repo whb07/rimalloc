@@ -275,11 +275,14 @@ impl ThreadHeapProbe<'_> {
         let aligned_p = aligned_ptr.as_ptr().cast::<c_void>();
         let page_ptr = unsafe { page_map::lookup(p).unwrap_unchecked() };
         let block_ptr = BlockPtr::from_non_null(block.ptr.cast());
-        unsafe { page_ptr.as_held().set_has_interior_pointers(true) };
+        // SAFETY: `p` is a live allocation owned by this caller, so its page stays
+        // live even if the allocation filled and abandoned it (`markInterior`).
+        let page = unsafe { page_ptr.as_live() };
+        page.mark_has_interior_pointers();
         model_event!(
             Interior,
             page_ptr.as_ptr().addr(),
-            crate::allocator::model_trace::block_index(page_ptr, p.cast()),
+            crate::allocator::model_trace::block_index(&page, p.cast()),
             adjust
         );
         if GUARDED_MODE && adjust >= size_of::<Block>() {
@@ -288,12 +291,10 @@ impl ThreadHeapProbe<'_> {
             }
         }
         // SAFETY: the block is the unguarded allocation this thread just made.
-        let live = unsafe { LiveBlock::new_unchecked(page_ptr.as_live(), block_ptr, false) };
+        let live = unsafe { LiveBlock::new_unchecked(page, block_ptr, false) };
         live.shrink_padding(adjust + size);
 
-        alloc_debug_assert!(
-            unsafe { page_ptr.as_live().usable_block_size() }.get() >= adjust + size
-        );
+        alloc_debug_assert!(page.usable_block_size().get() >= adjust + size);
         alloc_debug_assert!(
             aligned_p
                 .addr()

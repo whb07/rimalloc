@@ -369,10 +369,29 @@ impl ThreadHeap {
         }
     }
 
-    /// The first entry of the page-queue table, for computing a queue's index.
+    /// The first entry of the page-queue table, for checking queue membership.
     #[inline(always)]
     pub(crate) fn page_queues_base(&self) -> *mut PageQueue {
         self.pages.as_ptr().cast_mut()
+    }
+
+    /// The index of `queue` in this heap's page-queue table, or `None` if
+    /// `queue` is not an entry of `self.pages`.
+    #[inline]
+    pub(crate) fn queue_index_of(&self, queue: &PageQueue) -> Option<usize> {
+        let base = ptr::from_ref(&self.pages[0]).addr();
+        let stride = size_of::<PageQueue>();
+        let offset = ptr::from_ref(queue).addr().checked_sub(base)?;
+        let index = offset / stride;
+        (offset.is_multiple_of(stride) && index < self.pages.len()).then_some(index)
+    }
+
+    /// The direct-cache slot for `bin`, or `None` if uninitialized.
+    #[inline(always)]
+    pub(crate) fn direct_page_opt(&self, bin: DirectBin) -> Option<PagePtr> {
+        self.pages_free_direct.as_array_of_cells()[bin.get() as usize]
+            .get()
+            .map(PagePtr::from_non_null)
     }
 
     /// # Safety
@@ -380,9 +399,8 @@ impl ThreadHeap {
     /// sentinel or a live page pointer, never null.
     #[inline(always)]
     pub(crate) unsafe fn direct_page(&self, bin: DirectBin) -> PagePtr {
-        let slot = self.pages_free_direct.as_array_of_cells()[bin.get() as usize].get();
         // SAFETY: the initialized direct cache never contains null slots.
-        unsafe { PagePtr::from_non_null(slot.unwrap_unchecked()) }
+        unsafe { self.direct_page_opt(bin).unwrap_unchecked() }
     }
 
     /// # Safety

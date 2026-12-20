@@ -9,6 +9,7 @@
 //! reserves the event's slot with one `SeqCst` `fetch_add`, which is also its
 //! stamp. The buffer is a fixed static array, so recording never allocates.
 //! `formal/Rimalloc/Trace.lean` documents each operation and its arguments.
+#![deny(unsafe_code)]
 
 /// Record one model step, e.g. `model_event!(Alloc, page_addr, block, used)`.
 /// Arguments are converted with `as usize` and are evaluated only in
@@ -47,8 +48,9 @@ pub(crate) mod recorder {
 
     use crate::allocator::config::{ARENA_SLICE_SIZE, slices_for_size};
     use crate::allocator::memid::MemId;
-    use crate::allocator::page::{PageBlockLayout, PagePtr, PageQueuePtr};
-    use crate::allocator::thread_heap::ThreadHeapPtr;
+    use crate::allocator::page::model::SharedPage;
+    use crate::allocator::page::{HeldPage, Page, PageBlockLayout, PageQueue, PageRef};
+    use crate::allocator::thread_heap::ThreadHeap;
 
     /// Declares `Op` and `NAMES` from one table of operations and their
     /// names in the trace format.
@@ -168,53 +170,42 @@ pub(crate) mod recorder {
     /// A `collect`, stamped right after the thread-free detach (so a push
     /// stamped later is not in it) and recorded by `finish` once the detached
     /// blocks are collected.
-    pub(crate) struct CollectStamp {
+    pub(crate) struct CollectStamp<'a> {
         stamp: Reserved,
-        page: PagePtr,
+        page: HeldPage<'a>,
         used_before: usize,
     }
 
-    impl CollectStamp {
-        pub(crate) fn new(page: PagePtr) -> Self {
+    impl<'a> CollectStamp<'a> {
+        pub(crate) fn new(page: HeldPage<'a>) -> Self {
             Self {
                 stamp: reserve(),
                 page,
-                used_before: used(page),
+                used_before: usize::from(page.used().get()),
             }
         }
 
         pub(crate) fn finish(self) {
-            let used = used(self.page);
+            let used = usize::from(self.page.used().get());
             self.stamp.fill(
                 Op::Collect,
-                &[self.page.as_ptr().addr(), self.used_before - used, used],
+                &[
+                    core::ptr::from_ref::<Page>(&self.page).addr(),
+                    self.used_before - used,
+                    used,
+                ],
             );
         }
     }
 
     /// The index of `block` in `page`, or `usize::MAX` (which the replayer
     /// rejects) if it is not one of the page's blocks.
-    pub(crate) fn block_index(page: PagePtr, block: *const u8) -> usize {
-        // SAFETY: trace builds call this only on live pages they are operating on.
-        unsafe {
-            let reserved = page.as_live().reserved().get() as usize;
-            PageBlockLayout::from_current_page(&page.as_live())
-                .and_then(|layout| layout.nonempty_range(0, reserved))
-                .and_then(|range| range.index_of(block.cast()))
-                .unwrap_or(usize::MAX)
-        }
-    }
-
-    /// The page's `used` count.
-    pub(crate) fn used(page: PagePtr) -> usize {
-        // SAFETY: trace builds call this only on live pages they are operating on.
-        usize::from(unsafe { page.as_held().used().get() })
-    }
-
-    /// The page's capacity.
-    pub(crate) fn capacity(page: PagePtr) -> usize {
-        // SAFETY: trace builds call this only on live pages they are operating on.
-        usize::from(unsafe { page.as_held().capacity().get() })
+    pub(crate) fn block_index(page: &SharedPage, block: *const u8) -> usize {
+        let reserved = page.reserved().get() as usize;
+        PageBlockLayout::from_current_page(page)
+            .and_then(|layout| layout.nonempty_range(0, reserved))
+            .and_then(|range| range.index_of(block.cast()))
+            .unwrap_or(usize::MAX)
     }
 
     /// Record `op` (`cextend` or `crelease`) for `bytes` of the arena range
@@ -238,12 +229,6 @@ pub(crate) mod recorder {
         record_slices(Op::CExtend, memid, bytes);
     }
 
-    /// Record `cextend` for a page that committed `bytes` more on demand.
-    pub(crate) fn record_extend(page: PagePtr, bytes: usize) {
-        // SAFETY: trace builds call this only on the live page being extended.
-        record_commit(unsafe { page.as_live().memid() }, bytes);
-    }
-
     /// Record `crelease` for an arena range given back with `committed`
     /// bytes committed on demand (0 when it was committed at setup).
     pub(crate) fn record_release(memid: MemId, committed: usize) {
@@ -252,19 +237,12 @@ pub(crate) mod recorder {
 
     /// Record a page-queue event (`l…`) for `page`: its heap, the page, its
     /// in-full flag and retire countdown after the operation, then `extra`.
-    pub(crate) fn record_page_event(op: Op, page: PagePtr, extra: &[usize]) {
+    pub(crate) fn record_page_event(op: Op, page: &Page, extra: &[usize]) {
         let mut args = [0usize; MAX_ARGS];
-        // SAFETY: trace builds call this only on live page metadata, right
-        // after a queue operation of its owning heap.
-        unsafe {
-            args[0] = page.as_held().theap_raw().addr();
-            args[2] = usize::from(page.as_live().is_in_full());
-            args[3] = page
-                .as_held()
-                .retire_expire()
-                .map_or(0, |r| usize::from(r.get()));
-        }
-        args[1] = page.as_ptr().addr();
+        args[0] = page.theap_raw().addr();
+        args[1] = core::ptr::from_ref(page).addr();
+        args[2] = usize::from(page.is_in_full());
+        args[3] = page.retire_expire().map_or(0, |r| usize::from(r.get()));
         args[4..4 + extra.len()].copy_from_slice(extra);
         record(op, &args[..4 + extra.len()]);
     }
@@ -272,80 +250,60 @@ pub(crate) mod recorder {
     /// Record `lobs`: queue `queue` of `theap` as Rust sees it (count, first
     /// page, direct-cache page; 0 for none or the empty page), and the heap's
     /// page count.
-    pub(crate) fn record_queue(theap: ThreadHeapPtr, queue: PageQueuePtr) {
+    pub(crate) fn record_queue(theap: &ThreadHeap, queue: &PageQueue) {
         use crate::allocator::config::SMALL_SIZE_MAX;
         use crate::allocator::page::bins::direct_bin_from_size;
         use crate::allocator::page::empty_page;
-        // SAFETY: trace builds call this only on the live owning heap and one
-        // of its queues, right after a queue operation.
-        let args = unsafe {
-            let index = theap.queue_index(queue);
-            let direct = match queue.as_ref().block_size() {
-                Some(size) if size.get() <= SMALL_SIZE_MAX => {
-                    let page = theap.as_ref().direct_page(direct_bin_from_size(size.get()));
-                    if page == empty_page() {
-                        0
-                    } else {
-                        page.as_ptr().addr()
-                    }
-                }
-                _ => 0,
-            };
-            [
-                theap.as_ptr().addr(),
-                index,
-                queue.as_ref().count(),
-                queue.as_ref().first().map_or(0, |p| p.as_ptr().addr()),
-                direct,
-                theap.as_ref().page_count(),
-            ]
-        };
+        let index = theap.queue_index_of(queue).unwrap_or(usize::MAX);
+        let direct = queue
+            .block_size()
+            .filter(|size| size.get() <= SMALL_SIZE_MAX)
+            .and_then(|size| theap.direct_page_opt(direct_bin_from_size(size.get())))
+            .filter(|&page| page != empty_page())
+            .map_or(0, |page| page.as_ptr().addr());
+        let args = [
+            core::ptr::from_ref(theap).addr(),
+            index,
+            queue.count(),
+            queue.first().map_or(0, |p| p.as_ptr().addr()),
+            direct,
+            theap.page_count(),
+        ];
         record(Op::LObs, &args);
-    }
-
-    /// Record `crelease` for a page given back to its arena.
-    pub(crate) fn record_release_page(page: PagePtr) {
-        // SAFETY: trace builds call this only on the live page being released.
-        let (memid, committed) =
-            unsafe { (page.as_live().memid(), page.as_held().slice_committed()) };
-        record_release(memid, committed.map_or(0, core::num::NonZeroUsize::get));
     }
 
     /// Record `init` for a page whose geometry and owner are initialized: its
     /// arena and first slice (for an OS-backed page, its own address and slice
     /// 0), slice count, block size, first-block offset and reserved count.
-    pub(crate) fn record_init(page: PagePtr) {
-        // SAFETY: trace builds call this only on the live page being initialized.
-        unsafe {
-            let Some(area) = page.as_live().area() else {
-                return;
-            };
-            let offset = page.as_live().slice_offset_of(0);
-            let (arena, first, count) = match page.as_live().memid().as_arena() {
-                Some(arena) => (
-                    arena.arena().as_ptr().addr(),
-                    arena.range().start_usize(),
-                    arena.range().count_usize(),
-                ),
-                None => (
-                    page.as_live().slice_start().addr(),
-                    0,
-                    slices_for_size(offset + area.byte_len()),
-                ),
-            };
-            record(
-                Op::Init,
-                &[
-                    page.as_ptr().addr(),
-                    arena,
-                    first,
-                    count,
-                    page.as_live().block_size().get(),
-                    offset,
-                    page.as_live().reserved().get() as usize,
-                ],
-            );
-        }
+    pub(crate) fn record_init(page: PageRef<'_>) {
+        let Some(area) = page.area() else {
+            return;
+        };
+        let offset = page.slice_offset_of(0);
+        let (arena, first, count) = match page.memid().as_arena() {
+            Some(arena) => (
+                arena.arena().as_ptr().addr(),
+                arena.range().start_usize(),
+                arena.range().count_usize(),
+            ),
+            None => (
+                page.slice_start().addr(),
+                0,
+                slices_for_size(offset + area.byte_len()),
+            ),
+        };
+        record(
+            Op::Init,
+            &[
+                core::ptr::from_ref::<SharedPage>(&page).addr(),
+                arena,
+                first,
+                count,
+                page.block_size().get(),
+                offset,
+                page.reserved().get() as usize,
+            ],
+        );
     }
 
     /// Why a trace could not be written.

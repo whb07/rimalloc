@@ -620,12 +620,14 @@ impl<'h> QueuedPage<'h, NormalQueue> {
         // queue of the thread heap that owns it, which this thread owns. The
         // move keeps it linked exactly once and sets its flag to match.
         unsafe {
-            let to = self.page.as_held().theap().as_ref().page_queue(Bin::FULL);
+            let held = self.held();
+            let theap = held.theap();
+            let to = theap.as_ref().page_queue(Bin::FULL);
             to.enqueue_from(self.queue, self.page);
-            self.page.as_held().set_in_full(true);
-            model_event!(@lpage LToFull, self.page);
-            model_event!(@record_queue self.page.as_held().theap(), self.queue);
-            model_event!(@record_queue self.page.as_held().theap(), to);
+            held.set_in_full(true);
+            model_event!(@lpage LToFull, &held);
+            model_event!(@record_queue theap.as_ref(), self.queue.as_ref());
+            model_event!(@record_queue theap.as_ref(), to.as_ref());
             FullPage::new_unchecked(self.page)
         }
     }
@@ -676,17 +678,19 @@ impl<'h> QueuedPage<'h, FullQueue> {
         // it linked exactly once and clears its flag to match.
         unsafe {
             let page = self.page;
-            let bin = if page.as_live().is_huge() {
+            let held = self.held();
+            let bin = if held.is_huge() {
                 Bin::HUGE
             } else {
-                bin_from_block_size(page.as_live().block_size())
+                bin_from_block_size(held.block_size())
             };
-            let to = page.as_held().theap().as_ref().page_queue(bin);
+            let theap = held.theap();
+            let to = theap.as_ref().page_queue(bin);
             to.enqueue_from(self.queue, page);
-            page.as_held().set_in_full(false);
-            model_event!(@lpage LUnfull, page);
-            model_event!(@record_queue page.as_held().theap(), self.queue);
-            model_event!(@record_queue page.as_held().theap(), to);
+            held.set_in_full(false);
+            model_event!(@lpage LUnfull, &held);
+            model_event!(@record_queue theap.as_ref(), self.queue.as_ref());
+            model_event!(@record_queue theap.as_ref(), to.as_ref());
             ActivePage::new_unchecked(page)
         }
     }
@@ -841,9 +845,10 @@ impl PageQueuePtr {
             }
             theap_ptr.as_ref().dec_page_count();
             self.as_ref().decrement_count();
-            page_ptr.as_held().set_in_full(false);
-            model_event!(@lpage LRemove, page_ptr);
-            model_event!(@record_queue theap_ptr, self);
+            let held = page_ptr.as_held();
+            held.set_in_full(false);
+            model_event!(@lpage LRemove, &held);
+            model_event!(@record_queue theap_ptr.as_ref(), self.as_ref());
         }
     }
 
@@ -969,7 +974,8 @@ impl ThreadHeapLocal<'_> {
         // SAFETY: the successful preflight and function contract give exclusive local ownership of
         // every affected link, flag, queue/count, cache, and heap-count field.
         unsafe {
-            page.as_held().set_in_full(queue.as_ref().is_full());
+            let held = page.as_held();
+            held.set_in_full(queue.as_ref().is_full());
             let front_changed = if at_end {
                 queue.push_back_node(page)
             } else {
@@ -981,8 +987,13 @@ impl ThreadHeapLocal<'_> {
                 self.ptr().sync_direct_cache(queue);
             }
             self.inc_page_count();
-            model_event!(@lpage LPush, page, self.ptr().queue_index(queue), at_end);
-            model_event!(@record_queue self.ptr(), queue);
+            model_event!(
+                @lpage LPush,
+                &held,
+                self.queue_index_of(queue.as_ref()).unwrap_or(usize::MAX),
+                at_end
+            );
+            model_event!(@record_queue &self, queue.as_ref());
         }
     }
 
@@ -1046,13 +1057,6 @@ impl ThreadHeapPtr {
             let queue = pq.as_ptr().addr();
             queue >= start.addr() && queue <= end
         }
-    }
-
-    /// # Safety
-    /// `queue` must point into `self`'s page queue table.
-    #[inline]
-    pub(crate) unsafe fn queue_index(self, queue: PageQueuePtr) -> usize {
-        unsafe { queue.as_ptr().offset_from(self.as_ref().page_queues_base()) as usize }
     }
 
     /// # Safety

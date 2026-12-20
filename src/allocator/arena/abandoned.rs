@@ -56,7 +56,7 @@ impl OwnedAbandonedPage<Published> {
                 let local_free = self.held().local_free();
                 let detached = atomic_tf.detach_head();
                 #[cfg(rimalloc_model_trace)]
-                let collect = crate::allocator::model_trace::CollectStamp::new(self.page());
+                let collect = crate::allocator::model_trace::CollectStamp::new(self.held());
                 // SAFETY: the page's owner just detached this chain from its
                 // thread-free word.
                 unsafe { self.collect_remote(detached, local_free) };

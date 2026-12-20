@@ -50,14 +50,10 @@ impl GuardedBlock {
             return Some(unsafe { UserPtr::new_unchecked(block.cast()) });
         }
         // SAFETY: the caller keeps this nonnull block's page metadata live and
-        // stable while its page identity is derived.
-        let page = unsafe { page_map::lookup(block).unwrap_unchecked() };
-        // SAFETY: this guarded allocation exclusively owns non-atomic page metadata
-        // and publishes the interior-pointer state before geometry validation.
-        unsafe { page.as_held().set_has_interior_pointers(true) };
-        // SAFETY: the caller keeps the page's initialized block-size metadata live
-        // and stable through this operation.
-        let block_size = unsafe { page.as_live().block_size().get() };
+        // stable while its page identity is derived (even if full and abandoned).
+        let page = unsafe { page_map::lookup(block).unwrap_unchecked().as_live() };
+        page.mark_has_interior_pointers();
+        let block_size = page.block_size().get();
         // SAFETY: allocator initialization keeps this nonzero OS-page configuration
         // frozen and readable for the guarded allocation operation.
         let os_page_size = os::page_size();
@@ -74,11 +70,7 @@ impl GuardedBlock {
         let guard_page = unsafe { block.cast::<u8>().add(block_size - os_page_size) };
         alloc_debug_assert!(ptr_is_aligned(block, os_page_size));
         alloc_debug_assert!(ptr_is_aligned(guard_page, os_page_size));
-        // SAFETY: the initialized MemId remains stable. Its pinned read deliberately
-        // precedes the repeated alignment read, preserving the original short circuit.
-        if !unsafe { page.as_live().memid().is_pinned() }
-            && ptr_is_aligned(guard_page, os_page_size)
-        {
+        if !page.memid().is_pinned() && ptr_is_aligned(guard_page, os_page_size) {
             // SAFETY: the validated trailing guard page is live, aligned, and
             // suitable for the synchronous OS protection primitive when unpinned.
             let ok = unsafe { os::protect(guard_page, os_page_size) };
@@ -101,7 +93,7 @@ impl GuardedBlock {
         unsafe {
             let p = block.cast::<u8>().add(offset);
             alloc_debug_assert!(p == guard_page.sub(obj_size));
-            alloc_debug_assert!(page_map::lookup(p) == Some(page));
+            alloc_debug_assert!(page_map::lookup(p) == Some(page.ptr()));
             tracking::mem_noaccess(block, offset);
             tracking::mem_undefined(p, obj_size);
             tracking::mem_defined(block, size_of::<Block>());

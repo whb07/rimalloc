@@ -1444,8 +1444,12 @@ impl AllFreePage<'_, Abandoned> {
             let slice_count = range.count_usize();
             let arena_pages = membership.arena_pages();
             arena_pages.pages().clear_bit(slice_index);
-            model_event!(@record_release_page page_ptr.ptr());
-            if let Some(committed) = page_ptr.slice_committed() {
+            let committed = page_ptr.slice_committed();
+            model_event!(
+                @record_release memid,
+                committed.map_or(0, core::num::NonZeroUsize::get)
+            );
+            if let Some(committed) = committed {
                 // SAFETY: the decoded arena range bounds `committed`; publish
                 // committed coverage and reconcile tail stats after clearing the page bit.
                 // Negative control for the trace replay: forget the on-demand commits.

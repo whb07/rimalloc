@@ -556,13 +556,17 @@ impl<'h> AvailablePage<'h> {
             held.set_free_raw(next);
             held.set_used(held.used().increment_wrapping());
         }
+        let active = unsafe { ActivePage::new_unchecked(page) };
         model_event!(
             Alloc,
             page.as_ptr().addr(),
-            crate::allocator::model_trace::block_index(page, block.as_ptr().as_ptr().cast()),
-            crate::allocator::model_trace::used(page)
+            crate::allocator::model_trace::block_index(
+                &active.held(),
+                block.as_ptr().as_ptr().cast()
+            ),
+            active.held().used().get()
         );
-        (block, unsafe { ActivePage::new_unchecked(page) })
+        (block, active)
     }
 }
 
@@ -622,7 +626,7 @@ impl ForeignPage {
         #[cfg(rimalloc_model_trace)]
         let (page_addr, block_index) = (
             page_ptr.ptr().as_ptr().addr(),
-            crate::allocator::model_trace::block_index(page_ptr.ptr(), block.as_ptr().cast()),
+            crate::allocator::model_trace::block_index(&page_ptr, block.as_ptr().cast()),
         );
         let mut expected = atomic_tf.load_relaxed();
         let (previous, published) = loop {
@@ -707,7 +711,7 @@ impl<'h> LocalPage<'h> {
         let page = self.held();
         #[cfg(rimalloc_model_trace)]
         let index =
-            crate::allocator::model_trace::block_index(page.ptr(), block.as_ptr().as_ptr().cast());
+            crate::allocator::model_trace::block_index(&page, block.as_ptr().as_ptr().cast());
         let free = page.free();
         let new_free = unsafe { free.push(&self, block) };
         let used = unsafe {

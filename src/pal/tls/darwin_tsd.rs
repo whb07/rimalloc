@@ -9,13 +9,13 @@
 //! `_tlv_exit` in teardown.
 
 use core::arch::asm;
+use core::num::NonZeroUsize;
 
 #[path = "lazy_key.rs"]
 mod lazy_key;
 
 use lazy_key::LazyKey;
 
-use crate::allocator::page::ThreadId;
 use crate::pal::contract::{self, ThreadSlot};
 
 const TSD_SLOT_PTHREAD_SELF: usize = 0;
@@ -97,7 +97,9 @@ fn cold_key<const SLOT: usize>() -> &'static LazyKey {
 
 pub(crate) struct Tls;
 
-impl contract::Tls for Tls {
+// SAFETY: Darwin TSD slots 108/109 and lazy pthread keys move raw words without
+// re-entering the allocator; `pthread_t` in TSD slot 0 is unique and aligned.
+unsafe impl contract::Tls for Tls {
     const INIT_AS_NULL: bool = true;
     const LAZY_COLD_SLOTS: bool = true;
 
@@ -135,10 +137,10 @@ impl contract::Tls for Tls {
 
     /// The thread's `pthread_t`, which TSD entry 0 holds.
     #[inline(always)]
-    fn thread_id() -> ThreadId {
+    fn thread_id() -> NonZeroUsize {
         let tid = tsd_get::<TSD_SLOT_PTHREAD_SELF>() as usize;
         // SAFETY: Darwin's `pthread_t` pointer in TSD slot 0 is non-null and
         // pointer-aligned (>= 8), so it exceeds 1 with its low two bits clear.
-        unsafe { ThreadId::new_unchecked(tid) }
+        unsafe { NonZeroUsize::new_unchecked(tid) }
     }
 }

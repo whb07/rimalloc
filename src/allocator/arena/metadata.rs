@@ -312,7 +312,9 @@ impl Subproc {
         let start = start.as_ptr();
         let slice_count_usize = slice_count.get() as usize;
         alloc_debug_assert!((start as usize).is_multiple_of(ARENA_SLICE_ALIGN));
-        alloc_debug_assert!(size_of_slices(slice_count_usize) >= crate::pal::arena_min_size());
+        alloc_debug_assert!(
+            size_of_slices(slice_count_usize) >= crate::allocator::os::arena_min_size()
+        );
 
         if slice_count_usize > BITMAP_MAX_BIT_COUNT {
             warning_message(format_args!(

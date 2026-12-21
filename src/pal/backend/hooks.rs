@@ -1,22 +1,23 @@
 //! No operating system: the embedder supplies a per-thread context, thread
 //! exit notice, and memory, and gets the same allocator.
-
-#[path = "../tls/context.rs"]
-mod tls;
+//!
+//! Transitional adapter re-expressing the legacy `hooks::Platform` +
+//! `set_platform!` contract on top of the composed `Pal` parts (`ContextTls`,
+//! `ManualExit`, `SpinLock`).
 
 use core::ffi::c_int;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use crate::allocator::arena::{ARENA_MIN_SIZE, ARENA_SLICE_ALIGN};
-use crate::allocator::thread_heap::ThreadHeap;
 use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
+    self, CommitOutcome, DecommitOutcome, LockWord, MemConfig, OsAlloc, OsAllocRequest, OsError,
     PageAccess, RawLock as _,
 };
-
-pub(crate) use lock::Lock;
-pub(crate) use tls::Tls;
+use crate::pal::parts::{
+    CONTEXT_EXIT_SLOT, ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource,
+    ThreadYield,
+};
 
 // The allocator reports its own errors with these numbers; there is no C
 // library `errno` to match.
@@ -24,70 +25,69 @@ pub(crate) const ENOMEM: c_int = 12;
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) const EINVAL: c_int = 22;
 
-/// Test-and-test-and-set spinlock for freestanding targets.
-///
-/// Runs without masking interrupts; contexts that cannot yield back to an
-/// interrupted holder must use the lock-free `try_*_atomic` entry points.
-mod lock {
-    use core::sync::atomic::{AtomicU32, Ordering};
+#[cfg(any(test, rimalloc_errno_get))]
+#[inline(always)]
+pub(crate) fn get_errno() -> c_int {
+    0
+}
 
-    use crate::pal::contract::RawLock;
+#[cfg(any(test, rimalloc_errno))]
+#[inline(always)]
+pub(crate) fn set_errno(_err: c_int) {}
 
-    #[repr(transparent)]
-    #[derive(Debug)]
-    pub(crate) struct Lock(AtomicU32);
+pub(crate) struct HooksContext;
 
-    impl Lock {
-        #[inline]
-        fn try_acquire(&self) -> bool {
-            self.0
-                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-        }
-
-        #[inline]
-        pub(super) fn guard(&self) -> LockGuard<'_> {
-            self.lock();
-            LockGuard(self)
-        }
+// SAFETY: `set_platform!` defines `__rimalloc_hooks_v1_thread_context` from the
+// embedder's `Platform::thread_context`, which upholds context exclusivity.
+unsafe impl ThreadContextSource for HooksContext {
+    #[inline(always)]
+    fn current() -> NonNull<ThreadContext> {
+        // SAFETY: `set_platform!` defines this symbol from `Platform::thread_context`.
+        unsafe { platform::__rimalloc_hooks_v1_thread_context() }
     }
+}
 
-    pub(super) struct LockGuard<'a>(&'a Lock);
+pub(crate) struct HooksYield;
 
-    impl Drop for LockGuard<'_> {
-        #[inline]
-        fn drop(&mut self) {
-            // SAFETY: `LockGuard` is constructed only after `self.0.lock()` succeeded.
-            unsafe { self.0.unlock() };
-        }
+impl ThreadYield for HooksYield {
+    #[inline(always)]
+    fn yield_now() {
+        relax();
     }
+}
 
-    // SAFETY: `self.0 == 1` grants exclusive ownership of the lock until
-    // `unlock` stores `0` with Release ordering.
-    unsafe impl RawLock for Lock {
-        const INIT: Self = Self(AtomicU32::new(0));
+type HooksTls = ContextTls<HooksContext>;
+type HooksThreads = ManualExit<HooksContext, HooksYield>;
+type HooksLock = SpinLock<HooksThreads>;
 
-        #[inline]
-        fn lock(&self) {
-            loop {
-                while self.0.load(Ordering::Relaxed) != 0 {
-                    super::relax();
-                }
-                if self.try_acquire() {
-                    return;
-                }
-            }
-        }
+pub(crate) struct HostPal;
 
-        #[inline]
-        fn try_lock(&self) -> bool {
-            self.0.load(Ordering::Relaxed) == 0 && self.try_acquire()
-        }
+// SAFETY: adapts `hooks::Platform` obligations into the composed `Pal` bundle;
+// `SIMD_ZERO = false` selects GPR-only / portable zeroing.
+unsafe impl contract::Pal for HostPal {
+    type Tls = HooksTls;
+    type Memory = Os;
+    type Lock = HooksLock;
+    type Threads = HooksThreads;
+    type Services = Os;
+    const SIMD_ZERO: bool = false;
+}
 
-        #[inline]
-        unsafe fn unlock(&self) {
-            self.0.store(0, Ordering::Release);
-        }
+struct HooksLockGuard<'a>(&'a LockWord);
+
+impl<'a> HooksLockGuard<'a> {
+    #[inline]
+    fn acquire(word: &'a LockWord) -> Self {
+        HooksLock::lock(word);
+        Self(word)
+    }
+}
+
+impl Drop for HooksLockGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self` acquired `self.0` via `HooksLock::lock`.
+        unsafe { HooksLock::unlock(self.0) };
     }
 }
 
@@ -167,7 +167,7 @@ impl OsAllocProbe {
 }
 
 static OS_ALLOC: AtomicU8 = AtomicU8::new(OsAllocProbe::Unknown as u8);
-static OS_ALLOC_LOCK: Lock = Lock::INIT;
+static OS_ALLOC_LOCK: LockWord = LockWord::new();
 
 /// True if the embedder implements `Platform::os_alloc`. Found by asking it
 /// for one page, once; without a page allocator the allocator serves only
@@ -178,7 +178,7 @@ fn has_os_alloc() -> bool {
         OsAllocProbe::Absent => return false,
         OsAllocProbe::Unknown => {}
     }
-    let _guard = OS_ALLOC_LOCK.guard();
+    let _guard = HooksLockGuard::acquire(&OS_ALLOC_LOCK);
     match OsAllocProbe::load(Ordering::Relaxed) {
         OsAllocProbe::Present => true,
         OsAllocProbe::Absent => false,
@@ -207,7 +207,7 @@ fn has_os_alloc() -> bool {
 }
 
 /// Serializes `add_region` and guards the carve below.
-static REGION_LOCK: Lock = Lock::INIT;
+static REGION_LOCK: LockWord = LockWord::new();
 
 /// While `add_region` sets up a donated region in fixed-region mode, the
 /// allocator's own operating-system requests (the page map and its submaps)
@@ -235,13 +235,14 @@ impl CarveState {
         self.cursor.store(base.as_ptr(), Ordering::Relaxed);
         self.end.store(end, Ordering::Relaxed);
         self.is_zero.store(is_zero, Ordering::Relaxed);
-        self.owner.store(Tls::thread_id().get(), Ordering::Release);
+        self.owner
+            .store(HooksTls::thread_id().get(), Ordering::Release);
         CarveScope { state: self }
     }
 
     fn alloc(&self, size: usize, align: usize) -> Option<(NonNull<u8>, bool)> {
         use contract::Tls as _;
-        if self.owner.load(Ordering::Acquire) != Tls::thread_id().get() {
+        if self.owner.load(Ordering::Acquire) != HooksTls::thread_id().get() {
             return None;
         }
         let cursor = self.cursor.load(Ordering::Relaxed);
@@ -281,7 +282,10 @@ static CARVE: CarveState = CarveState::new();
 
 pub(crate) struct Os;
 
-impl contract::Memory for Os {
+// SAFETY: adapts `hooks::Platform` memory callbacks and fixed-region carving
+// to the composed `Memory` contract.
+unsafe impl contract::Memory for Os {
+    const OS_ALLOC_AVAILABLE: bool = true;
     const ADDRESS_BASE: bool = true;
     const SUPPORTS_ALIGNED_HINT: bool = false;
     /// A freestanding page allocator hands out committed memory, so default
@@ -293,39 +297,20 @@ impl contract::Memory for Os {
     const FOREIGN_POINTERS: bool = true;
     const HAS_VIRTUAL_RESERVE: bool = false;
 
-    #[inline(always)]
-    fn can_decommit() -> bool {
-        config().can_decommit
-    }
-
-    #[inline(always)]
-    fn arena_min_size() -> usize {
-        config().min_arena_size
-    }
-
-    fn mem_init() -> OsMemConfig {
+    fn mem_config() -> MemConfig {
         let config = config();
-        OsMemConfig {
-            page_size: config.page_size,
-            alloc_granularity: config.page_size,
-            large_page_size: 0,
-            virtual_address_bits: config.address_span.trailing_zeros() as usize,
-            has_overcommit: false,
-            has_partial_free: false,
-            has_transparent_huge_pages: false,
-        }
+        MemConfig::new(
+            config.page_size,
+            config.page_size,
+            config.address_span.trailing_zeros() as usize,
+        )
+        .with_address_range(config.address_base, config.address_span)
+        .with_min_arena_size(config.min_arena_size)
+        .with_can_decommit(config.can_decommit)
     }
 
-    fn os_alloc_available() -> bool {
+    fn os_alloc_available_runtime() -> bool {
         has_os_alloc()
-    }
-
-    fn address_base() -> usize {
-        address_base()
-    }
-
-    fn address_span() -> usize {
-        address_span()
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
@@ -399,24 +384,8 @@ impl contract::Memory for Os {
     }
 }
 
-impl contract::Threads for Os {
-    // The embedder calls `hooks::thread_exit`; there is nothing to install.
-
-    unsafe fn exit_hook_install() {}
-
-    unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
-        tls::set_word(
-            tls::EXIT_HEAP,
-            theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<u8>()),
-        );
-    }
-
-    fn yield_now() {
-        relax();
-    }
-}
-
-impl contract::Services for Os {
+// SAFETY: adapts `hooks::Platform` abort/clock/entropy/diagnostic hooks.
+unsafe impl contract::Services for Os {
     fn abort() -> ! {
         // SAFETY: `set_platform!` defines this symbol from `Platform::abort`.
         unsafe { platform::__rimalloc_hooks_v1_abort() }
@@ -450,11 +419,11 @@ pub mod api {
     use core::ptr::NonNull;
 
     use super::{
-        ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, CARVE, REGION_LOCK, address_base, address_span, config,
-        has_os_alloc, tls,
+        ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, CARVE, CONTEXT_EXIT_SLOT, HooksContext, HooksLockGuard,
+        REGION_LOCK, ThreadContextSource as _, address_base, address_span, config, has_os_alloc,
     };
 
-    pub use super::tls::ThreadContext;
+    pub use crate::pal::parts::{SingleThreaded, ThreadContext};
 
     /// The widest span [`Platform::VIRTUAL_ADDRESS_BITS`] may name on this
     /// architecture.
@@ -705,23 +674,7 @@ pub mod api {
         }
     }
 
-    /// The thread context of a system with exactly one thread of execution.
-    #[derive(Debug)]
-    pub struct SingleThreaded;
-
-    impl SingleThreaded {
-        /// The one context, for [`Platform::thread_context`] to return.
-        ///
-        /// # Safety
-        ///
-        /// Only one thread of execution may ever call the allocator, and
-        /// nothing that can interrupt it may allocate.
-        #[must_use]
-        pub unsafe fn thread_context() -> NonNull<ThreadContext> {
-            static CONTEXT: ThreadContext = ThreadContext::new();
-            NonNull::from(&CONTEXT)
-        }
-    }
+    // `SingleThreaded` is re-exported above from `crate::pal::parts`.
 
     /// Initializes the allocator now instead of on the first allocation. In
     /// fixed-region mode allocation fails until a region has been donated
@@ -830,7 +783,7 @@ pub mod api {
         // Probe `os_alloc` mode before acquiring `REGION_LOCK` so probing never
         // invokes `Platform::os_alloc` while holding the region lock.
         let fixed_region = !has_os_alloc();
-        let _guard = REGION_LOCK.guard();
+        let _guard = HooksLockGuard::acquire(&REGION_LOCK);
         let arena_end = end & !(ARENA_SLICE_ALIGN - 1);
         let aligned_arena_begin = |from: usize| {
             from.checked_next_multiple_of(ARENA_SLICE_ALIGN)
@@ -897,12 +850,16 @@ pub mod api {
     /// Must be called on the exiting thread, after its last allocator call
     /// and before its context is freed or reused.
     pub unsafe fn thread_exit() {
-        let theap = tls::word(tls::EXIT_HEAP).cast::<crate::allocator::thread_heap::ThreadHeap>();
+        // SAFETY: `HooksContext::current()` returns this thread's live context.
+        let ctx = unsafe { HooksContext::current().as_ref() };
+        let theap = ctx
+            .word(CONTEXT_EXIT_SLOT)
+            .cast::<crate::allocator::thread_heap::ThreadHeap>();
         if !theap.is_null() {
             // SAFETY: `theap` is the heap this thread armed, still live.
             unsafe { crate::allocator::init::thread_done(theap) };
         }
-        tls::clear();
+        ctx.clear();
     }
 }
 

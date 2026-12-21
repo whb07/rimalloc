@@ -22,7 +22,7 @@ use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
 use crate::internal::atomic::{ReentrantOnce, SyncCell};
 use crate::internal::{DEBUG_MODE, SECURE_MODE, TRACK_ENABLED, align_up, alloc_debug_assert};
 use crate::pal::{
-    self, CommitMode, LargePageRequest, NumaNodeMask, OsAllocRequest, OsMemConfig, PageAccess,
+    self, CommitMode, LargePageRequest, MemConfig, NumaNodeMask, OsAllocRequest, PageAccess,
 };
 
 use geometry::{OsAlignment, OsCommitChargeMode, OsFreeBackingRange, OsPageRange};
@@ -222,7 +222,7 @@ impl OsAllocation {
     }
 }
 
-static OS_MEM_CONFIG: OnceCell<OsMemConfig> = OnceCell::new(OsMemConfig::DEFAULT);
+static OS_MEM_CONFIG: OnceCell<MemConfig> = OnceCell::new(MemConfig::DEFAULT);
 
 /// Return the initialized process-global OS memory configuration.
 ///
@@ -230,18 +230,38 @@ static OS_MEM_CONFIG: OnceCell<OsMemConfig> = OnceCell::new(OsMemConfig::DEFAULT
 /// before `PROCESS_ATTACH_CTOR` still observe the host's real OS page size
 /// (e.g. 16 KiB on Apple Silicon) without racing `os::init`.
 #[inline]
-fn mem_config() -> &'static OsMemConfig {
+fn mem_config() -> &'static MemConfig {
     OS_MEM_CONFIG.get(pal::mem_init)
 }
 
 #[inline]
 pub(crate) fn has_overcommit() -> bool {
-    mem_config().has_overcommit
+    mem_config().has_overcommit()
+}
+
+#[inline]
+pub(crate) fn can_decommit() -> bool {
+    mem_config().can_decommit()
+}
+
+#[inline]
+pub(crate) fn arena_min_size() -> usize {
+    mem_config().min_arena_size()
+}
+
+#[inline]
+pub(crate) fn address_base() -> usize {
+    mem_config().address_base()
+}
+
+#[inline]
+pub(crate) fn address_span() -> usize {
+    mem_config().address_span()
 }
 
 #[inline]
 pub(crate) fn page_size() -> usize {
-    let size = mem_config().page_size;
+    let size = mem_config().page_size();
     alloc_debug_assert!(size > 0);
     size
 }
@@ -256,23 +276,23 @@ pub(crate) fn page_size_typed() -> OsPageSize {
 pub(crate) fn minimal_purge_size() -> usize {
     let cfg = mem_config();
     if let Some(minsize) = options::minimal_purge_size() {
-        align_up(minsize, cfg.page_size)
-    } else if cfg.has_transparent_huge_pages
+        align_up(minsize, cfg.page_size())
+    } else if cfg.has_transparent_huge_pages()
         && options::thp_policy() == ThpPolicy::OnWithHugePagePurge
     {
-        if cfg.large_page_size != 0 {
-            cfg.large_page_size
+        if cfg.large_page_size() != 0 {
+            cfg.large_page_size()
         } else {
-            cfg.page_size
+            cfg.page_size()
         }
     } else {
-        cfg.page_size
+        cfg.page_size()
     }
 }
 
 #[inline]
 pub(crate) fn virtual_address_bits() -> usize {
-    let vbits = mem_config().virtual_address_bits;
+    let vbits = mem_config().virtual_address_bits();
     alloc_debug_assert!(vbits <= MAX_VA_BITS);
     vbits
 }
@@ -280,7 +300,7 @@ pub(crate) fn virtual_address_bits() -> usize {
 #[cfg(all(test, target_os = "linux", not(rimalloc_pal = "hooks")))]
 #[inline]
 pub(crate) fn can_use_large_page(size: usize, alignment: usize) -> bool {
-    let large_page_size = mem_config().large_page_size;
+    let large_page_size = mem_config().large_page_size();
     large_page_size != 0
         && size.is_multiple_of(large_page_size)
         && alignment.is_multiple_of(large_page_size)
@@ -334,10 +354,10 @@ unsafe fn aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>>
     const HINT_MAX: usize = 30usize << 40;
     static ALIGNED_BASE: AtomicUsize = AtomicUsize::new(0);
 
-    if try_alignment <= mem_config().alloc_granularity {
+    if try_alignment <= mem_config().alloc_granularity() {
         return None;
     }
-    let virtual_address_bits = mem_config().virtual_address_bits;
+    let virtual_address_bits = mem_config().virtual_address_bits();
     if try_alignment > HINT_ALIGN || virtual_address_bits < 46 {
         return None;
     }
@@ -731,7 +751,7 @@ pub(crate) unsafe fn free_with_commit(
     // SAFETY: the caller keeps the backing, configuration, primitive dispatch,
     // and accounting subprocess valid for this complete plan/dispatch epoch.
     unsafe {
-        let os_page_size = OsPageSize::new_unchecked(cfg.page_size);
+        let os_page_size = OsPageSize::new_unchecked(cfg.page_size());
         let range = OsFreeBackingRange::from_usable_with_mode(
             addr,
             size,
@@ -783,7 +803,7 @@ unsafe fn alloc_raw(
     // geometry; raw primitive outputs remain local to this allocation epoch.
     unsafe {
         let cfg = mem_config();
-        alloc_debug_assert!(size > 0 && size.is_multiple_of(cfg.page_size));
+        alloc_debug_assert!(size > 0 && size.is_multiple_of(cfg.page_size()));
         if size == 0 {
             return None;
         }
@@ -794,7 +814,7 @@ unsafe fn alloc_raw(
             try_alignment = 1;
         }
 
-        let large_page_size = cfg.large_page_size;
+        let large_page_size = cfg.large_page_size();
         if large_page_size > 0
             && size >= 8 * large_page_size
             && try_alignment.is_power_of_two()
@@ -825,7 +845,7 @@ unsafe fn alloc_raw(
                 CommitMode::ReserveOnly
             },
             hint,
-            overcommit: cfg.has_overcommit,
+            overcommit: cfg.has_overcommit(),
             large_pages: LargePageRequest {
                 explicit_hugetlb: large_page_eligible && options::effective_allow_large_os_pages(),
                 transparent_huge_pages: large_page_eligible && options::thp_policy().is_enabled(),
@@ -871,7 +891,7 @@ unsafe fn alloc_aligned_overreserve(
     size: usize,
     alignment: OsAlignment,
     commit_mem: bool,
-    cfg: &OsMemConfig,
+    cfg: &MemConfig,
     numa_node: NumaNode,
 ) -> Option<OsAllocation> {
     let over_size = alignment.overreserve(size)?;
@@ -879,7 +899,7 @@ unsafe fn alloc_aligned_overreserve(
     // uncommitted and commit only `aligned_p..aligned_p+size`; otherwise
     // `os_alloc` always returns committed memory (`commit_mem` was forced true
     // by caller), so charge the full `over_size` directly.
-    let over_commit = if cfg.has_partial_free {
+    let over_commit = if cfg.has_partial_free() {
         commit_mem
     } else {
         !pal::HAS_VIRTUAL_RESERVE
@@ -897,13 +917,13 @@ unsafe fn alloc_aligned_overreserve(
     let aligned_nn = NonNull::new(aligned_p)?;
     let pre_size = aligned_p.addr() - raw_p.addr();
     let post_size = over_size - pre_size - size;
-    alloc_debug_assert!(size.is_multiple_of(cfg.page_size));
+    alloc_debug_assert!(size.is_multiple_of(cfg.page_size()));
 
-    if !cfg.has_partial_free {
+    if !cfg.has_partial_free() {
         let mut uncommitted_tail_pages = 0u32;
         if pal::HAS_VIRTUAL_RESERVE {
-            alloc_debug_assert!(post_size.is_multiple_of(cfg.page_size));
-            uncommitted_tail_pages = u32::try_from(post_size / cfg.page_size).unwrap_or(0);
+            alloc_debug_assert!(post_size.is_multiple_of(cfg.page_size()));
+            uncommitted_tail_pages = u32::try_from(post_size / cfg.page_size()).unwrap_or(0);
             if commit_mem {
                 // SAFETY: `aligned_p..aligned_p+size` lies within the live uncommitted
                 // over-reserve; successful commitment charges exactly `size` bytes.
@@ -1003,15 +1023,16 @@ pub(crate) unsafe fn alloc_aligned(
     // committed whatever was asked. Record that, so a caller zeroes memory the
     // platform did not report as zero instead of expecting a later commit to
     // produce zeroes, and `os::commit` is only called after a real decommit.
-    let commit = commit || !pal::can_decommit() || !pal::HAS_VIRTUAL_RESERVE;
+    let commit = commit || !cfg.can_decommit() || !pal::HAS_VIRTUAL_RESERVE;
 
-    let size = good_alloc_size_for_page_size(size, cfg.page_size);
-    alloc_debug_assert!(cfg.page_size > 0);
+    let size = good_alloc_size_for_page_size(size, cfg.page_size());
+    alloc_debug_assert!(cfg.page_size() > 0);
     // SAFETY: primitive initialization guarantees a non-zero page size.
-    let os_page_size = unsafe { OsPageSize::new_unchecked(cfg.page_size) };
+    let os_page_size = unsafe { OsPageSize::new_unchecked(cfg.page_size()) };
     let alignment = OsAlignment::normalized(alignment, os_page_size)?;
 
-    let try_direct_alloc = alignment.get() <= cfg.alloc_granularity || alignment.get() <= size / 4;
+    let try_direct_alloc =
+        alignment.get() <= cfg.alloc_granularity() || alignment.get() <= size / 4;
     let direct = if try_direct_alloc {
         // SAFETY: normalized `size` is a nonzero page multiple; OS configuration
         // and current subprocess statistics remain live for the attempt.

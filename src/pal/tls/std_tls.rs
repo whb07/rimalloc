@@ -2,10 +2,10 @@
 //! foreign calls the native backends use.
 
 use core::cell::Cell;
+use core::num::NonZeroUsize;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::allocator::page::ThreadId;
 use crate::pal::contract::{self, ThreadSlot};
 
 std::thread_local! {
@@ -16,7 +16,9 @@ std::thread_local! {
 
 pub(crate) struct Tls;
 
-impl contract::Tls for Tls {
+// SAFETY: Miri `thread_local!` storage moves raw words without re-entering the
+// allocator; generated IDs start at 8 and step by 4 (unique, > 1, low 2 bits 0).
+unsafe impl contract::Tls for Tls {
     const INIT_AS_NULL: bool = true;
 
     #[inline]
@@ -30,7 +32,7 @@ impl contract::Tls for Tls {
     }
 
     #[inline]
-    fn thread_id() -> ThreadId {
+    fn thread_id() -> NonZeroUsize {
         static NEXT_THREAD_ID: AtomicUsize = AtomicUsize::new(8);
         let tid = THREAD_ID.with(|slot| {
             let mut tid = slot.get();
@@ -42,6 +44,6 @@ impl contract::Tls for Tls {
         });
         // SAFETY: `NEXT_THREAD_ID` starts at 8 and steps by 4, so every
         // generated id exceeds 1 and has its low two bits clear.
-        unsafe { ThreadId::new_unchecked(tid) }
+        unsafe { NonZeroUsize::new_unchecked(tid) }
     }
 }

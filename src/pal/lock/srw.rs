@@ -1,45 +1,35 @@
-//! A Windows slim reader/writer lock, held exclusively.
-
-use core::cell::UnsafeCell;
-use core::ptr;
+//! A Windows slim reader/writer lock, held exclusively, stored inside [`LockWord`].
 
 use super::sys;
-use crate::pal::contract::RawLock;
+use crate::pal::contract::{LockWord, RawLock};
 
-#[repr(transparent)]
-#[derive(Debug)]
-pub(crate) struct Lock(UnsafeCell<sys::SRWLOCK>);
+const _: () = {
+    assert!(core::mem::size_of::<sys::SRWLOCK>() <= core::mem::size_of::<LockWord>());
+    assert!(core::mem::align_of::<sys::SRWLOCK>() <= core::mem::align_of::<LockWord>());
+};
 
-// SAFETY: an `SRWLOCK` is an opaque synchronization primitive safe to move
-// across threads when unlocked and shared by reference across threads.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl Send for Lock {}
-// SAFETY: the kernel synchronizes every access to the lock word.
-unsafe impl Sync for Lock {}
+/// Stateless Windows `SRWLOCK` operating on [`LockWord`].
+pub(crate) struct Lock;
 
-// SAFETY: an `SRWLOCK` held exclusively provides mutual exclusion, and its
-// operations neither set `errno` nor allocate.
+// SAFETY: an `SRWLOCK` held exclusively in the zero-initialized 8-byte
+// `LockWord` provides mutual exclusion, and its operations neither set
+// `LastError` nor allocate.
 unsafe impl RawLock for Lock {
-    /// `SRWLOCK_INIT`.
-    const INIT: Self = Self(UnsafeCell::new(sys::SRWLOCK {
-        Ptr: ptr::null_mut(),
-    }));
-
     #[inline]
-    fn lock(&self) {
-        // SAFETY: the word is a live `SRWLOCK`.
-        unsafe { sys::AcquireSRWLockExclusive(self.0.get()) };
+    fn lock(word: &LockWord) {
+        // SAFETY: `word` is 8-byte aligned and zero-initialized (`SRWLOCK_INIT`).
+        unsafe { sys::AcquireSRWLockExclusive(word.as_mut_ptr().cast::<sys::SRWLOCK>()) };
     }
 
     #[inline]
-    fn try_lock(&self) -> bool {
-        // SAFETY: the word is a live `SRWLOCK`.
-        unsafe { sys::TryAcquireSRWLockExclusive(self.0.get()) != 0 }
+    fn try_lock(word: &LockWord) -> bool {
+        // SAFETY: `word` is 8-byte aligned and zero-initialized (`SRWLOCK_INIT`).
+        unsafe { sys::TryAcquireSRWLockExclusive(word.as_mut_ptr().cast::<sys::SRWLOCK>()) != 0 }
     }
 
     #[inline]
-    unsafe fn unlock(&self) {
+    unsafe fn unlock(word: &LockWord) {
         // SAFETY: the caller holds this `SRWLOCK` exclusively.
-        unsafe { sys::ReleaseSRWLockExclusive(self.0.get()) };
+        unsafe { sys::ReleaseSRWLockExclusive(word.as_mut_ptr().cast::<sys::SRWLOCK>()) };
     }
 }

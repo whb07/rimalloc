@@ -495,3 +495,141 @@ fn getenv_reports_too_long_present_and_missing() {
         Ok(None)
     );
 }
+
+#[test]
+fn ready_made_pal_parts_satisfy_contract() {
+    use core::ffi::c_void;
+    use core::num::NonZeroUsize;
+    use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    use super::contract::{
+        CommitMode, LargePageRequest, LockWord, Memory as _, OsAllocRequest, OsError, PageAccess,
+        RawLock as _, Threads as _, Tls as _,
+    };
+    use super::parts::{
+        CONTEXT_EXIT_SLOT, ContextTls, FixedRegion, ManualExit, SingleThreaded, SpinLock,
+        ThreadContext, ThreadContextSource, WaitLock, WaitWord,
+    };
+
+    // 1. ContextTls + ManualExit + SingleThreaded
+    struct SingleCtx;
+    unsafe impl ThreadContextSource for SingleCtx {
+        fn current() -> NonNull<ThreadContext> {
+            unsafe { SingleThreaded::thread_context() }
+        }
+    }
+    type TestTls = ContextTls<SingleCtx>;
+    type TestThreads = ManualExit<SingleCtx>;
+    const {
+        assert!(TestTls::INIT_AS_NULL);
+    }
+    let tid = TestTls::thread_id().get();
+    assert!(tid > 1 && (tid & PAGE_FLAG_MASK) == 0 && tid != THREADID_ABANDONED_MAPPED);
+    let marker = ptr::without_provenance_mut::<u8>(0x1234_5670);
+    TestTls::set::<{ ThreadSlot::THEAP_DEFAULT }>(marker);
+    assert_eq!(TestTls::get::<{ ThreadSlot::THEAP_DEFAULT }>(), marker);
+    let token = NonNull::new(ptr::without_provenance_mut::<c_void>(0xABCD_EF00)).unwrap();
+    unsafe { TestThreads::exit_hook_arm(Some(token)) };
+    assert_eq!(
+        unsafe { SingleCtx::current().as_ref() }.word(CONTEXT_EXIT_SLOT),
+        token.as_ptr().cast::<u8>()
+    );
+    unsafe { SingleCtx::current().as_ref() }.clear();
+    assert!(TestTls::get::<{ ThreadSlot::THEAP_DEFAULT }>().is_null());
+
+    // 2. SpinLock over LockWord
+    type TestSpin = SpinLock<TestThreads>;
+    let spin_word = LockWord::new();
+    assert!(TestSpin::try_lock(&spin_word));
+    assert!(!TestSpin::try_lock(&spin_word));
+    unsafe { TestSpin::unlock(&spin_word) };
+    TestSpin::lock(&spin_word);
+    unsafe { TestSpin::unlock(&spin_word) };
+    assert!(!spin_word.as_mut_ptr().is_null());
+
+    // 3. WaitLock over LockWord + WaitWord (contended wait/wake path)
+    static WAITS: AtomicUsize = AtomicUsize::new(0);
+    static WAKES: AtomicUsize = AtomicUsize::new(0);
+    struct YieldWait;
+    unsafe impl WaitWord for YieldWait {
+        fn wait(word: &AtomicU32, expected: u32) {
+            WAITS.fetch_add(1, Ordering::Relaxed);
+            if word.load(Ordering::Acquire) == expected {
+                std::thread::yield_now();
+            }
+        }
+        fn wake_one(_word: &AtomicU32) {
+            WAKES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    type TestWait = WaitLock<YieldWait>;
+    let wait_word = LockWord::new();
+    assert!(TestWait::try_lock(&wait_word));
+    assert!(!TestWait::try_lock(&wait_word));
+    unsafe { TestWait::unlock(&wait_word) };
+
+    // Contended multi-threaded increment verifies mutual exclusion and wake path.
+    struct GuardedCounter {
+        word: LockWord,
+        value: core::cell::UnsafeCell<usize>,
+    }
+    // SAFETY: `value` is accessed only while holding `word` via `TestWait`.
+    unsafe impl Sync for GuardedCounter {}
+    let shared = std::sync::Arc::new(GuardedCounter {
+        word: LockWord::new(),
+        value: core::cell::UnsafeCell::new(0),
+    });
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let shared = std::sync::Arc::clone(&shared);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..250 {
+                TestWait::lock(&shared.word);
+                unsafe { *shared.value.get() += 1 };
+                unsafe { TestWait::unlock(&shared.word) };
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(unsafe { *shared.value.get() }, 1000);
+
+    // 4. FixedRegion memory part + MemConfig builders
+    const {
+        assert!(!FixedRegion::OS_ALLOC_AVAILABLE);
+        assert!(!FixedRegion::HAS_VIRTUAL_RESERVE);
+        assert!(!FixedRegion::SUPPORTS_ALIGNED_HINT);
+        assert!(FixedRegion::FOREIGN_POINTERS);
+        assert!(FixedRegion::ADDRESS_BASE);
+    }
+    let cfg = FixedRegion::mem_config()
+        .with_large_page_size(2 * 1024 * 1024)
+        .with_address_range(0x1000_0000, 1 << 28)
+        .with_overcommit(false)
+        .with_partial_free(false)
+        .with_transparent_huge_pages(false);
+    assert_eq!(cfg.page_size(), 4096);
+    assert_eq!(cfg.large_page_size(), 2 * 1024 * 1024);
+    assert_eq!(cfg.address_base(), 0x1000_0000);
+    assert!(!cfg.can_decommit());
+    assert!(!cfg.has_overcommit());
+    assert!(!cfg.has_partial_free());
+    let req = OsAllocRequest {
+        size: NonZeroUsize::new(4096).unwrap(),
+        try_alignment: NonZeroUsize::new(4096).unwrap(),
+        commit: CommitMode::Commit,
+        hint: None,
+        overcommit: false,
+        large_pages: LargePageRequest::default(),
+        os_tag: 0,
+        numa_node: None,
+    };
+    assert_eq!(unsafe { FixedRegion::alloc(req) }, Err(OsError::ENOMEM));
+    let dummy = NonNull::new(ptr::without_provenance_mut::<u8>(4096)).unwrap();
+    assert_eq!(
+        unsafe { FixedRegion::protect(dummy, 4096, PageAccess::NoAccess) },
+        Err(OsError::ENOSYS)
+    );
+}

@@ -17,34 +17,33 @@ pub(crate) unsafe fn memcpy_fast(dst: *mut u8, src: *const u8, n: usize) {
     }
 }
 
-/// Zeroes `n` bytes starting at `dst` and returns `dst`.
-///
-/// Uses a single dedicated zero-fill kernel on `x86_64` SysV (AVX2 with
-/// runtime CPUID+XGETBV detection and SSE2 fallback, returning `dst` in `rax`)
-/// and on `aarch64` (GPR and NEON stores, and 64-byte `DC ZVA` for larger
-/// fills on hosted OS backends where `DCZID_EL0` permits it, preserving `dst`
-/// in `x0`). Returning `dst` lets `rimalloc_zalloc` tail-call it without saving
-/// a register or building a stack frame; the x86-64 assembly `calloc` jumps to
-/// the same kernel (`pal::memzero_asm`).
+/// Zeroes `n` bytes starting at `dst` and returns `dst`, selecting SIMD/vector
+/// or GPR/portable zeroing at compile time from `P::SIMD_ZERO`.
 ///
 /// # Safety
 /// For `n > 0`, `dst..dst + n` must be valid for writes (to ordinary cacheable
-/// memory on hosted `aarch64` OS backends). For `n == 0`, `dst` is not
-/// accessed and may be null or dangling.
-#[cfg(rimalloc_zero_asm)]
-pub(crate) use zero::memzero as memzero_fast;
+/// memory when `P::SIMD_ZERO` is true on `aarch64`). For `n == 0`, `dst` is
+/// not accessed and may be null or dangling.
+#[inline(always)]
+pub(crate) unsafe fn memzero_fast_for<P: super::contract::Pal>(dst: *mut u8, n: usize) -> *mut u8 {
+    if const { P::SIMD_ZERO } {
+        // SAFETY: forwarded from caller.
+        unsafe { zero::memzero_simd(dst, n) }
+    } else {
+        // SAFETY: forwarded from caller.
+        unsafe { zero::memzero_gpr(dst, n) }
+    }
+}
 
-/// Zeroes `n` bytes starting at `dst` and returns `dst`.
+/// Zeroes `n` bytes starting at `dst` and returns `dst` for the active host
+/// platform (`HostPal`).
 ///
 /// # Safety
-/// For `n > 0`, `dst..dst + n` must be valid for writes. For `n == 0`, `dst` is
-/// not accessed and may be null or dangling.
-#[cfg(not(rimalloc_zero_asm))]
-#[inline]
+/// As for [`memzero_fast_for`].
+#[inline(always)]
 pub(crate) unsafe fn memzero_fast(dst: *mut u8, n: usize) -> *mut u8 {
-    // SAFETY: forwarded from this function's contract; `zero::memzero` handles
-    // `n == 0` without dereferencing `dst` and returns `dst`.
-    unsafe { zero::memzero(dst, n) }
+    // SAFETY: forwarded from caller.
+    unsafe { memzero_fast_for::<super::HostPal>(dst, n) }
 }
 
 /// Fills `n` bytes starting at `dst` with `val`.
@@ -393,6 +392,19 @@ pub(super) mod zero {
             ]
         )
     }
+
+    pub(crate) use memzero as memzero_simd;
+
+    /// Portable non-SIMD zeroing when `Pal::SIMD_ZERO == false` on `x86_64`.
+    ///
+    /// # Safety
+    /// As for [`memzero`].
+    #[inline]
+    pub(crate) unsafe fn memzero_gpr(dst: *mut u8, n: usize) -> *mut u8 {
+        // SAFETY: forwarded from caller.
+        unsafe { super::fill(dst, 0, n) };
+        dst
+    }
 }
 
 /// Dedicated `aarch64` zero-fill kernels (`memzero`), returning `dst` in `x0`
@@ -522,7 +534,7 @@ pub(super) mod zero {
         )
     }
 
-    #[cfg(not(any(rimalloc_pal = "hooks", target_os = "none")))]
+    #[cfg(target_feature = "neon")]
     mod hosted {
         use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -746,18 +758,19 @@ pub(super) mod zero {
         }
     }
 
-    #[cfg(not(any(rimalloc_pal = "hooks", target_os = "none")))]
-    pub(crate) use hosted::memzero;
+    #[cfg(target_feature = "neon")]
+    pub(crate) use hosted::memzero as memzero_simd;
+    #[cfg(not(target_feature = "neon"))]
+    pub(crate) use memzero_gpr as memzero_simd;
 
-    /// GPR-only zeroing for bare metal (`target_os = "none"`) and the embedder
-    /// hooks backend (`rimalloc_pal = "hooks"`). Preserves `x0` (`dst`).
+    /// GPR-only zeroing for platforms with `Pal::SIMD_ZERO == false` (or
+    /// `aarch64` targets without NEON). Preserves `x0` (`dst`).
     ///
     /// # Safety
     /// For `n > 0`, `dst..dst + n` must be valid for writes. For `n == 0`,
     /// `dst` is not accessed.
-    #[cfg(any(rimalloc_pal = "hooks", target_os = "none"))]
     #[unsafe(naked)]
-    pub(crate) unsafe extern "C" fn memzero(_dst: *mut u8, _n: usize) -> *mut u8 {
+    pub(crate) unsafe extern "C" fn memzero_gpr(_dst: *mut u8, _n: usize) -> *mut u8 {
         aarch64_memzero!(
             gt64 = [
                 // 65..=128 bytes: 8x 16B `stp xzr, xzr`.
@@ -784,7 +797,14 @@ pub(super) mod zero {
 #[cfg(not(rimalloc_zero_asm))]
 mod zero {
     #[inline(always)]
-    pub(super) unsafe fn memzero(dst: *mut u8, n: usize) -> *mut u8 {
+    pub(crate) unsafe fn memzero_simd(dst: *mut u8, n: usize) -> *mut u8 {
+        // SAFETY: forwarded from `memzero_fast`'s contract.
+        unsafe { super::fill(dst, 0, n) };
+        dst
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn memzero_gpr(dst: *mut u8, n: usize) -> *mut u8 {
         // SAFETY: forwarded from `memzero_fast`'s contract.
         unsafe { super::fill(dst, 0, n) };
         dst

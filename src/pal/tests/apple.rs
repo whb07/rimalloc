@@ -15,9 +15,9 @@ fn darwin_memory_configuration_matches_host() {
     let config = mem_init();
     // SAFETY: sysconf takes scalar query identifiers.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-    assert_eq!(config.page_size, page_size);
-    assert_eq!(config.large_page_size, 0);
-    assert_eq!(config.alloc_granularity, page_size);
+    assert_eq!(config.page_size(), page_size);
+    assert_eq!(config.large_page_size(), 0);
+    assert_eq!(config.alloc_granularity(), page_size);
 }
 
 #[test]

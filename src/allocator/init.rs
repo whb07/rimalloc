@@ -167,7 +167,13 @@ unsafe fn process_init_inner() {
                 let _ = page_map::init();
             }
             crate::pal::tls_process_init();
-            crate::pal::thread_exit_hook_install();
+            unsafe extern "C" fn thread_done_cb(token: *mut core::ffi::c_void) {
+                if !token.is_null() {
+                    // SAFETY: `token` was armed by `ThreadHeapPtr::set_as_default`.
+                    unsafe { thread_done(token.cast::<ThreadHeap>()) };
+                }
+            }
+            crate::pal::thread_exit_hook_install(thread_done_cb);
             // `thread::init_default()` assigns the static `theap_main` when this
             // thread owns `tld_main`, or allocates an ordinary TLD/theap if
             // another thread claimed `init_main_heap()` first.

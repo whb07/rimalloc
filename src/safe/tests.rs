@@ -190,7 +190,7 @@ fn config_setters_and_reserve_os_memory_bounds() {
 
     let prev_eager = Config::eager_commit();
     Config::set_eager_commit(!prev_eager);
-    if crate::pal::can_decommit() && crate::pal::HAS_VIRTUAL_RESERVE {
+    if crate::allocator::os::can_decommit() && crate::pal::HAS_VIRTUAL_RESERVE {
         assert_eq!(Config::eager_commit(), !prev_eager);
     } else {
         assert!(Config::eager_commit());
@@ -303,22 +303,23 @@ fn try_free_atomic_frees_non_empty_local_and_fails_closed_on_last_block_or_aband
     });
     let foreign_ptr = core::ptr::NonNull::new(rx.recv().unwrap() as *mut u8).unwrap();
     let foreign_ok = unsafe { alloc.try_free_atomic(foreign_ptr) };
-    if cfg!(all(
-        not(debug_assertions),
-        not(feature = "secure"),
-        not(feature = "guarded"),
-        not(feature = "track-valgrind"),
-        not(feature = "track-asan"),
+    if cfg!(any(
+        debug_assertions,
+        feature = "secure",
+        feature = "track-valgrind",
+        feature = "track-asan",
     )) {
+        assert!(
+            !foreign_ok,
+            "foreign atomic free must fail closed in debug/padded/tracked modes"
+        );
+        unsafe { alloc.deallocate(foreign_ptr, layout) };
+    } else if cfg!(not(feature = "guarded")) {
         assert!(
             foreign_ok,
             "owned foreign page should free via single-shot CAS in release"
         );
-    } else {
-        assert!(
-            !foreign_ok,
-            "foreign atomic free must fail closed in debug/padded/guarded/tracked modes"
-        );
+    } else if !foreign_ok {
         unsafe { alloc.deallocate(foreign_ptr, layout) };
     }
     let _ = done_tx.send(());
@@ -632,7 +633,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
     // The block's range mixes a slice purged above with slices never used
     // before, which are counted on first use.
     #[cfg(not(rimalloc_pal = "hooks"))]
-    if crate::pal::can_decommit() {
+    if crate::allocator::os::can_decommit() {
         let purged_bytes = || crate::allocator::stats::subproc_snapshot().purged.total;
         Rimalloc.collect(true);
         let idle = Stats::capture().committed_bytes;

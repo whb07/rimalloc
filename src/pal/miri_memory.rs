@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use super::Os;
 use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+    self, CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
 };
 
 const PAGE_SIZE: usize = 4096;
@@ -21,21 +21,21 @@ const PAGE_SIZE: usize = 4096;
 /// the alignment, which the host allocator needs back.
 static LIVE: Mutex<Vec<(usize, Layout)>> = Mutex::new(Vec::new());
 
-impl contract::Memory for Os {
+// SAFETY: Miri allocations are exclusively owned, page-aligned, zeroed, and
+// tracked until `free` releases them.
+unsafe impl contract::Memory for Os {
+    const OS_ALLOC_AVAILABLE: bool = true;
     const SUPPORTS_ALIGNED_HINT: bool = false;
     const HAS_VIRTUAL_RESERVE: bool = false;
+    const FOREIGN_POINTERS: bool = false;
+    const ADDRESS_BASE: bool = false;
     // Keeps the interpreter's footprint small: an arena is one zeroed block.
     const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 64 * 1024 * 1024;
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
 
-    fn mem_init() -> OsMemConfig {
-        OsMemConfig {
-            page_size: PAGE_SIZE,
-            alloc_granularity: PAGE_SIZE,
-            has_overcommit: false,
-            has_partial_free: false,
-            ..OsMemConfig::DEFAULT
-        }
+    fn mem_config() -> MemConfig {
+        MemConfig::new(PAGE_SIZE, PAGE_SIZE, crate::allocator::config::MAX_VA_BITS)
+            .with_can_decommit(true)
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {

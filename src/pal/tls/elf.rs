@@ -6,8 +6,8 @@
 //! here allocates or calls into the C library, on any thread, at any time.
 
 use core::arch::{asm, global_asm};
+use core::num::NonZeroUsize;
 
-use crate::allocator::page::ThreadId;
 use crate::pal::contract::{self, ThreadSlot};
 
 const _: () = assert!(ThreadSlot::COUNT <= 8 && size_of::<usize>() == 8);
@@ -44,7 +44,9 @@ global_asm!(
 
 pub(crate) struct Tls;
 
-impl contract::Tls for Tls {
+// SAFETY: initial-exec ELF TLS moves raw words without allocating, locking,
+// or unwinding; the thread pointer is unique per live thread and pointer-aligned.
+unsafe impl contract::Tls for Tls {
     const INIT_AS_NULL: bool = false;
 
     #[inline(always)]
@@ -152,7 +154,7 @@ impl contract::Tls for Tls {
 
     /// The thread pointer (on x86-64 psABI, the TCB's own address at `fs:0`).
     #[inline(always)]
-    fn thread_id() -> ThreadId {
+    fn thread_id() -> NonZeroUsize {
         let tid: usize;
         // SAFETY: reading the thread pointer yields the aligned, non-null
         // thread control block address for the calling thread.
@@ -175,7 +177,7 @@ impl contract::Tls for Tls {
                 tid = out(reg) tid,
                 options(nomem, nostack, preserves_flags),
             );
-            ThreadId::new_unchecked(tid)
+            NonZeroUsize::new_unchecked(tid)
         }
     }
 }

@@ -660,7 +660,7 @@ fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
             "allocator::os::tests::allow_thp_dynamic_toggle_updates_minimal_purge_size";
 
         if std::env::var_os(CHILD_ENV).is_none() {
-            let host_has_thp = mem_config().has_transparent_huge_pages;
+            let host_has_thp = mem_config().has_transparent_huge_pages();
             let current_exe = std::env::current_exe().expect("current test executable path");
             let status = std::process::Command::new(current_exe)
                 .arg("--exact")
@@ -683,20 +683,20 @@ fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
         assert!(!crate::allocator::options::thp_policy().is_enabled());
         let expected_host_thp = std::env::var_os(EXPECT_THP_ENV).as_deref() == Some("1".as_ref());
         let cfg = mem_config();
-        assert_eq!(cfg.has_transparent_huge_pages, expected_host_thp);
+        assert_eq!(cfg.has_transparent_huge_pages(), expected_host_thp);
     }
 
     let cfg = mem_config();
     let mut options = crate::allocator::options::OptionOverrides::lock();
     options.set(crate::allocator::options::OptionId::MinimalPurgeSize, 0);
     options.set(crate::allocator::options::OptionId::AllowThp, 0);
-    assert_eq!(minimal_purge_size(), cfg.page_size);
+    assert_eq!(minimal_purge_size(), cfg.page_size());
 
     options.set(crate::allocator::options::OptionId::AllowThp, 2);
-    if cfg.has_transparent_huge_pages && cfg.large_page_size != 0 {
-        assert_eq!(minimal_purge_size(), cfg.large_page_size);
+    if cfg.has_transparent_huge_pages() && cfg.large_page_size() != 0 {
+        assert_eq!(minimal_purge_size(), cfg.large_page_size());
     } else {
-        assert_eq!(minimal_purge_size(), cfg.page_size);
+        assert_eq!(minimal_purge_size(), cfg.page_size());
     }
 }
 

@@ -5,20 +5,22 @@
 //! do not allocate.
 
 use core::arch::asm;
+use core::num::NonZeroUsize;
 
 #[path = "lazy_key.rs"]
 mod lazy_key;
 
 use lazy_key::LazyKey;
 
-use crate::allocator::page::ThreadId;
 use crate::pal::contract::{self, ThreadSlot};
 
 static KEYS: [LazyKey; ThreadSlot::COUNT] = [const { LazyKey::new() }; ThreadSlot::COUNT];
 
 pub(crate) struct Tls;
 
-impl contract::Tls for Tls {
+// SAFETY: bionic keeps pthread key values in the TCB without allocating on
+// get/set; `tpidr_el0` is unique per live thread and pointer-aligned.
+unsafe impl contract::Tls for Tls {
     const INIT_AS_NULL: bool = true;
     const LAZY_COLD_SLOTS: bool = true;
 
@@ -46,7 +48,7 @@ impl contract::Tls for Tls {
     /// The thread pointer.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    fn thread_id() -> ThreadId {
+    fn thread_id() -> NonZeroUsize {
         let tid: usize;
         // SAFETY: reading the thread pointer register has no preconditions and
         // yields the aligned, non-null thread control block address.
@@ -56,7 +58,7 @@ impl contract::Tls for Tls {
                 tid = out(reg) tid,
                 options(nomem, nostack, preserves_flags),
             );
-            ThreadId::new_unchecked(tid)
+            NonZeroUsize::new_unchecked(tid)
         }
     }
 }

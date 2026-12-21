@@ -29,7 +29,7 @@ impl ArenaRef {
         let slice_index = range.start_usize();
         let slice_count = range.count_usize();
         let is_pinned = self.memid().is_pinned();
-        if is_pinned || is_preloading() || !crate::pal::can_decommit() {
+        if is_pinned || is_preloading() || !os::can_decommit() {
             model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 0);
             return;
         }
@@ -459,7 +459,7 @@ impl Subproc {
     /// Purge due ranges in this subprocess's arenas, within a budget unless
     /// asked to visit all of them.
     fn try_purge_arenas(&'static self, mode: PurgeMode, scope: VisitScope, tseq: usize) {
-        if !crate::pal::can_decommit() {
+        if !os::can_decommit() {
             return;
         }
         let force = mode == PurgeMode::Force;

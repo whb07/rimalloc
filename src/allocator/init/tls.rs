@@ -171,7 +171,7 @@ impl ThreadHeapPtr {
         if let Some(new_heap) = new_heap {
             // SAFETY: default thread-heap publication writes the validated local heap pointer into the selected TLS backend.
             unsafe {
-                crate::pal::thread_exit_hook_arm(Some(self.as_non_null()));
+                crate::pal::thread_exit_hook_arm(Some(self.as_non_null().cast()));
             };
             if new_heap.is_main() {
                 main_theap_tls_set(Some(self));

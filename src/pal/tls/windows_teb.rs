@@ -10,11 +10,11 @@
 //! mimalloc.
 
 use core::ffi::c_void;
+use core::num::NonZeroUsize;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::sys;
-use crate::allocator::page::ThreadId;
 use crate::pal::contract::{self, ThreadSlot};
 
 /// The `TlsAlloc` index of each slot; `TLS_OUT_OF_INDEXES` until first written.
@@ -86,7 +86,9 @@ unsafe fn teb_slot_ptr(index: u32) -> *mut *mut u8 {
 
 pub(crate) struct Tls;
 
-impl contract::Tls for Tls {
+// SAFETY: direct TEB slot reads/writes move raw words without allocating or
+// locking; the TEB address is page-aligned and unique per live thread.
+unsafe impl contract::Tls for Tls {
     const INIT_AS_NULL: bool = true;
     const LAZY_COLD_SLOTS: bool = true;
 
@@ -165,9 +167,9 @@ impl contract::Tls for Tls {
     }
 
     #[inline(always)]
-    fn thread_id() -> ThreadId {
+    fn thread_id() -> NonZeroUsize {
         // SAFETY: the Windows TEB is non-null and page-aligned, so its address
         // exceeds 1 with its low two bits clear.
-        unsafe { ThreadId::new_unchecked(sys::teb() as usize) }
+        unsafe { NonZeroUsize::new_unchecked(sys::teb() as usize) }
     }
 }

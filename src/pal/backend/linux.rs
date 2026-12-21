@@ -2,12 +2,6 @@
 //! storage defined in assembly (in `pthread` keys on bionic), and the C
 //! library for everything else.
 
-#[cfg(not(miri))]
-#[path = "../lock/futex.rs"]
-mod lock;
-#[cfg(miri)]
-#[path = "../lock/spin.rs"]
-mod lock;
 #[cfg(miri)]
 #[path = "../miri_memory.rs"]
 mod miri_memory;
@@ -32,9 +26,9 @@ use core::ffi::{CStr, c_int, c_long, c_void};
 use core::ptr;
 #[cfg(not(miri))]
 use core::ptr::NonNull;
-#[cfg(not(miri))]
-use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(miri))]
+use core::sync::atomic::{AtomicU32, AtomicUsize};
 
 #[cfg(not(miri))]
 use crate::allocator::config::MIB;
@@ -45,17 +39,67 @@ use crate::pal::contract;
 use crate::pal::contract::NumaNodeMask;
 #[cfg(not(miri))]
 use crate::pal::contract::{
-    CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+    CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
     ProcessInfo,
 };
+#[cfg(miri)]
+use crate::pal::parts::SpinLock;
+#[cfg(not(miri))]
+use crate::pal::parts::{WaitLock, WaitWord};
 
-pub(crate) use lock::Lock;
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
-pub(crate) use tls::Tls;
+
+#[cfg(any(test, rimalloc_errno_get))]
+#[inline(always)]
+pub(crate) fn get_errno() -> c_int {
+    posix::last_errno()
+}
+
+#[cfg(any(test, rimalloc_errno))]
+#[inline(always)]
+pub(crate) fn set_errno(err: c_int) {
+    posix::set_errno(err);
+}
 
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
+
+#[cfg(not(miri))]
+pub(crate) struct SysWait;
+
+// SAFETY: `sys::futex_wait` sleeps while `*word == expected` and `futex_wake`
+// wakes one waiter; both preserve `errno` and never allocate or unwind.
+#[cfg(not(miri))]
+unsafe impl WaitWord for SysWait {
+    #[inline]
+    fn wait(word: &AtomicU32, expected: u32) {
+        // SAFETY: `word` lives inside a live `LockWord`.
+        unsafe { sys::futex_wait(word.as_ptr(), expected) };
+    }
+
+    #[inline]
+    fn wake_one(word: &AtomicU32) {
+        // SAFETY: `word` lives inside a live `LockWord`.
+        unsafe { sys::futex_wake(word.as_ptr(), 1) };
+    }
+}
+
+pub(crate) struct HostPal;
+
+// SAFETY: composes Linux/Android ELF/pthread TLS, POSIX/Miri memory, futex
+// WaitLock (SpinLock under Miri), POSIX threads, and Linux services.
+unsafe impl contract::Pal for HostPal {
+    type Tls = tls::Tls;
+    type Memory = Os;
+    #[cfg(not(miri))]
+    type Lock = WaitLock<SysWait>;
+    #[cfg(miri)]
+    type Lock = SpinLock<Os>;
+    type Threads = Os;
+    type Services = Os;
+    const SIMD_ZERO: bool = true;
+}
 
 #[cfg(not(miri))]
 const LARGE_PAGE_SIZE: usize = 2 * MIB;
@@ -390,18 +434,23 @@ unsafe fn mbind_preferred(_ptr: NonNull<u8>, _size: usize, _node: u8) {}
 pub(crate) struct Os;
 
 #[cfg(not(miri))]
-impl contract::Memory for Os {
+// SAFETY: anonymous `mmap` returns exclusively owned, page-aligned, zeroed
+// memory; `free`/`decommit`/`reset`/`protect` preserve `errno` and never unwind.
+unsafe impl contract::Memory for Os {
+    const OS_ALLOC_AVAILABLE: bool = true;
+    const HAS_VIRTUAL_RESERVE: bool = true;
+    const SUPPORTS_ALIGNED_HINT: bool = true;
+    const FOREIGN_POINTERS: bool = false;
+    const ADDRESS_BASE: bool = false;
     const TRANSPARENT_HUGE_PAGES: bool = true;
     const EXPLICIT_LARGE_OS_PAGES: bool = true;
     const ALLOW_THP_BY_DEFAULT: bool = cfg!(not(target_os = "android"));
 
-    fn mem_init() -> OsMemConfig {
-        OsMemConfig {
-            large_page_size: LARGE_PAGE_SIZE,
-            has_overcommit: detect_overcommit(),
-            has_transparent_huge_pages: detect_thp(),
-            ..posix::mem_init_config()
-        }
+    fn mem_config() -> MemConfig {
+        posix::mem_init_config()
+            .with_large_page_size(LARGE_PAGE_SIZE)
+            .with_overcommit(detect_overcommit())
+            .with_transparent_huge_pages(detect_thp())
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
@@ -491,7 +540,8 @@ impl contract::Memory for Os {
     }
 }
 
-impl contract::Services for Os {
+// SAFETY: Linux/Android services never allocate from this allocator or unwind.
+unsafe impl contract::Services for Os {
     /// bionic's `getenv` is not usable while the process is still loading.
     const GETENV_DURING_PRELOAD: bool = cfg!(not(target_os = "android"));
 
@@ -689,16 +739,6 @@ impl contract::Services for Os {
     #[cfg(not(miri))]
     fn process_info(pinfo: ProcessInfo) -> ProcessInfo {
         posix::process_info_kib(pinfo)
-    }
-
-    #[cfg(any(test, rimalloc_errno_get))]
-    fn get_errno() -> c_int {
-        posix::last_errno()
-    }
-
-    #[cfg(any(test, rimalloc_errno))]
-    fn set_errno(err: c_int) {
-        posix::set_errno(err);
     }
 
     const HAS_FORK: bool = true;

@@ -1,9 +1,6 @@
 //! macOS: Darwin thread-specific data slots, `os_unfair_lock`, and libSystem
 //! for everything else.
 
-#[cfg(miri)]
-#[path = "../lock/spin.rs"]
-mod lock;
 #[cfg(not(miri))]
 #[path = "../lock/unfair.rs"]
 mod lock;
@@ -30,17 +27,45 @@ use core::ptr::NonNull;
 use crate::pal::contract;
 #[cfg(not(miri))]
 use crate::pal::contract::{
-    CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+    CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
     ProcessInfo,
 };
+#[cfg(miri)]
+use crate::pal::parts::SpinLock;
 
-pub(crate) use lock::Lock;
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
-pub(crate) use tls::Tls;
+
+#[cfg(any(test, rimalloc_errno_get))]
+#[inline(always)]
+pub(crate) fn get_errno() -> c_int {
+    posix::last_errno()
+}
+
+#[cfg(any(test, rimalloc_errno))]
+#[inline(always)]
+pub(crate) fn set_errno(err: c_int) {
+    posix::set_errno(err);
+}
 
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
+
+pub(crate) struct HostPal;
+
+// SAFETY: composes Darwin TSD TLS, POSIX/Miri memory, os_unfair_lock (SpinLock
+// under Miri), POSIX threads, and libSystem services.
+unsafe impl contract::Pal for HostPal {
+    type Tls = tls::Tls;
+    type Memory = Os;
+    #[cfg(not(miri))]
+    type Lock = lock::Lock;
+    #[cfg(miri)]
+    type Lock = SpinLock<Os>;
+    type Threads = Os;
+    type Services = Os;
+    const SIMD_ZERO: bool = true;
+}
 
 /// The `fd` argument of an anonymous `mmap` carries the VM tag on Darwin:
 /// `VM_MAKE_TAG(id)` puts it in bits 24..31. Tags 1..99 are reserved by Apple
@@ -58,11 +83,17 @@ pub(crate) const fn mmap_tag_fd(os_tag: i64) -> c_int {
 pub(crate) struct Os;
 
 #[cfg(not(miri))]
-impl contract::Memory for Os {
+// SAFETY: anonymous `mmap` returns exclusively owned, page-aligned, zeroed
+// memory; `free`/`decommit`/`reset`/`protect` preserve `errno` and never unwind.
+unsafe impl contract::Memory for Os {
+    const OS_ALLOC_AVAILABLE: bool = true;
+    const HAS_VIRTUAL_RESERVE: bool = true;
+    const SUPPORTS_ALIGNED_HINT: bool = true;
     const FOREIGN_POINTERS: bool = true;
+    const ADDRESS_BASE: bool = false;
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
 
-    fn mem_init() -> OsMemConfig {
+    fn mem_config() -> MemConfig {
         posix::mem_init_config()
     }
 
@@ -119,7 +150,8 @@ impl contract::Memory for Os {
     }
 }
 
-impl contract::Services for Os {
+// SAFETY: Darwin libSystem services never allocate from this allocator or unwind.
+unsafe impl contract::Services for Os {
     const RANDOM_BUF_DURING_HEAP_INIT: bool = false;
 
     fn abort() -> ! {
@@ -171,16 +203,6 @@ impl contract::Services for Os {
         // Darwin reports the peak resident size in bytes.
         pinfo.peak_rss = usage.ru_maxrss as usize;
         pinfo
-    }
-
-    #[cfg(any(test, rimalloc_errno_get))]
-    fn get_errno() -> c_int {
-        posix::last_errno()
-    }
-
-    #[cfg(any(test, rimalloc_errno))]
-    fn set_errno(err: c_int) {
-        posix::set_errno(err);
     }
 
     const HAS_FORK: bool = true;

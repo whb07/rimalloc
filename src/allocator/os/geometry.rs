@@ -4,7 +4,7 @@ use core::ptr::NonNull;
 
 use crate::allocator::memid::{CommittedBytes, OsMemId, ReservedBytes};
 use crate::allocator::scalar::OsPageSize;
-use crate::pal::OsMemConfig;
+use crate::pal::MemConfig;
 
 /// A checked power-of-two OS allocation alignment normalized to whole pages.
 #[repr(transparent)]
@@ -138,8 +138,8 @@ pub(super) enum OsCommitChargeMode {
 
 impl OsCommitChargeMode {
     #[inline]
-    pub(super) fn from_config(cfg: &OsMemConfig) -> Self {
-        if cfg.has_partial_free || crate::pal::HAS_VIRTUAL_RESERVE {
+    pub(super) fn from_config(cfg: &MemConfig) -> Self {
+        if cfg.has_partial_free() || crate::pal::HAS_VIRTUAL_RESERVE {
             Self::UsableSubrange
         } else {
             Self::FullBacking

@@ -83,7 +83,7 @@ impl PageMapLocation {
     fn from_ptr<T>(ptr: *const T) -> Option<Self> {
         let addr = ptr.addr();
         if pal::HAS_ADDRESS_BASE {
-            Self::from_based_addr(addr, pal::address_base(), pal::address_span())
+            Self::from_based_addr(addr, os::address_base(), os::address_span())
         } else {
             Self::from_offset(addr)
         }

@@ -8,9 +8,6 @@
 #[cfg(not(miri))]
 #[path = "../lock/srw.rs"]
 mod lock;
-#[cfg(miri)]
-#[path = "../lock/spin.rs"]
-mod lock;
 #[path = "../sys/windows.rs"]
 pub(crate) mod sys;
 #[cfg(not(miri))]
@@ -28,18 +25,55 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
 use crate::allocator::config::MIB;
-use crate::allocator::thread_heap::ThreadHeap;
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
-    self, CommitOutcome, CpuNodeCache, DecommitOutcome, NumaNodeMask, OsAlloc, OsAllocRequest,
-    OsError, OsMemConfig, PageAccess,
+    self, CommitOutcome, CpuNodeCache, DecommitOutcome, MemConfig, NumaNodeMask, OsAlloc,
+    OsAllocRequest, OsError, PageAccess,
 };
+#[cfg(miri)]
+use crate::pal::parts::SpinLock;
 
-pub(crate) use lock::Lock;
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
-pub(crate) use tls::Tls;
+
+#[cfg(any(test, rimalloc_errno_get))]
+pub(crate) fn get_errno() -> c_int {
+    // SAFETY: UCRT's `_errno()` returns this thread's errno slot.
+    let slot = unsafe { sys::_errno() };
+    if slot.is_null() {
+        0
+    } else {
+        // SAFETY: checked non-null above.
+        unsafe { *slot }
+    }
+}
+
+#[cfg(any(test, rimalloc_errno))]
+pub(crate) fn set_errno(err: c_int) {
+    // SAFETY: UCRT's `_errno()` returns this thread's writable errno slot.
+    let slot = unsafe { sys::_errno() };
+    if !slot.is_null() {
+        // SAFETY: checked non-null above.
+        unsafe { *slot = err };
+    }
+}
+
+pub(crate) struct HostPal;
+
+// SAFETY: composes Windows TEB TLS, Win32 VirtualAlloc memory, SRWLOCK
+// (SpinLock under Miri), Win32 thread detach, and Win32 services.
+unsafe impl contract::Pal for HostPal {
+    type Tls = tls::Tls;
+    type Memory = Os;
+    #[cfg(not(miri))]
+    type Lock = lock::Lock;
+    #[cfg(miri)]
+    type Lock = SpinLock<Os>;
+    type Threads = Os;
+    type Services = Os;
+    const SIMD_ZERO: bool = true;
+}
 
 /// Indexed by `group * 64 + number`. `GetCurrentProcessorNumberEx` runs in
 /// userspace without touching `LastError`, so a hit costs no kernel trap.
@@ -88,8 +122,16 @@ fn filetime_ms(time: sys::FILETIME) -> i64 {
 
 pub(crate) struct Os;
 
-impl contract::Memory for Os {
-    fn mem_init() -> OsMemConfig {
+// SAFETY: Win32 `VirtualAlloc` returns exclusively owned, aligned, zeroed
+// memory; `free`/`decommit`/`reset`/`protect` preserve `LastError`.
+unsafe impl contract::Memory for Os {
+    const OS_ALLOC_AVAILABLE: bool = true;
+    const HAS_VIRTUAL_RESERVE: bool = true;
+    const SUPPORTS_ALIGNED_HINT: bool = true;
+    const FOREIGN_POINTERS: bool = false;
+    const ADDRESS_BASE: bool = false;
+
+    fn mem_config() -> MemConfig {
         // Anchor this CGU's loader/CRT callback tables so multi-CGU `rlib` and
         // `staticlib` links always pull in the `.drectve` `/INCLUDE:` entries.
         #[cfg(not(miri))]
@@ -105,20 +147,22 @@ impl contract::Memory for Os {
             info.assume_init()
         };
         let highest = info.lpMaximumApplicationAddress as usize;
-        let mut cfg = OsMemConfig {
-            has_overcommit: false,
-            ..OsMemConfig::DEFAULT
+        let page_size = if info.dwPageSize > 0 {
+            info.dwPageSize as usize
+        } else {
+            MemConfig::DEFAULT.page_size()
         };
-        if info.dwPageSize > 0 {
-            cfg.page_size = info.dwPageSize as usize;
-        }
-        if info.dwAllocationGranularity > 0 {
-            cfg.alloc_granularity = info.dwAllocationGranularity as usize;
-        }
-        if highest > 0 {
-            cfg.virtual_address_bits = (usize::BITS - highest.leading_zeros()) as usize;
-        }
-        cfg
+        let alloc_granularity = if info.dwAllocationGranularity > 0 {
+            info.dwAllocationGranularity as usize
+        } else {
+            MemConfig::DEFAULT.alloc_granularity()
+        };
+        let va_bits = if highest > 0 {
+            (usize::BITS - highest.leading_zeros()) as usize
+        } else {
+            MemConfig::DEFAULT.virtual_address_bits()
+        };
+        MemConfig::new(page_size, alloc_granularity, va_bits).with_can_decommit(true)
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
@@ -266,16 +310,18 @@ impl contract::Memory for Os {
     }
 }
 
-impl contract::Threads for Os {
+// SAFETY: Windows loader `DLL_THREAD_DETACH` tears threads down before TLS
+// reclamation; `SwitchToThread` never allocates or unwinds.
+unsafe impl contract::Threads for Os {
     // The loader's thread-detach callback below tears a thread down; there is
     // no per-thread hook to arm.
 
-    unsafe fn exit_hook_install() {}
+    unsafe fn exit_hook_install(_on_exit: unsafe extern "C" fn(*mut c_void)) {}
 
     #[cfg(not(miri))]
     unsafe fn exit_hook_remove() {}
 
-    unsafe fn exit_hook_arm(_theap: Option<NonNull<ThreadHeap>>) {}
+    unsafe fn exit_hook_arm(_token: Option<NonNull<c_void>>) {}
 
     fn yield_now() {
         // SAFETY: `SwitchToThread` has no preconditions.
@@ -295,7 +341,8 @@ impl contract::Threads for Os {
     }
 }
 
-impl contract::Services for Os {
+// SAFETY: Win32 services never allocate from this allocator or unwind.
+unsafe impl contract::Services for Os {
     fn abort() -> ! {
         // SAFETY: ends the calling process.
         unsafe {
@@ -379,28 +426,6 @@ impl contract::Services for Os {
                 }
                 remaining = remaining.get(written as usize..).unwrap_or(&[]);
             }
-        }
-    }
-
-    #[cfg(any(test, rimalloc_errno_get))]
-    fn get_errno() -> c_int {
-        // SAFETY: UCRT's `_errno()` returns this thread's errno slot.
-        let slot = unsafe { sys::_errno() };
-        if slot.is_null() {
-            0
-        } else {
-            // SAFETY: checked non-null above.
-            unsafe { *slot }
-        }
-    }
-
-    #[cfg(any(test, rimalloc_errno))]
-    fn set_errno(err: c_int) {
-        // SAFETY: UCRT's `_errno()` returns this thread's writable errno slot.
-        let slot = unsafe { sys::_errno() };
-        if !slot.is_null() {
-            // SAFETY: checked non-null above.
-            unsafe { *slot = err };
         }
     }
 

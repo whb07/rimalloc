@@ -13,14 +13,13 @@ use core::sync::atomic::AtomicI32;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::sys;
-use crate::allocator::thread_heap::ThreadHeap;
 use crate::internal::alloc_debug_assert;
 #[cfg(not(miri))]
 use crate::internal::{DEBUG_MODE, SECURE_MODE};
 use crate::pal::contract;
 #[cfg(not(miri))]
 use crate::pal::contract::{
-    CommitMode, CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess, ProcessInfo,
+    CommitMode, CommitOutcome, DecommitOutcome, MemConfig, OsError, PageAccess, ProcessInfo,
 };
 
 /// Saves and restores the calling thread's `errno` on drop.
@@ -79,19 +78,17 @@ pub(crate) fn os_result(call: impl FnOnce() -> c_int) -> Result<(), OsError> {
 
 #[cfg(not(miri))]
 /// Returns the shared POSIX memory configuration using the host's page size.
-pub(crate) fn mem_init_config() -> OsMemConfig {
+pub(crate) fn mem_init_config() -> MemConfig {
     // SAFETY: `sysconf` takes scalar query identifiers.
     let psize = unsafe { sys::sysconf(sys::_SC_PAGESIZE) };
     let page_size = match usize::try_from(psize) {
         Ok(psize) if psize > 0 => psize,
-        _ => OsMemConfig::DEFAULT.page_size,
+        _ => MemConfig::DEFAULT.page_size(),
     };
-    OsMemConfig {
-        page_size,
-        alloc_granularity: page_size,
-        has_partial_free: true,
-        ..OsMemConfig::DEFAULT
-    }
+    MemConfig::new(page_size, page_size, crate::allocator::config::MAX_VA_BITS)
+        .with_can_decommit(true)
+        .with_overcommit(true)
+        .with_partial_free(true)
 }
 
 #[cfg(not(miri))]
@@ -448,20 +445,16 @@ impl PthreadKey {
     }
 }
 
-/// The key whose destructor runs `thread_done` for an exiting thread.
+/// The key whose destructor runs `on_exit` for an exiting thread.
 static THREAD_EXIT_KEY: PthreadKey = PthreadKey::uninit();
 
-unsafe extern "C" fn thread_exit_destructor(value: *mut c_void) {
-    if !value.is_null() {
-        unsafe { crate::allocator::init::thread_done(value.cast::<ThreadHeap>()) };
-    }
-}
-
-impl contract::Threads for super::Os {
+// SAFETY: `pthread_key_create` invokes `on_exit` with the armed non-null token
+// on thread exit before TLS teardown completes, without unwinding.
+unsafe impl contract::Threads for super::Os {
     #[inline]
-    unsafe fn exit_hook_install() {
+    unsafe fn exit_hook_install(on_exit: unsafe extern "C" fn(*mut c_void)) {
         alloc_debug_assert!(THREAD_EXIT_KEY.load().is_none());
-        let _ = THREAD_EXIT_KEY.create_with(Some(thread_exit_destructor));
+        let _ = THREAD_EXIT_KEY.create_with(Some(on_exit));
     }
 
     #[cfg(rimalloc_os_process)]
@@ -471,8 +464,8 @@ impl contract::Threads for super::Os {
     }
 
     #[inline]
-    unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
-        let ptr = theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<c_void>());
+    unsafe fn exit_hook_arm(token: Option<NonNull<c_void>>) {
+        let ptr = token.map_or(ptr::null_mut(), NonNull::as_ptr);
         THREAD_EXIT_KEY.set_if_initialized(ptr);
     }
 

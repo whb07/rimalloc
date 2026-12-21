@@ -5,7 +5,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::alloc_debug_assert;
-use crate::pal::{self, RawLock as _};
+use crate::pal::{self, ActivePal, LockWord, Pal, RawLock as _};
 
 /// Interior-mutable static cell for process-lifetime allocator singletons.
 ///
@@ -50,25 +50,25 @@ impl<T> SyncSentinel<T> {
     }
 }
 
-/// The allocator's fork-safe mutex lock, wrapping the platform `RawLock`.
+/// The allocator's fork-safe mutex lock, backed by a fixed 8-byte [`LockWord`].
 #[repr(transparent)]
 #[derive(Debug)]
 pub(crate) struct AllocLock {
-    lock: pal::Lock,
+    word: LockWord,
 }
 
 impl AllocLock {
     #[inline(always)]
     pub const fn new() -> Self {
         Self {
-            lock: pal::Lock::INIT,
+            word: LockWord::new(),
         }
     }
 
     #[inline]
     pub(crate) fn lock(&self) -> AllocLockGuard<'_> {
         let _fork_gate = ForkGateGuard::enter();
-        self.lock.lock();
+        <<ActivePal as Pal>::Lock>::lock(&self.word);
         AllocLockGuard {
             lock: self,
             _fork_gate,
@@ -79,7 +79,7 @@ impl AllocLock {
     #[inline]
     pub(crate) fn try_lock(&self) -> Option<AllocLockGuard<'_>> {
         let _fork_gate = ForkGateGuard::try_enter()?;
-        if self.lock.try_lock() {
+        if <<ActivePal as Pal>::Lock>::try_lock(&self.word) {
             Some(AllocLockGuard {
                 lock: self,
                 _fork_gate,
@@ -113,7 +113,7 @@ impl Drop for AllocLockGuard<'_> {
         // SAFETY: `self` holds exclusive ownership of `self.lock`. Rust drops
         // struct fields after `Drop::drop`, so `self.lock` is unlocked before
         // `_fork_gate` exits `FORK_GATE`.
-        unsafe { self.lock.lock.unlock() };
+        unsafe { <<ActivePal as Pal>::Lock>::unlock(&self.lock.word) };
     }
 }
 

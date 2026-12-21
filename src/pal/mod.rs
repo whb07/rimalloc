@@ -6,8 +6,6 @@
 pub(crate) use rimalloc_core as contract;
 #[cfg(any(
     miri,
-    rimalloc_pal = "hooks",
-    target_os = "none",
     target_os = "linux",
     target_os = "android",
     target_os = "freebsd",
@@ -46,15 +44,6 @@ macro_rules! cfg_select {
 // Each arm names one target backend. Adding a target means adding a backend
 // module that implements the contract traits and a single arm here.
 cfg_select! {
-    // Checked first so `--cfg rimalloc_pal="hooks"` can run the no-OS backend on a
-    // host target as well as on bare metal (`target_os = "none"`).
-    any(rimalloc_pal = "hooks", target_os = "none") => {
-        #[path = "backend/hooks.rs"]
-        mod backend;
-        pub use backend::api as hooks;
-        #[cfg(test)]
-        pub(crate) use backend::set_platform_in_crate;
-    }
     any(
         all(
             target_os = "linux",
@@ -99,9 +88,6 @@ mod fmt_apple;
 #[cfg(any())]
 #[path = "backend/freebsd.rs"]
 mod fmt_freebsd;
-#[cfg(any())]
-#[path = "backend/hooks.rs"]
-mod fmt_hooks;
 #[cfg(any())]
 #[path = "backend/linux.rs"]
 mod fmt_linux;

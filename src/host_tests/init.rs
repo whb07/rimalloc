@@ -1,11 +1,7 @@
-#[cfg(any(
-    all(target_os = "linux", not(rimalloc_pal = "hooks")),
-    all(unix, rimalloc_os_process),
-    target_os = "linux"
-))]
+#[cfg(any(all(unix, rimalloc_os_process), target_os = "linux"))]
 use crate::pal::ActivePal as P;
 
-#[cfg(all(target_os = "linux", not(rimalloc_pal = "hooks")))]
+#[cfg(target_os = "linux")]
 #[test]
 fn process_init_initializes_large_page_config() {
     unsafe { rimalloc_core::__raw::init::process_init::<P>() };

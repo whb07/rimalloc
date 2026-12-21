@@ -2,8 +2,6 @@
 
 #[cfg(all(target_os = "macos", rimalloc_os_process))]
 mod apple;
-#[cfg(rimalloc_pal = "hooks")]
-mod hooks_host;
 #[cfg(all(target_os = "macos", rimalloc_os_process))]
 mod sys_apple;
 #[cfg(all(target_os = "freebsd", rimalloc_os_process))]
@@ -288,4 +286,13 @@ fn getenv_reports_too_long_present_and_missing() {
         <P as Pal>::Services::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut fits),
         Ok(None)
     );
+}
+
+#[test]
+fn hosted_pal_passes_core_conformance_suite() {
+    run_in_new_thread(|| {
+        rimalloc_core::conformance::check_tls::<<P as Pal>::Tls>().expect("Tls conformance");
+    });
+    rimalloc_core::conformance::check_lock::<<P as Pal>::Lock>().expect("RawLock conformance");
+    rimalloc_core::conformance::check_memory::<<P as Pal>::Memory>().expect("Memory conformance");
 }

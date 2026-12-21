@@ -101,6 +101,7 @@ unsafe extern "C" {
     pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
     pub(crate) fn sched_yield() -> c_int;
     pub(crate) fn arc4random_buf(buf: *mut c_void, nbytes: usize);
+    pub(crate) fn issetugid() -> c_int;
 
     pub(crate) fn pthread_key_create(
         key: *mut pthread_key_t,

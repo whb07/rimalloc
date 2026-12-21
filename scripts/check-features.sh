@@ -35,12 +35,10 @@ fi
 run cargo hack check -p rimalloc-core --feature-powerset --exclude-features default --no-dev-deps
 run cargo hack check -p rimalloc --feature-powerset --exclude-features bench,compare,default,c-abi,cxx-overrides,interpose --no-dev-deps
 
-# The no-OS backend takes only the pure-Rust features.
+# Freestanding targets depend on `rimalloc-core` directly.
 for target in x86_64-unknown-none aarch64-unknown-none; do
   if rustup target list --installed | grep -qx "$target"; then
     run cargo hack check -p rimalloc-core --lib --target "$target" --feature-powerset \
-      --include-features secure,guarded --no-dev-deps
-    run cargo hack check -p rimalloc --lib --target "$target" --feature-powerset \
       --include-features secure,guarded --no-dev-deps
   else
     echo "the $target rustup target is required for the freestanding feature powerset" >&2

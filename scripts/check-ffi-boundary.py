@@ -14,7 +14,6 @@ EXPORT_FILE_CLASSIFICATION = {
     "capi/src/lib.rs": "c-abi",
     "core/src/pal/arch.rs": "runtime-boundary",
     "core/src/pal/mod.rs": "runtime-boundary",
-    "src/pal/backend/hooks.rs": "embedder-hooks",
     "src/pal/tls/elf.rs": "runtime-boundary",
     "src/raw/bench_diagnostics.rs": "benchmark-diagnostics",
     "src/raw/cxx.rs": "malloc-cxx-override",

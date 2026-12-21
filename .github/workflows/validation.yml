@@ -176,20 +176,20 @@ jobs:
       - name: A default build needs no C compiler
         run: CC=false CXX=false cargo build --lib --release
 
-  hooks-backend:
-    name: No-OS backend on a host
+  core-embedder:
+    name: rimalloc-core embedder and bare-metal QEMU
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
-      - name: Unit tests and both embedder modes on the hooks backend
-        run: scripts/check-hooks-backend.sh
-      - name: Hooks rustdoc and intra-doc links
+      - name: Composed PAL integration tests (debug and release)
+        run: |
+          cargo test -p rimalloc-core --tests
+          cargo test -p rimalloc-core --release --tests
+      - name: rimalloc-core rustdoc and intra-doc links
         env:
-          # Both: build.rs derives `rimalloc_os_process` from RUSTFLAGS.
-          RUSTFLAGS: --cfg rimalloc_pal="hooks"
-          RUSTDOCFLAGS: --cfg rimalloc_pal="hooks" -D warnings
-        run: cargo doc --no-deps --no-default-features --target-dir target/hooks-doc
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p rimalloc-core --no-deps --no-default-features --target-dir target/core-doc
       - name: Bare-metal AArch64 kernel in QEMU
         run: |
           rustup target add aarch64-unknown-none

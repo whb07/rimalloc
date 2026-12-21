@@ -46,4 +46,6 @@ const _: () = {
 #[test]
 fn pointer_constants_match_libc() {
     assert_eq!(sys::MAP_FAILED, libc::MAP_FAILED);
+    let _: unsafe extern "C" fn() -> core::ffi::c_int = sys::issetugid;
+    let _: unsafe extern "C" fn() -> core::ffi::c_int = libc::issetugid;
 }

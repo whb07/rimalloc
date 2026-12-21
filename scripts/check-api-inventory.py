@@ -20,9 +20,7 @@ CORE_ROOT_ITEMS = {
     "Stats",
 }
 
-FREESTANDING_ROOT_ITEMS = {
-    "hooks",
-}
+FREESTANDING_ROOT_ITEMS: set[str] = set()
 
 DOC_HIDDEN_ROOT_MODULES = {
     "__artifact",
@@ -32,9 +30,7 @@ DOC_HIDDEN_ROOT_MODULES = {
     "__model_trace",
 }
 
-EXPECTED_EXPORTED_MACROS = {
-    "set_platform",
-}
+EXPECTED_EXPORTED_MACROS: set[str] = set()
 
 ALLOWED_RUNTIME_DEPENDENCIES = {"rimalloc-core"}
 ALLOWED_CORE_RUNTIME_DEPENDENCIES: set[str] = set()
@@ -126,10 +122,6 @@ def expected_snapshot() -> str:
         "",
         "## Core Rust API",
         *[f"- {name}" for name in sorted(CORE_ROOT_ITEMS)],
-        "",
-        "## Freestanding / Kernel Embedder",
-        *[f"- {name}" for name in sorted(FREESTANDING_ROOT_ITEMS)],
-        *[f"- {name}!" for name in sorted(EXPECTED_EXPORTED_MACROS)],
         "",
     ]
     return "\n".join(lines)

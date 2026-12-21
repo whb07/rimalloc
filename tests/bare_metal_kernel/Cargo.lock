@@ -3,13 +3,6 @@
 version = 4
 
 [[package]]
-name = "rimalloc"
-version = "0.1.0"
-dependencies = [
- "rimalloc-core",
-]
-
-[[package]]
 name = "rimalloc-core"
 version = "0.1.0"
 
@@ -17,5 +10,5 @@ version = "0.1.0"
 name = "rimalloc_bare_metal_kernel"
 version = "0.0.0"
 dependencies = [
- "rimalloc",
+ "rimalloc-core",
 ]

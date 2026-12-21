@@ -1,47 +1,47 @@
-//! Fixed-region mode at its edges, with the default address span, hosted on a
-//! POSIX system: initialization before any memory exists, a refused region
-//! that the embedder goes on using, memory that is not zero, and a region
-//! that starts at an odd address. Build with `--cfg rimalloc_pal="hooks"`.
-//!
-//! One test in its own binary: its steps depend on their order.
+//! Fixed-region mode edge cases with default [`FixedRegion`] address span:
+//! initialization before any memory exists, refused region, dirty memory, and
+//! odd-aligned region start.
 
-#![cfg(rimalloc_pal = "hooks")]
+#![cfg(all(unix, not(miri)))]
 
 use core::alloc::Layout;
 use core::ptr::NonNull;
 
-use rimalloc::{Rimalloc, hooks};
+use rimalloc_core::parts::{
+    ContextTls, FixedRegion, ManualExit, SpinLock, ThreadContext, ThreadContextSource,
+};
+use rimalloc_core::{Allocator, Pal};
 
-#[path = "support/hooks_embedder.rs"]
+#[path = "support/pal_embedder.rs"]
 mod embedder;
 
-/// No page allocator, and the widest address span: a page map too large to
-/// be committed up front.
-struct Board;
+struct BoardCtx;
 
-// SAFETY: each thread has its own zeroed context for its life and the
-// embedder calls `thread_exit`; donated regions are exclusively owned.
-unsafe impl hooks::Platform for Board {
-    fn thread_context() -> NonNull<hooks::ThreadContext> {
-        embedder::thread_context()
-    }
-
-    // The allocation attempted before any region exists reports its failure.
-    fn diagnostic(_msg: &[u8]) {}
-
-    fn abort() -> ! {
-        embedder::abort()
+// SAFETY: each thread gets its own zeroed `ThreadContext` and tears it down on exit.
+unsafe impl ThreadContextSource for BoardCtx {
+    fn current() -> NonNull<ThreadContext> {
+        embedder::thread_context(|| unsafe { ALLOC.thread_exit() })
     }
 }
 
-rimalloc::set_platform!(Board);
+struct BoardPal;
+
+// SAFETY: composes shipped parts; donated regions are exclusively owned.
+unsafe impl Pal for BoardPal {
+    type Tls = ContextTls<BoardCtx>;
+    type Memory = FixedRegion;
+    type Lock = SpinLock<ManualExit<BoardCtx, embedder::StdYield>>;
+    type Threads = ManualExit<BoardCtx, embedder::StdYield>;
+    type Services = embedder::QuietServices;
+}
+
+static ALLOC: Allocator<BoardPal> = Allocator::new();
 
 const MIB: usize = 1 << 20;
 const BLOCK: usize = MIB;
 
-/// `len` bytes of memory holding `fill`, as a bootloader might leave it.
 fn dirty_region(len: usize, fill: u8) -> NonNull<u8> {
-    let region = embedder::os_alloc(len, 64 << 10).expect("host memory").ptr;
+    let (region, _) = embedder::os_alloc(len, 64 << 10).expect("host memory");
     // SAFETY: the mapping is fresh, `len` bytes, and exclusively owned.
     unsafe { region.as_ptr().write_bytes(fill, len) };
     region
@@ -53,11 +53,10 @@ fn within(start: NonNull<u8>, len: usize, p: *const u8, size: usize) -> bool {
     addr >= base && addr.checked_add(size).is_some_and(|end| end <= base + len)
 }
 
-/// Allocates blocks until the allocator has no more, each filled with a tag.
 fn fill_heap(tag: u8) -> Vec<NonNull<u8>> {
     let layout = Layout::from_size_align(BLOCK, 8).unwrap();
     let mut blocks = Vec::new();
-    while let Ok(slice) = Rimalloc.allocate(layout) {
+    while let Ok(slice) = ALLOC.allocate(layout) {
         let p: NonNull<u8> = slice.cast();
         // SAFETY: the block is written within its size.
         unsafe { p.as_ptr().write_bytes(tag, BLOCK) };
@@ -76,45 +75,37 @@ fn release(blocks: Vec<NonNull<u8>>, tag: u8) {
                 .iter()
                 .all(|byte| *byte == tag);
             assert!(intact, "a block was overwritten");
-            Rimalloc.deallocate(p, layout);
+            ALLOC.deallocate(p, layout);
         }
     }
 }
 
 #[test]
 fn initialization_refusal_dirty_memory_and_odd_addresses() {
-    // Initialized with no memory at all: allocation fails, and foreign/null
-    // pointer checks must not fault while `PAGE_MAP` is still null.
-    hooks::init();
+    ALLOC.init();
     let stack_word = 0usize;
     let foreign = core::ptr::addr_of!(stack_word).cast::<u8>();
-    // Null and foreign lookups before any region exists must return false
-    // rather than dereferencing a null page map.
-    assert!(!Rimalloc.owns(core::ptr::null()));
-    assert!(!Rimalloc.owns(foreign));
+    assert!(!ALLOC.owns(core::ptr::null()));
+    assert!(!ALLOC.owns(foreign));
     assert!(
-        Rimalloc
+        ALLOC
             .allocate(Layout::from_size_align(100, 8).unwrap())
             .is_err()
     );
 
-    // A region too small for an arena and its page map is refused and stays
-    // the embedder's, which scribbles on it from here on.
     const REFUSED: usize = 3 * MIB;
     let refused = dirty_region(REFUSED, 0xaa);
     // SAFETY: the region is exclusively owned and reported as not zero.
-    assert!(!unsafe { hooks::add_region(refused, REFUSED, false) });
+    assert!(!unsafe { ALLOC.add_region(refused, REFUSED, false) });
     let scribble = |fill: u8| unsafe { refused.as_ptr().write_bytes(fill, REFUSED) };
     scribble(0x5a);
 
-    // Memory that is not zero: the page map built in it must be cleared, and
-    // zeroed allocations must be zero.
     const FIRST: usize = 96 * MIB;
     let first = dirty_region(FIRST, 0xaa);
     // SAFETY: as above.
-    assert!(unsafe { hooks::add_region(first, FIRST, false) });
+    assert!(unsafe { ALLOC.add_region(first, FIRST, false) });
     let zlayout = Layout::from_size_align(64 << 10, 8).unwrap();
-    let slice = Rimalloc.allocate_zeroed(zlayout).expect("allocate_zeroed");
+    let slice = ALLOC.allocate_zeroed(zlayout).expect("allocate_zeroed");
     let p = slice.as_ptr().cast::<u8>();
     assert!(
         within(first, FIRST, p, 64 << 10),
@@ -128,16 +119,14 @@ fn initialization_refusal_dirty_memory_and_odd_addresses() {
                 .all(|byte| *byte == 0),
             "a zeroed allocation holds old bytes"
         );
-        Rimalloc.deallocate(slice.cast(), zlayout);
+        ALLOC.deallocate(slice.cast(), zlayout);
     }
 
-    // A second region at an odd address. Its part of the page map must still
-    // be aligned.
     const SECOND: usize = 64 * MIB;
     let second = dirty_region(SECOND, 0xaa);
     // SAFETY: one byte into an exclusively owned mapping, one byte shorter.
     let odd = unsafe { second.add(1) };
-    assert!(unsafe { hooks::add_region(odd, SECOND - 1, false) });
+    assert!(unsafe { ALLOC.add_region(odd, SECOND - 1, false) });
 
     for round in 0..3u8 {
         scribble(round);

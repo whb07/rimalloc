@@ -119,7 +119,7 @@ pub(crate) unsafe fn add_region<P: Pal>(start: NonNull<u8>, len: usize, is_zero:
     };
 
     let min_arena = os::arena_min_size::<P>();
-    let fixed_region = !P::Memory::os_alloc_available_runtime();
+    let fixed_region = !P::Memory::OS_ALLOC_AVAILABLE;
     let _guard = REGION_LOCK.lock::<P>();
     let arena_end = end & !(ARENA_SLICE_ALIGN - 1);
     let aligned_arena_begin = |from: usize| {

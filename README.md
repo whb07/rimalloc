@@ -1,7 +1,8 @@
 # rimalloc
 
-`#![no_std]` Rust allocator with a freestanding kernel backend (`rimalloc::hooks`)
-and an optional sealed C / libc-interposition library (`rimalloc-capi`).
+`#![no_std]` Rust allocator with a zero-dependency core for kernels and other
+embedders (`rimalloc-core`) and an optional sealed C / libc-interposition library
+(`rimalloc-capi`).
 
 ## Usage
 
@@ -13,7 +14,8 @@ static GLOBAL: Rimalloc = Rimalloc;
 ```
 
 See rustdoc (`cargo doc --open --features std`) and `examples/` for `Heap`,
-`Stats`, `Config`, and freestanding `hooks::Platform` usage.
+`Stats` and `Config`. On a freestanding target, depend on `rimalloc-core` and
+compose a `Pal` from its `parts`, as `tests/bare_metal_kernel` does.
 
 ## C API & Interposition (`rimalloc-capi`)
 

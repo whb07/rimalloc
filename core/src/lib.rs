@@ -69,7 +69,7 @@ mod pal;
 mod test_pal;
 
 pub use api::{AllocError, Allocator, Config, Heap, Stats};
-pub use pal::parts;
+pub use pal::{conformance, parts};
 pub use pal::{
     CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, LockWord, MemConfig, Memory,
     NumaNodeMask, OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, RawLock, Services, ThreadSlot, Threads, Tls,

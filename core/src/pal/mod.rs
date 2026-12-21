@@ -1,6 +1,7 @@
 //! Platform contract, ready-made composable parts, and architecture primitives.
 
 pub(crate) mod arch;
+pub mod conformance;
 pub mod contract;
 pub mod parts;
 pub(crate) mod probe;

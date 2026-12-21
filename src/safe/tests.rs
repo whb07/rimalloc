@@ -584,7 +584,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
 
     // 2. Direct over-aligned OS alloc + free (`align > 64 KiB` slice size)
     // and offset-aligned OS alloc + free must leave zero committed drift.
-    if <P as Pal>::Memory::os_alloc_available_runtime() {
+    if <P as Pal>::Memory::OS_ALLOC_AVAILABLE {
         let over_os = Layout::from_size_align(512 * 1024, 256 * 1024).unwrap();
         // Warm any immortal page-map submap and purge the initial small
         // warmup page before capturing the steady-state baseline.
@@ -634,7 +634,6 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
     // and tightens its deadline when `purge_delay_ms` is lowered.
     // The block's range mixes a slice purged above with slices never used
     // before, which are counted on first use.
-    #[cfg(not(rimalloc_pal = "hooks"))]
     if rimalloc_core::__raw::os::can_decommit::<P>() {
         let purged_bytes = || {
             rimalloc_core::__raw::stats::subproc_snapshot::<P>()

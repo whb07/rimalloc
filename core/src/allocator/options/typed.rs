@@ -69,7 +69,7 @@ pub(crate) fn os_tag<P: Pal>() -> i64 {
 /// the platform has no OS page allocator or `disallow_os_alloc` is set).
 #[inline]
 pub(crate) fn disallow_os_alloc<P: Pal>() -> bool {
-    !P::Memory::os_alloc_available_runtime() || OptionId::DisallowOsAlloc.is_enabled::<P>()
+    !P::Memory::OS_ALLOC_AVAILABLE || OptionId::DisallowOsAlloc.is_enabled::<P>()
 }
 
 /// A configured NUMA node count (`1..=u8::MAX`), or `None` to ask the OS.

@@ -186,7 +186,7 @@ unsafe fn process_init_inner<P: Pal>() {
             init_main_heap::<P>();
             // With no page allocator the page map is carved from the first
             // donated region, when one arrives.
-            if P::Memory::os_alloc_available_runtime() {
+            if P::Memory::OS_ALLOC_AVAILABLE {
                 let _ = page_map::init::<P>();
             }
             P::Tls::process_init();

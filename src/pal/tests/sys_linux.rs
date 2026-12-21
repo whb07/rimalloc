@@ -61,6 +61,7 @@ const _: () = {
     #[cfg(target_os = "linux")]
     assert!(sys::GRND_NONBLOCK == libc::GRND_NONBLOCK);
     assert!(sys::RUSAGE_SELF == libc::RUSAGE_SELF);
+    assert!(sys::AT_SECURE == libc::AT_SECURE);
     #[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
     {
         assert!(sys::AT_HWCAP == libc::AT_HWCAP);

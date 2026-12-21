@@ -299,6 +299,23 @@ impl<P: Pal> Allocator<P> {
         unsafe { init::process_init::<P>() };
     }
 
+    /// Tears down the calling thread's allocator state before its TLS or
+    /// [`ThreadContext`](crate::parts::ThreadContext) is freed or reused.
+    ///
+    /// Embedders using [`ManualExit`](crate::parts::ManualExit) must call this
+    /// when a thread that may have allocated exits (obligation 3 of [`Pal`]).
+    ///
+    /// # Safety
+    /// The calling thread must not hold any live [`Heap<P>`] references into
+    /// its own thread heap across this call, and its TLS/context must remain
+    /// valid for the duration of this call.
+    #[inline]
+    pub unsafe fn thread_exit(&self) {
+        // SAFETY: caller upholds thread-teardown context validity; passing null
+        // resolves the calling thread's armed default thread heap.
+        unsafe { init::thread_done::<P>(ptr::null_mut()) };
+    }
+
     /// Donates `len` bytes at `start` to the allocator permanently.
     ///
     /// # Safety

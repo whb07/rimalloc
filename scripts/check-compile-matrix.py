@@ -59,14 +59,15 @@ def status_of(target: str, features: tuple[str, ...]) -> str:
 
 
 # (target, features, status). Keep in step with `supported_target!` in `src/lib.rs`.
+# Hosted `rimalloc` rejects freestanding `*-unknown-none` targets (embedders
+# depend directly on `rimalloc-core`, verified in the core matrix below).
 MATRIX: list[tuple[str, tuple[str, ...], str]] = [
     *[
         (target, features, status_of(target, features))
         for target in HOSTED_GATED + HOSTED_PORTED
         for features in (NO_FEATURES, STD)
     ],
-    *[(target, NO_FEATURES, status_of(target, NO_FEATURES)) for target in FREESTANDING_GATED],
-    *[(target, NO_FEATURES, REJECTED) for target in REJECTED_TARGETS],
+    *[(target, NO_FEATURES, REJECTED) for target in [*FREESTANDING_GATED, *REJECTED_TARGETS]],
 ]
 
 REJECTION_MARKER = "rimalloc does not support this target"

@@ -617,14 +617,6 @@ pub unsafe trait Memory: 'static {
     /// Queries host/embedder memory geometry and capabilities.
     fn mem_config() -> MemConfig;
 
-    /// Transitional hooks-adapter override (removed when `hooks` retires in
-    /// Phase 5): defaults directly to [`Self::OS_ALLOC_AVAILABLE`].
-    #[doc(hidden)]
-    #[inline(always)]
-    fn os_alloc_available_runtime() -> bool {
-        Self::OS_ALLOC_AVAILABLE
-    }
-
     /// # Safety
     /// Called only by the allocator core according to [`Pal`] obligations.
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError>;

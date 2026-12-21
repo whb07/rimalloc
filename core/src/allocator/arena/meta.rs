@@ -17,7 +17,7 @@ use crate::internal::bitmap::{
     BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap, BinnedBitmapRef,
 };
 use crate::internal::{SECURE_MODE, alloc_debug_assert};
-use crate::pal::Pal;
+use crate::pal::{Memory as _, Pal};
 
 pub const META_BLOCK_SIZE: usize = 1 << (16 - BFIELD_BITS_SHIFT);
 pub const META_BLOCKS_PER_PAGE: usize = META_PAGE_SIZE / META_BLOCK_SIZE;
@@ -133,7 +133,7 @@ impl MetaPage {
                 META_PAGE_SIZE,
                 ARENA_SLICE_ALIGN,
                 true,
-                !SECURE_MODE,
+                !SECURE_MODE || !P::Memory::OS_ALLOC_AVAILABLE,
                 numa_node,
             )?;
             let base = alloc.as_ptr();

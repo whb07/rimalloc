@@ -10,10 +10,6 @@
 // their bindings unused.
 #![cfg_attr(miri, allow(dead_code))]
 
-#[cfg(any(
-    all(target_os = "linux", not(miri)),
-    all(target_arch = "aarch64", target_feature = "lse")
-))]
 pub(crate) use core::ffi::c_ulong;
 use core::ffi::{c_char, c_int, c_long, c_void};
 
@@ -93,9 +89,10 @@ pub(crate) const CLOCK_MONOTONIC_COARSE: clockid_t = 6;
 pub(crate) const GRND_NONBLOCK: core::ffi::c_uint = 1;
 pub(crate) const RUSAGE_SELF: c_int = 0;
 
-// Kernel: auxiliary vector, for builds that need a CPU feature checked.
+// Kernel: auxiliary vector (`AT_SECURE` for getenv gating, plus CPU features).
 #[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
 pub(crate) const AT_HWCAP: c_ulong = 16;
+pub(crate) const AT_SECURE: c_ulong = 23;
 #[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
 pub(crate) const HWCAP_ATOMICS: c_ulong = 1 << 8;
 
@@ -215,7 +212,6 @@ unsafe extern "C" {
     pub(crate) fn sched_yield() -> c_int;
     #[cfg(target_os = "linux")]
     pub(crate) fn sched_getcpu() -> c_int;
-    #[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
     pub(crate) fn getauxval(kind: c_ulong) -> c_ulong;
     #[cfg(target_os = "linux")]
     pub(crate) fn syscall(num: c_long, ...) -> c_long;

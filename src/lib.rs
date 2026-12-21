@@ -1,4 +1,4 @@
-//! Fast, `no_std` Rust allocator with a kernel-ready backend
+//! Fast, `no_std` hosted Rust allocator backed by `rimalloc-core`
 //! and an optional sealed C/interposition library (`rimalloc-capi`).
 //!
 //! # Rust API
@@ -7,7 +7,7 @@
 //!
 //! - [`Rimalloc`]: zero-sized global allocator (`#[global_allocator]`) and
 //!   inherent allocation, reallocation, ownership, collection, and lock-free
-//!   `try_alloc_atomic` methods.
+//!   `try_alloc_atomic` / `try_free_atomic` methods.
 //! - [`Heap`]: thread-owned isolated heap whose [`Drop`] bulk-frees all
 //!   belonging allocations.
 //! - [`Stats`]: immutable point-in-time snapshot of process-wide allocator
@@ -15,10 +15,9 @@
 //! - [`Config`]: process-wide runtime tuning controls.
 //! - [`AllocError`]: allocation/reservation failure error type.
 //!
-//! On freestanding targets (`target_os = "none"` or `--cfg rimalloc_pal="hooks"`),
-//! the crate additionally exposes `hooks` and `set_platform!` so kernels
-//! and bare-metal runtimes can supply memory, per-CPU/thread contexts,
-//! IRQ-safe lock hooks, and optional page decommit.
+//! For freestanding targets (`target_os = "none"`) and custom embedders
+//! (such as a `no_std` C library or bare-metal runtime), depend directly on
+//! `rimalloc-core` and compose a statically dispatched `Pal`.
 //!
 //! # Zero-Export Rust Core & Separate C Artifacts
 //!
@@ -91,13 +90,8 @@
 // `build.rs` defines `rimalloc_os_process` from the flags Cargo reports. Flags that
 // reach only the compiler (`RUSTDOCFLAGS` without `RUSTFLAGS`) would leave the
 // two out of step and silently select a mixed configuration.
-#[cfg(any(
-    all(rimalloc_os_process, any(rimalloc_pal = "hooks", miri)),
-    not(any(rimalloc_os_process, rimalloc_pal = "hooks", miri))
-))]
-compile_error!(
-    "cfg `rimalloc_os_process` disagrees with `rimalloc_pal`/`miri`: pass `--cfg rimalloc_pal=\"hooks\"` in RUSTFLAGS as well as RUSTDOCFLAGS"
-);
+#[cfg(any(all(rimalloc_os_process, miri), not(any(rimalloc_os_process, miri))))]
+compile_error!("cfg `rimalloc_os_process` disagrees with `miri`");
 
 #[cfg(any(feature = "std", miri))]
 extern crate std;
@@ -127,8 +121,6 @@ macro_rules! supported_target {
                 target_endian = "little",
                 target_has_atomic = "64",
                 any(
-                    rimalloc_pal = "hooks",
-                    target_os = "none",
                     all(
                         target_os = "linux",
                         any(target_env = "gnu", target_env = "musl"),
@@ -391,11 +383,6 @@ pub mod __capi {
         }
     }
 }
-
-/// The embedder interface of the no-OS backend, selected on `target_os =
-/// "none"` targets or with `--cfg rimalloc_pal="hooks"`.
-#[cfg(any(rimalloc_pal = "hooks", target_os = "none"))]
-pub use pal::hooks;
 
 #[cfg(test)]
 mod host_tests;

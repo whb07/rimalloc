@@ -3,7 +3,7 @@ name = "rimalloc"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
-description = "Fast no_std Rust allocator with kernel hooks and optional C interposition"
+description = "Fast no_std Rust allocator with a zero-dependency core and optional C interposition"
 license = "MIT"
 repository = "https://github.com/whb07/rimalloc"
 readme = "README.md"
@@ -82,7 +82,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 warnings = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rimalloc_sanitizer_runtime)", "cfg(miri)", 'cfg(rimalloc_pal, values("hooks"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rimalloc_sanitizer_runtime)", "cfg(miri)"] }
 
 [lints.rustdoc]
 broken_intra_doc_links = "deny"

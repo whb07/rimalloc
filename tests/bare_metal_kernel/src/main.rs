@@ -23,10 +23,52 @@ use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::ptr::NonNull;
 
-use rimalloc::{Rimalloc, Stats, hooks};
+use rimalloc_core::parts::{
+    ContextTls, FixedRegion, ManualExit, SingleThreaded, SpinLock, ThreadContext,
+    ThreadContextSource,
+};
+use rimalloc_core::{Allocator, Pal, Services, Stats};
+
+struct VirtCtx;
+
+// SAFETY: single-core bare-metal kernel with one static ThreadContext and no
+// interrupting allocator calls.
+unsafe impl ThreadContextSource for VirtCtx {
+    fn current() -> NonNull<ThreadContext> {
+        // SAFETY: single thread of execution, no re-entrant IRQ allocations.
+        unsafe { SingleThreaded::thread_context() }
+    }
+}
+
+struct VirtServices;
+
+// SAFETY: `uart_write` and `semihosting_exit` never allocate or unwind.
+unsafe impl Services for VirtServices {
+    fn abort() -> ! {
+        uart_writeln("FAIL: rimalloc aborted");
+        semihosting_exit(1)
+    }
+
+    fn write_stderr(msg: &[u8]) {
+        uart_write(b"[rimalloc] ");
+        uart_write(msg);
+    }
+}
+
+struct VirtPal;
+
+// SAFETY: single-core bare-metal kernel with one static ThreadContext; the
+// donated 4 MiB heap lives inside `[0x4000_0000, 0x4200_0000)`.
+unsafe impl Pal for VirtPal {
+    type Tls = ContextTls<VirtCtx>;
+    type Memory = FixedRegion<0x4000_0000, 25, { 2 << 20 }>;
+    type Lock = SpinLock<ManualExit<VirtCtx>>;
+    type Threads = ManualExit<VirtCtx>;
+    type Services = VirtServices;
+}
 
 #[global_allocator]
-static GLOBAL: Rimalloc = Rimalloc;
+static GLOBAL: Allocator<VirtPal> = Allocator::new();
 
 /// QEMU `virt` PL011 UART0 base address.
 const UART0_DR: *mut u8 = 0x0900_0000 as *mut u8;
@@ -72,35 +114,6 @@ fn read_sctlr_el1() -> usize {
     unsafe { asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack, preserves_flags)) };
     sctlr
 }
-
-struct VirtKernel;
-
-// SAFETY: single-core bare-metal kernel with one static ThreadContext; no
-// interrupting handler calls the allocator; the donated 4 MiB heap lives
-// inside `[ADDRESS_BASE, ADDRESS_BASE + 2^VIRTUAL_ADDRESS_BITS)`.
-unsafe impl hooks::Platform for VirtKernel {
-    fn thread_context() -> NonNull<hooks::ThreadContext> {
-        // SAFETY: this bare-metal kernel runs on one core with no re-entrant
-        // IRQ handler allocations.
-        unsafe { hooks::SingleThreaded::thread_context() }
-    }
-
-    const MIN_ARENA_SIZE: usize = 2 << 20;
-    const ADDRESS_BASE: usize = 0x4000_0000;
-    const VIRTUAL_ADDRESS_BITS: usize = 25; // 32 MiB span covering 0x4000_0000..0x4200_0000
-
-    fn diagnostic(msg: &[u8]) {
-        uart_write(b"[rimalloc] ");
-        uart_write(msg);
-    }
-
-    fn abort() -> ! {
-        uart_writeln("FAIL: rimalloc aborted");
-        semihosting_exit(1)
-    }
-}
-
-rimalloc::set_platform!(VirtKernel);
 
 global_asm!(
     r#"
@@ -219,7 +232,7 @@ extern "C" fn kmain() -> ! {
     assert_eq!(heap_len, 4 << 20);
     unsafe { heap_start.write_bytes(0xA5, heap_len) };
     let donated = unsafe {
-        hooks::add_region(NonNull::new_unchecked(heap_start), heap_len, false)
+        GLOBAL.add_region(NonNull::new_unchecked(heap_start), heap_len, false)
     };
     assert!(donated, "failed to donate 4 MiB kernel heap");
     assert_eq!(read_daif() & (1 << 7), 0, "IRQ bit must remain unmasked");
@@ -272,20 +285,20 @@ extern "C" fn kmain() -> ! {
     let anchor = unsafe { GLOBAL.alloc(small) };
     assert!(!anchor.is_null());
 
-    let atomic_p = unsafe { hooks::try_alloc_atomic(small) }.expect("try_alloc_atomic hit");
+    let atomic_p = unsafe { GLOBAL.try_alloc_atomic(small) }.expect("try_alloc_atomic hit");
     assert_eq!(atomic_p.as_ptr() as usize % 16, 0);
     let atomic_z =
-        unsafe { hooks::try_alloc_zeroed_atomic(small) }.expect("try_alloc_zeroed_atomic hit");
+        unsafe { GLOBAL.try_alloc_zeroed_atomic(small) }.expect("try_alloc_zeroed_atomic hit");
     let zbytes = unsafe { core::slice::from_raw_parts(atomic_z.as_ptr(), 64) };
     assert!(zbytes.iter().all(|&b| b == 0));
-    assert!(unsafe { hooks::try_free_atomic(atomic_p) });
-    assert!(unsafe { hooks::try_free_atomic(atomic_z) });
+    assert!(unsafe { GLOBAL.try_free_atomic(atomic_p) });
+    assert!(unsafe { GLOBAL.try_free_atomic(atomic_z) });
     // Final live block on the page fails closed so retirement stays off the atomic path.
-    assert!(!unsafe { hooks::try_free_atomic(NonNull::new_unchecked(anchor)) });
+    assert!(!unsafe { GLOBAL.try_free_atomic(NonNull::new_unchecked(anchor)) });
     unsafe { GLOBAL.dealloc(anchor, small) };
 
-    // 4. `Stats::capture()` runs without masking interrupts.
-    let snap = Stats::capture();
+    // 4. `Stats::capture::<VirtPal>()` runs without masking interrupts.
+    let snap = Stats::capture::<VirtPal>();
     assert!(snap.reserved_bytes > 0);
     assert!(snap.committed_bytes >= snap.reserved_bytes);
     assert!(snap.arena_count >= 1);

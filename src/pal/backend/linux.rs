@@ -433,6 +433,22 @@ unsafe fn mbind_preferred(ptr: NonNull<u8>, size: usize, node: u8) {
 #[cfg(all(target_os = "android", not(miri)))]
 unsafe fn mbind_preferred(_ptr: NonNull<u8>, _size: usize, _node: u8) {}
 
+#[cfg(not(miri))]
+#[inline]
+fn is_secure_execution() -> bool {
+    let _preserve = posix::PreserveErrno::enter();
+    // SAFETY: `getauxval` reads the kernel auxiliary vector without allocating
+    // or unwinding; `PreserveErrno` keeps caller `errno` untouched if a libc
+    // sets `ENOENT`.
+    unsafe { sys::getauxval(sys::AT_SECURE) != 0 }
+}
+
+#[cfg(miri)]
+#[inline]
+fn is_secure_execution() -> bool {
+    false
+}
+
 pub(crate) struct Os;
 
 #[cfg(not(miri))]
@@ -626,6 +642,9 @@ unsafe impl contract::Services for Os {
 
     #[cfg(target_os = "linux")]
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+        if is_secure_execution() {
+            return Ok(None);
+        }
         posix::getenv(name, result)
     }
 
@@ -633,6 +652,9 @@ unsafe impl contract::Services for Os {
     /// spelling of the name.
     #[cfg(target_os = "android")]
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+        if is_secure_execution() {
+            return Ok(None);
+        }
         // SAFETY: `name` is nul-terminated.
         let mut value = unsafe { sys::getenv(name.as_ptr()) };
         if value.is_null() {

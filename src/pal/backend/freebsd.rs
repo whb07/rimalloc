@@ -163,6 +163,12 @@ unsafe impl contract::Services for Os {
     }
 
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+        // SAFETY: `issetugid` takes no arguments, never allocates, and never
+        // modifies `errno`.
+        #[cfg(not(miri))]
+        if unsafe { sys::issetugid() != 0 } {
+            return Ok(None);
+        }
         posix::getenv(name, result)
     }
 

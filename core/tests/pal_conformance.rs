@@ -1,0 +1,161 @@
+//! Exercises `rimalloc_core::conformance` (`check_tls`, `check_lock`,
+//! `check_memory`) against ready-made core parts and a custom `WaitWord`
+//! implementation (runs on all platforms including Windows and Miri).
+
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
+use std::thread;
+
+use rimalloc_core::conformance::{check_lock, check_memory, check_tls};
+use rimalloc_core::parts::{
+    ContextTls, FixedRegion, ManualExit, SpinLock, ThreadContext, ThreadContextSource, ThreadYield,
+    WaitLock, WaitWord,
+};
+use rimalloc_core::{
+    CommitOutcome, DecommitOutcome, LockWord, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError,
+    PageAccess, RawLock as _,
+};
+
+struct StdYield;
+
+impl ThreadYield for StdYield {
+    fn yield_now() {
+        thread::yield_now();
+    }
+}
+
+struct ThreadLocalCtx;
+
+// SAFETY: each thread gets its own zeroed `ThreadContext` at a stable TLS
+// address for the duration of this test.
+unsafe impl ThreadContextSource for ThreadLocalCtx {
+    fn current() -> NonNull<ThreadContext> {
+        thread_local! {
+            static CTX: ThreadContext = const { ThreadContext::new() };
+        }
+        CTX.with(|c| NonNull::from(c))
+    }
+}
+
+struct CondvarWait;
+
+fn wait_table() -> &'static (Mutex<()>, Condvar) {
+    static TABLE: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
+    TABLE.get_or_init(|| (Mutex::new(()), Condvar::new()))
+}
+
+// SAFETY: checks `*word == expected` under a condvar mutex so wakeups are never
+// lost, and never allocates from `rimalloc-core` or unwinds.
+unsafe impl WaitWord for CondvarWait {
+    fn wait(word: &AtomicU32, expected: u32) {
+        let (lock, cv) = wait_table();
+        let mut guard = lock.lock().unwrap();
+        while word.load(Ordering::Acquire) == expected {
+            guard = cv.wait(guard).unwrap();
+        }
+    }
+
+    fn wake_one(_word: &AtomicU32) {
+        let (lock, cv) = wait_table();
+        let _guard = lock.lock().unwrap();
+        cv.notify_one();
+    }
+}
+
+struct StdAllocMemory;
+
+// SAFETY: delegates to Rust's global allocator for page-aligned zeroed blocks.
+unsafe impl Memory for StdAllocMemory {
+    const OS_ALLOC_AVAILABLE: bool = true;
+    const HAS_VIRTUAL_RESERVE: bool = false;
+    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const FOREIGN_POINTERS: bool = true;
+    const ADDRESS_BASE: bool = false;
+
+    fn mem_config() -> MemConfig {
+        MemConfig::new(4096, 4096, 48).with_can_decommit(true)
+    }
+
+    unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+        let align = req.try_alignment.get().max(4096);
+        let layout = core::alloc::Layout::from_size_align(req.size.get(), align)
+            .map_err(|_| OsError::ENOMEM)?;
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(ptr).ok_or(OsError::ENOMEM)?;
+        Ok(OsAlloc {
+            ptr,
+            is_large: false,
+            is_zero: true,
+        })
+    }
+
+    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
+        let layout =
+            core::alloc::Layout::from_size_align(size, 4096).map_err(|_| OsError::ENOMEM)?;
+        unsafe { std::alloc::dealloc(addr.as_ptr(), layout) };
+        Ok(())
+    }
+
+    unsafe fn commit(_start: NonNull<u8>, _size: usize) -> Result<CommitOutcome, OsError> {
+        Ok(CommitOutcome { is_zero: false })
+    }
+
+    unsafe fn decommit(_start: NonNull<u8>, _size: usize) -> Result<DecommitOutcome, OsError> {
+        Ok(DecommitOutcome {
+            needs_recommit: false,
+        })
+    }
+
+    unsafe fn reset(_start: NonNull<u8>, _size: usize) -> Result<(), OsError> {
+        Ok(())
+    }
+
+    unsafe fn protect(
+        _start: NonNull<u8>,
+        _size: usize,
+        _access: PageAccess,
+    ) -> Result<(), OsError> {
+        Err(OsError::ENOSYS)
+    }
+}
+
+#[test]
+fn ready_made_parts_pass_conformance_checks() {
+    check_tls::<ContextTls<ThreadLocalCtx>>().expect("ContextTls conformance");
+    check_lock::<SpinLock<ManualExit<ThreadLocalCtx, StdYield>>>().expect("SpinLock conformance");
+    check_lock::<WaitLock<CondvarWait>>().expect("WaitLock conformance");
+    check_memory::<FixedRegion>().expect("FixedRegion default conformance");
+    check_memory::<FixedRegion<0x4000_0000, 25, { 2 << 20 }>>()
+        .expect("FixedRegion parameterized conformance");
+    check_memory::<StdAllocMemory>().expect("StdAllocMemory conformance");
+}
+
+#[test]
+fn wait_lock_enforces_mutual_exclusion_under_contention() {
+    static LOCK: LockWord = LockWord::new();
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    const THREADS: usize = 4;
+    const ITERS: usize = if cfg!(miri) { 25 } else { 2000 };
+
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let b = Arc::clone(&barrier);
+            thread::spawn(move || {
+                b.wait();
+                for _ in 0..ITERS {
+                    WaitLock::<CondvarWait>::lock(&LOCK);
+                    let v = COUNTER.load(Ordering::Relaxed);
+                    COUNTER.store(v + 1, Ordering::Relaxed);
+                    // SAFETY: this thread acquired `LOCK` above.
+                    unsafe { WaitLock::<CondvarWait>::unlock(&LOCK) };
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("worker");
+    }
+    assert_eq!(COUNTER.load(Ordering::Relaxed), THREADS * ITERS);
+}

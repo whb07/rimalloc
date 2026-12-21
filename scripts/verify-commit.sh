@@ -76,11 +76,10 @@ trace_builds() { # trace_builds <target dir>
 
 cross_builds() { # cross_builds <target dir>
   cargo check -q --tests --features std --target x86_64-pc-windows-msvc --target-dir "$1/x" || return 1
-  cargo check -q --lib --target aarch64-unknown-none --target-dir "$1/x" || return 1
+  cargo check -q -p rimalloc-core --lib --target aarch64-unknown-none --target-dir "$1/x" || return 1
+  cargo check -q -p rimalloc-core --lib --target x86_64-unknown-none --target-dir "$1/x" || return 1
   cargo check -q --lib --tests --target x86_64-unknown-linux-gnu --features std,secure,guarded \
     --target-dir "$1/x" || return 1
-  RUSTFLAGS='--cfg rimalloc_pal="hooks"' \
-    cargo check -q --tests --features std --target-dir "$1/hooks" || return 1
 }
 
 started=$(date +%s)

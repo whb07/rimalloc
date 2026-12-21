@@ -142,6 +142,7 @@ unsafe extern "C" {
     pub(crate) fn os_unfair_lock_unlock(lock: *mut u32);
 
     pub(crate) fn _NSGetEnviron() -> *mut *mut *mut c_char;
+    pub(crate) fn issetugid() -> c_int;
     pub(crate) static mach_task_self_: u32;
     pub(crate) fn task_info(
         target_task: u32,

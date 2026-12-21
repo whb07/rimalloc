@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-rimalloc = { path = "../.." }
+rimalloc-core = { path = "../../core" }
 
 [profile.dev]
 panic = "abort"

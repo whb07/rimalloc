@@ -7,8 +7,11 @@ publish = false
 # Standalone: not a member of the rimalloc workspace.
 [workspace]
 
-[dependencies]
+[target.'cfg(not(target_os = "none"))'.dependencies]
 rimalloc = { path = "../.." }
+
+[target.'cfg(target_os = "none")'.dependencies]
+rimalloc-core = { path = "../../core" }
 
 [profile.dev]
 panic = "abort"

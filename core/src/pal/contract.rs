@@ -608,6 +608,13 @@ pub unsafe trait Memory: 'static {
     /// an arena reserves at a time.
     const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 1024 * 1024 * 1024;
 
+    /// Default of the `arena_max_object_size` option, in bytes.
+    ///
+    /// Allocations whose slice footprint exceeds this threshold bypass arenas
+    /// and use direct OS mappings that are immediately released via
+    /// [`Memory::free`] when freed.
+    const ARENA_MAX_OBJECT_SIZE_BYTES_BY_DEFAULT: usize = 2 * 1024 * 1024 * 1024;
+
     /// Default of the `allow_thp` option.
     const ALLOW_THP_BY_DEFAULT: bool = false;
 
@@ -813,7 +820,9 @@ pub unsafe trait Services: 'static {
         pinfo
     }
 
-    /// Whether a process here can `fork`. If not, nothing enters the fork gate.
+    /// Whether a process here can `fork`. If not, nothing enters the fork gate,
+    /// and [`Allocator::fork_prepare`](crate::Allocator::fork_prepare) does not
+    /// compile.
     const HAS_FORK: bool = false;
 
     /// Hosted-only: registers `pthread_atfork`-style handlers.

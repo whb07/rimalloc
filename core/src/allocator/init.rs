@@ -341,6 +341,19 @@ pub unsafe fn process_done<P: Pal>() {
     }
 }
 
+/// Quiesces allocator fork-sensitive critical sections before `fork(2)`.
+#[inline]
+pub(crate) fn fork_prepare<P: Pal>() {
+    crate::internal::atomic::fork_prepare::<P>();
+}
+
+/// Reopens allocator fork-sensitive critical sections after `fork(2)` (in both
+/// parent and child).
+#[inline]
+pub(crate) fn fork_reopen() {
+    crate::internal::atomic::fork_reopen();
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::allocator::thread_heap::ThreadHeapPtr;

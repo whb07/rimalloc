@@ -68,7 +68,7 @@ mod pal;
 #[cfg(test)]
 mod test_pal;
 
-pub use api::{AllocError, Allocator, Config, Heap, Stats};
+pub use api::{AllocError, Allocator, CAllocError, Config, Heap, Stats};
 pub use pal::{conformance, parts};
 pub use pal::{
     CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, LockWord, MemConfig, Memory,

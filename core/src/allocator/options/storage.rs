@@ -21,6 +21,7 @@ const DEFAULT_VERBOSE: i64 = 0;
 const DEFAULT_ARENA_EAGER_COMMIT: i64 = 2;
 const DEFAULT_ARENA_MAX_OBJECT_SIZE_BYTES: i64 =
     ((usize::BITS as usize) * ARENA_BCHUNK_BITS * ARENA_SLICE_SIZE) as i64;
+const _: () = assert!(DEFAULT_ARENA_MAX_OBJECT_SIZE_BYTES == 2 * 1024 * 1024 * 1024);
 const DEFAULT_DISALLOW_ARENA_ALLOC: i64 = 0;
 const DEFAULT_ALLOW_LARGE_OS_PAGES: i64 = 0;
 #[cfg(feature = "guarded")]
@@ -213,6 +214,9 @@ impl OptionSpec {
     pub(super) const fn default_for<P: Pal>(self) -> i64 {
         match self.option {
             OptionId::ArenaReserve => P::Memory::ARENA_RESERVE_BYTES_BY_DEFAULT as i64,
+            OptionId::ArenaMaxObjectSize => {
+                P::Memory::ARENA_MAX_OBJECT_SIZE_BYTES_BY_DEFAULT as i64
+            }
             OptionId::PageMapCommit => P::Memory::PAGEMAP_COMMIT_BY_DEFAULT as i64,
             OptionId::AllowThp => P::Memory::ALLOW_THP_BY_DEFAULT as i64,
             _ => self.default,

@@ -1014,6 +1014,51 @@ unsafe fn alloc_aligned_overreserve<P: Pal>(
     })
 }
 
+/// Attempt a single exact-size direct OS mapping, releasing it if the OS did
+/// not satisfy `alignment`.
+///
+/// # Safety
+/// OS configuration, primitive callbacks, and current subprocess statistics
+/// must remain live and initialized. `size` must be a nonzero page multiple.
+unsafe fn try_alloc_direct<P: Pal>(
+    size: usize,
+    alignment: OsAlignment,
+    commit: bool,
+    allow_large: bool,
+    numa_node: NumaNode,
+) -> Option<OsAllocation> {
+    // SAFETY: normalized `size` is a nonzero page multiple; OS configuration
+    // and current subprocess statistics remain live for the attempt.
+    unsafe { alloc_raw::<P>(size, alignment.get(), commit, allow_large, numa_node) }.and_then(
+        |alloc| {
+            if ptr_is_aligned(alloc.base.as_ptr(), alignment.get()) {
+                Some(OsAllocation {
+                    ptr: alloc.base.as_non_null(),
+                    memid: MemId::os(
+                        Some(alloc.base),
+                        ReservedBytes::new(size),
+                        InitiallyCommitted(commit),
+                        alloc.initially_zero,
+                        alloc.pinned,
+                    ),
+                })
+            } else {
+                // SAFETY: this rejected direct mapping is exactly `size` bytes;
+                // committed accounting matches the allocation request.
+                unsafe {
+                    free_raw_range::<P>(
+                        alloc.base.as_non_null(),
+                        ReservedBytes::new(size),
+                        CommittedBytes::new(if commit { size } else { 0 }),
+                        None,
+                    )
+                };
+                None
+            }
+        },
+    )
+}
+
 /// Allocate a normalized aligned OS range and return its matching MemId.
 ///
 /// # Safety
@@ -1054,41 +1099,25 @@ pub unsafe fn alloc_aligned<P: Pal>(
     let direct = if try_direct_alloc {
         // SAFETY: normalized `size` is a nonzero page multiple; OS configuration
         // and current subprocess statistics remain live for the attempt.
-        unsafe { alloc_raw::<P>(size, alignment.get(), commit, allow_large, numa_node) }.and_then(
-            |alloc| {
-                if ptr_is_aligned(alloc.base.as_ptr(), alignment.get()) {
-                    Some(OsAllocation {
-                        ptr: alloc.base.as_non_null(),
-                        memid: MemId::os(
-                            Some(alloc.base),
-                            ReservedBytes::new(size),
-                            InitiallyCommitted(commit),
-                            alloc.initially_zero,
-                            alloc.pinned,
-                        ),
-                    })
-                } else {
-                    // SAFETY: this rejected direct mapping is exactly `size` bytes;
-                    // committed accounting matches the allocation request.
-                    unsafe {
-                        free_raw_range::<P>(
-                            alloc.base.as_non_null(),
-                            ReservedBytes::new(size),
-                            CommittedBytes::new(if commit { size } else { 0 }),
-                            None,
-                        )
-                    };
-                    None
-                }
-            },
-        )
+        unsafe { try_alloc_direct::<P>(size, alignment, commit, allow_large, numa_node) }
     } else {
         None
     };
 
-    direct.or_else(|| unsafe {
-        alloc_aligned_overreserve::<P>(size, alignment, commit, cfg, numa_node)
-    })
+    direct
+        .or_else(|| unsafe {
+            alloc_aligned_overreserve::<P>(size, alignment, commit, cfg, numa_node)
+        })
+        .or_else(|| {
+            if try_direct_alloc {
+                None
+            } else {
+                // Low-address-space fallback: when over-reservation fails (e.g.
+                // only an exact-size aligned hole remains), try one direct OS
+                // allocation before reporting OOM.
+                unsafe { try_alloc_direct::<P>(size, alignment, commit, allow_large, numa_node) }
+            }
+        })
 }
 
 /// # Safety

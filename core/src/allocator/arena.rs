@@ -78,15 +78,19 @@ pub use os_memory::{eager_commit_enabled, reserve_os_memory};
 pub(crate) use purge::{GROWTH_STEP_SLICES, IDLE_ELSEWHERE_SLICES};
 pub(crate) use purge::{PurgeMode, VisitScope, free_slices, on_purge_delay_changed};
 
-fn arena_max_object_size<P: Pal>() -> usize {
-    let max_size = align_up(options::arena_max_object_size::<P>(), ARENA_SLICE_SIZE);
-    if max_size <= ARENA_MIN_OBJ_SIZE {
-        ARENA_MIN_OBJ_SIZE
-    } else if max_size >= ARENA_MAX_SIZE - BCHUNK_SIZE {
-        ARENA_MAX_SIZE - BCHUNK_SIZE
-    } else {
-        max_size
-    }
+pub(crate) fn clamp_arena_max_object_size(bytes: usize) -> usize {
+    let max_limit = ARENA_MAX_SIZE - BCHUNK_SIZE;
+    let aligned = align_up(bytes.min(max_limit), ARENA_SLICE_SIZE);
+    aligned.clamp(ARENA_MIN_OBJ_SIZE, max_limit)
+}
+
+pub(crate) fn arena_max_object_size<P: Pal>() -> usize {
+    clamp_arena_max_object_size(options::arena_max_object_size::<P>())
+}
+
+pub(crate) fn set_arena_max_object_size<P: Pal>(bytes: usize) {
+    let clamped = clamp_arena_max_object_size(bytes);
+    options::OptionId::ArenaMaxObjectSize.set::<P>(clamped as i64);
 }
 
 /// Exclusive claim on a range cleared from an arena's free-slice bitmap.

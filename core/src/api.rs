@@ -32,6 +32,97 @@ impl fmt::Display for AllocError {
 
 impl core::error::Error for AllocError {}
 
+/// Error returned by C-shaped allocation entry points on [`Allocator`] and
+/// [`Heap`].
+///
+/// These entry points never touch `errno`; C libraries map
+/// [`InvalidAlignment`](Self::InvalidAlignment) to `EINVAL` and
+/// [`OutOfMemory`](Self::OutOfMemory) to `ENOMEM` at the C ABI boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CAllocError {
+    /// Requested alignment was zero or not a power of two.
+    InvalidAlignment,
+    /// Allocation failed due to out-of-memory or size overflow.
+    OutOfMemory,
+}
+
+impl fmt::Display for CAllocError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAlignment => f.write_str("invalid allocation alignment"),
+            Self::OutOfMemory => f.write_str("memory allocation failed"),
+        }
+    }
+}
+
+impl core::error::Error for CAllocError {}
+
+/// Minimum allocation size used by C-shaped entry points so every plain
+/// `malloc`/`calloc`/`realloc` result is at least 16-byte aligned (C
+/// `max_align_t`) and every zero-size request returns a unique non-null block.
+const C_MIN_ALIGN_SIZE: usize = 16;
+
+#[inline]
+fn c_alloc_in<P: Pal>(
+    heap_ptr: Option<HeapRef<'_>>,
+    size: usize,
+    zero: bool,
+) -> Result<NonNull<u8>, CAllocError> {
+    let req = size.max(C_MIN_ALIGN_SIZE);
+    // SAFETY: `req >= 16`, alignment 16 is a power of two, and any `Some(h)` is live.
+    let ptr =
+        unsafe { alloc_routed::<P, *mut core::ffi::c_void>(heap_ptr, req, C_MIN_ALIGN_SIZE, zero) };
+    NonNull::new(ptr.cast()).ok_or(CAllocError::OutOfMemory)
+}
+
+#[inline]
+fn c_alloc_aligned_in<P: Pal>(
+    heap_ptr: Option<HeapRef<'_>>,
+    size: usize,
+    align: usize,
+    zero: bool,
+) -> Result<NonNull<u8>, CAllocError> {
+    if !align.is_power_of_two() {
+        return Err(CAllocError::InvalidAlignment);
+    }
+    let req = if align <= C_MIN_ALIGN_SIZE {
+        size.max(C_MIN_ALIGN_SIZE)
+    } else {
+        size.max(1)
+    };
+    // SAFETY: `req >= 1`, `align` is a power of two, and any `Some(h)` is live.
+    let ptr = unsafe { alloc_routed::<P, *mut core::ffi::c_void>(heap_ptr, req, align, zero) };
+    NonNull::new(ptr.cast()).ok_or(CAllocError::OutOfMemory)
+}
+
+#[inline]
+unsafe fn c_realloc_in<P: Pal>(
+    heap_ptr: Option<HeapRef<'_>>,
+    ptr: Option<NonNull<u8>>,
+    new_size: usize,
+) -> Result<NonNull<u8>, CAllocError> {
+    let Some(p) = ptr else {
+        return c_alloc_in::<P>(heap_ptr, new_size, false);
+    };
+    let req = new_size.max(C_MIN_ALIGN_SIZE);
+    let aligned = is_aligned_pow2(p.as_ptr(), C_MIN_ALIGN_SIZE);
+    // SAFETY: caller proves `p` is a live allocation from this allocator/heap.
+    let outcome = unsafe {
+        realloc_in::<P>(
+            heap_ptr,
+            p.as_ptr(),
+            req,
+            C_MIN_ALIGN_SIZE,
+            Zeroed::No,
+            ShrinkPolicy::MayShrink,
+            aligned,
+        )
+    }
+    .ok_or(CAllocError::OutOfMemory)?;
+    Ok(outcome.block().ptr)
+}
+
 #[inline]
 fn dangling_for(layout: Layout) -> NonNull<u8> {
     // SAFETY: `Layout::align` is always a non-zero power of two.
@@ -314,6 +405,146 @@ impl<P: Pal> Allocator<P> {
         // SAFETY: caller upholds thread-teardown context validity; passing null
         // resolves the calling thread's armed default thread heap.
         unsafe { init::thread_done::<P>(ptr::null_mut()) };
+    }
+
+    /// Quiesces allocator locks and fork-sensitive critical sections before
+    /// `fork(2)`.
+    ///
+    /// Must be paired with [`fork_parent`](Self::fork_parent) in the parent
+    /// process and [`fork_child`](Self::fork_child) in the child process.
+    ///
+    /// The platform must set [`Services::HAS_FORK`](crate::Services::HAS_FORK):
+    /// without it nothing enters the fork gate, and there is nothing to wait for.
+    ///
+    /// # Safety
+    /// Must be called on the forking thread immediately before `fork(2)` with
+    /// no concurrent allocator guard held by the calling thread, and paired
+    /// exactly once with `fork_parent` / `fork_child`.
+    #[inline]
+    pub unsafe fn fork_prepare(&self) {
+        const {
+            assert!(
+                <P::Services as crate::pal::Services>::HAS_FORK,
+                "`fork_prepare` needs a platform whose `Services::HAS_FORK` is true"
+            );
+        }
+        init::fork_prepare::<P>();
+    }
+
+    /// Reopens the allocator in the parent process after `fork(2)`.
+    ///
+    /// # Safety
+    /// Must pair with a preceding [`fork_prepare`](Self::fork_prepare) on the
+    /// calling thread.
+    #[inline]
+    pub unsafe fn fork_parent(&self) {
+        init::fork_reopen();
+    }
+
+    /// Reopens the allocator in the freshly forked child process after
+    /// `fork(2)`.
+    ///
+    /// # Safety
+    /// Must run once in the child process after a preceding
+    /// [`fork_prepare`](Self::fork_prepare) in the parent.
+    #[inline]
+    pub unsafe fn fork_child(&self) {
+        init::fork_reopen();
+    }
+
+    /// C-shaped `malloc`: allocates at least `size` bytes, clamping sizes below
+    /// 16 up to 16 so every returned block is at least 16-byte aligned (C
+    /// `max_align_t`) and `size == 0` returns a unique non-null allocation.
+    ///
+    /// Never writes `errno`.
+    #[inline]
+    pub fn alloc_raw(&self, size: usize) -> Result<NonNull<u8>, CAllocError> {
+        c_alloc_in::<P>(None, size, false)
+    }
+
+    /// C-shaped zeroed allocation (`calloc` after overflow-checked
+    /// multiplication): allocates at least `size` zero-initialized bytes,
+    /// clamping sizes below 16 up to 16 for 16-byte alignment and unique
+    /// zero-size blocks.
+    ///
+    /// Never writes `errno`.
+    #[inline]
+    pub fn zalloc_raw(&self, size: usize) -> Result<NonNull<u8>, CAllocError> {
+        c_alloc_in::<P>(None, size, true)
+    }
+
+    /// C-shaped aligned allocation (`aligned_alloc` / `posix_memalign` /
+    /// `memalign`): rejects zero or non-power-of-two alignments with
+    /// [`CAllocError::InvalidAlignment`], returns a unique non-null block for
+    /// `size == 0`, and never writes `errno`.
+    #[inline]
+    pub fn alloc_aligned_raw(&self, size: usize, align: usize) -> Result<NonNull<u8>, CAllocError> {
+        c_alloc_aligned_in::<P>(None, size, align, false)
+    }
+
+    /// Zero-initialized variant of
+    /// [`alloc_aligned_raw`](Self::alloc_aligned_raw). Never writes `errno`.
+    #[inline]
+    pub fn zalloc_aligned_raw(
+        &self,
+        size: usize,
+        align: usize,
+    ) -> Result<NonNull<u8>, CAllocError> {
+        c_alloc_aligned_in::<P>(None, size, align, true)
+    }
+
+    /// C-shaped `realloc`: resizes `ptr` to at least `new_size` bytes,
+    /// preserving the smaller of the old and new byte counts.
+    ///
+    /// - `ptr = None` behaves like [`alloc_raw(new_size)`](Self::alloc_raw).
+    /// - Sizes below 16 (including `new_size == 0`) are clamped up to 16 so
+    ///   shrink-realloc always remains 16-byte aligned and `realloc_raw(Some(p), 0)`
+    ///   returns a unique non-null block (matching musl and mimalloc semantics).
+    /// - On [`Err(CAllocError::OutOfMemory)`](CAllocError::OutOfMemory), the
+    ///   original allocation remains live and untouched.
+    /// - Never writes `errno`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this allocator that is not concurrently freed or reallocated.
+    #[inline]
+    pub unsafe fn realloc_raw(
+        &self,
+        ptr: Option<NonNull<u8>>,
+        new_size: usize,
+    ) -> Result<NonNull<u8>, CAllocError> {
+        // SAFETY: forwarded from caller contract.
+        unsafe { c_realloc_in::<P>(None, ptr, new_size) }
+    }
+
+    /// C-shaped `free`: releases `ptr` (no-op when `None`). Never writes
+    /// `errno`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this allocator or a live [`Heap<P>`] that has not already been freed.
+    #[inline]
+    pub unsafe fn free_raw(&self, ptr: Option<NonNull<u8>>) {
+        if let Some(p) = ptr {
+            // SAFETY: caller proves `p` is a live allocation from this allocator.
+            unsafe { free::free::<P>(p.as_ptr().cast()) };
+        }
+    }
+
+    /// C-shaped `malloc_usable_size`: returns the usable byte capacity of
+    /// `ptr`, or `0` when `ptr` is `None`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this allocator or a live [`Heap<P>`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn usable_size_raw(&self, ptr: Option<NonNull<u8>>) -> usize {
+        match ptr {
+            // SAFETY: caller proves `p` is a live allocation from this allocator.
+            Some(p) => unsafe { free::usable_size::<P>(p.as_ptr().cast()) },
+            None => 0,
+        }
     }
 
     /// Donates `len` bytes at `start` to the allocator permanently.
@@ -643,6 +874,83 @@ impl<P: Pal> Heap<P> {
         unsafe { resize_in::<P>(Some(self.heap()), ptr, old_layout, new_layout) }
     }
 
+    /// C-shaped `malloc` scoped to this heap (clamps sizes `< 16` up to 16).
+    /// Never writes `errno`.
+    #[inline]
+    pub fn alloc_raw(&self, size: usize) -> Result<NonNull<u8>, CAllocError> {
+        c_alloc_in::<P>(Some(self.heap()), size, false)
+    }
+
+    /// C-shaped zeroed allocation scoped to this heap (clamps sizes `< 16` up
+    /// to 16). Never writes `errno`.
+    #[inline]
+    pub fn zalloc_raw(&self, size: usize) -> Result<NonNull<u8>, CAllocError> {
+        c_alloc_in::<P>(Some(self.heap()), size, true)
+    }
+
+    /// C-shaped aligned allocation scoped to this heap. Never writes `errno`.
+    #[inline]
+    pub fn alloc_aligned_raw(&self, size: usize, align: usize) -> Result<NonNull<u8>, CAllocError> {
+        c_alloc_aligned_in::<P>(Some(self.heap()), size, align, false)
+    }
+
+    /// Zero-initialized aligned allocation scoped to this heap. Never writes
+    /// `errno`.
+    #[inline]
+    pub fn zalloc_aligned_raw(
+        &self,
+        size: usize,
+        align: usize,
+    ) -> Result<NonNull<u8>, CAllocError> {
+        c_alloc_aligned_in::<P>(Some(self.heap()), size, align, true)
+    }
+
+    /// C-shaped `realloc` scoped to this heap (clamps sizes `< 16` up to 16,
+    /// returning a unique non-null block for `new_size == 0`). Never writes
+    /// `errno`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this heap.
+    #[inline]
+    pub unsafe fn realloc_raw(
+        &self,
+        ptr: Option<NonNull<u8>>,
+        new_size: usize,
+    ) -> Result<NonNull<u8>, CAllocError> {
+        // SAFETY: forwarded from caller contract.
+        unsafe { c_realloc_in::<P>(Some(self.heap()), ptr, new_size) }
+    }
+
+    /// C-shaped `free` for a block allocated from this heap (`None` is a
+    /// no-op). Never writes `errno`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this heap.
+    #[inline]
+    pub unsafe fn free_raw(&self, ptr: Option<NonNull<u8>>) {
+        if let Some(p) = ptr {
+            // SAFETY: caller proves `p` is a live allocation from this heap.
+            unsafe { free::free::<P>(p.as_ptr().cast()) };
+        }
+    }
+
+    /// C-shaped usable-size query (`0` for `None`).
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this heap.
+    #[inline]
+    #[must_use]
+    pub unsafe fn usable_size_raw(&self, ptr: Option<NonNull<u8>>) -> usize {
+        match ptr {
+            // SAFETY: caller proves `p` is a live allocation from this heap.
+            Some(p) => unsafe { free::usable_size::<P>(p.as_ptr().cast()) },
+            None => 0,
+        }
+    }
+
     /// Returns `true` if `ptr` maps to a registered allocator page slice
     /// currently owned by this heap.
     #[inline]
@@ -831,5 +1139,24 @@ impl<P: Pal> Config<P> {
         allow_large: bool,
     ) -> Result<(), AllocError> {
         arena::reserve_os_memory::<P>(bytes, commit, allow_large)
+    }
+
+    /// Effective maximum allocation size, in bytes, served from arenas.
+    ///
+    /// Allocations whose slice footprint exceeds this threshold bypass arenas
+    /// and use direct OS mappings that are immediately released when freed.
+    #[inline]
+    #[must_use]
+    pub fn arena_max_object_size() -> usize {
+        arena::arena_max_object_size::<P>()
+    }
+
+    /// Sets the maximum allocation size, in bytes, served from arenas.
+    ///
+    /// Values are clamped to `[64 KiB, ARENA_MAX_SIZE - BCHUNK_SIZE]` and
+    /// rounded up to the 64 KiB arena slice granularity.
+    #[inline]
+    pub fn set_arena_max_object_size(bytes: usize) {
+        arena::set_arena_max_object_size::<P>(bytes);
     }
 }

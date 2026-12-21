@@ -1,4 +1,4 @@
-"""Check the probes in src/pal/probe.rs with gdb, which needs no root, against what a program knows it did."""
+"""Check the probes in core/src/pal/probe.rs with gdb, which needs no root, against what a program knows it did."""
 import json
 from pathlib import Path
 import re
@@ -102,7 +102,7 @@ class Probes(unittest.TestCase):
         return [arguments for event, _, arguments in self.events if event == name]
 
     def test_every_declared_probe_is_in_the_library(self):
-        source = (heapview.ROOT / "src/pal/probe.rs").read_text()
+        source = (heapview.ROOT / "core/src/pal/probe.rs").read_text()
         declared = re.findall(r"^    (\w+)\(([\w, ]+)\);$", source, re.MULTILINE)
         self.assertEqual(self.notes, {name: len(arguments.split(",")) for name, arguments in declared})
 

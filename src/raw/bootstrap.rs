@@ -8,7 +8,8 @@ use core::num::NonZeroUsize;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::pal::{ActivePal, Memory as _, Pal};
+use crate::pal::ActivePal;
+use rimalloc_core::{Memory as _, Pal};
 
 const BOOTSTRAP_PAGE_SIZE: usize = 4096;
 const BOOTSTRAP_SLOT_COUNT: usize = 256;
@@ -101,13 +102,13 @@ pub(super) unsafe fn malloc(size: usize) -> *mut c_void {
             return ptr::null_mut();
         };
         let map_size = size.get();
-        let request = crate::pal::OsAllocRequest {
+        let request = rimalloc_core::OsAllocRequest {
             size,
             try_alignment: NonZeroUsize::MIN,
-            commit: crate::pal::CommitMode::Commit,
+            commit: rimalloc_core::CommitMode::Commit,
             hint: None,
             overcommit: false,
-            large_pages: crate::pal::LargePageRequest::default(),
+            large_pages: rimalloc_core::LargePageRequest::default(),
             os_tag: 0,
             numa_node: None,
         };

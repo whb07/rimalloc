@@ -38,8 +38,8 @@ global_asm!(
     ".quad 0",
     ".quad 0",
     ".popsection",
-    theap_empty = sym crate::allocator::init::THEAP_EMPTY,
-    thread_locals_empty = sym crate::allocator::thread_local::THREAD_LOCALS_EMPTY,
+    theap_empty = sym rimalloc_core::__raw::init::THEAP_EMPTY,
+    thread_locals_empty = sym rimalloc_core::__raw::thread_local::THREAD_LOCALS_EMPTY,
 );
 
 pub(crate) struct Tls;

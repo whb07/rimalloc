@@ -4,11 +4,11 @@ use core::ffi::{c_int, c_void};
 use core::num::NonZeroUsize;
 use core::ptr;
 
+use rimalloc_core::{CommitMode, LargePageRequest, OsAllocRequest, ProcessInfo};
+
 use crate::pal::backend::{mmap_tag_fd, sys};
-use crate::pal::{
-    ActivePal as P, CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, ProcessInfo,
-    Services as _, ThreadSlot, Tls as _,
-};
+use crate::pal::{ActivePal as P, Memory as _, Pal, ThreadSlot, Tls as _};
+use rimalloc_core::Services as _;
 
 #[test]
 fn darwin_memory_configuration_matches_host() {
@@ -144,9 +144,9 @@ fn thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key() {
             "THEAP_MAIN lazy key should start uncreated"
         );
         std::thread::spawn(|| unsafe {
-            let p = crate::allocator::alloc::malloc::<P>(64);
+            let p = rimalloc_core::__raw::alloc::malloc::<P>(64);
             assert!(!p.is_null());
-            crate::allocator::free::free::<P>(p);
+            rimalloc_core::__raw::free::free::<P>(p);
         })
         .join()
         .expect("worker thread");

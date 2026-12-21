@@ -1,0 +1,48 @@
+//! Platform contract, ready-made composable parts, and architecture primitives.
+
+pub(crate) mod arch;
+pub mod contract;
+pub mod parts;
+pub(crate) mod probe;
+
+pub use contract::{
+    CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, LockWord, MemConfig, Memory,
+    NumaNodeMask, OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, ProcessInfo, RawLock,
+    Services, ThreadSlot, Threads, Tls,
+};
+
+pub(crate) use arch::static_addr;
+#[cfg(all(debug_assertions, not(test)))]
+pub(crate) use arch::trap_abort;
+#[cfg(all(rimalloc_zero_asm, target_arch = "x86_64"))]
+pub use arch::zero::memzero as memzero_asm;
+pub use arch::{memcpy_fast, memset_fast, memzero_fast};
+
+/// Highest virtual address bits of a user-space pointer: x86-64 canonical
+/// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).
+pub(crate) const MAX_VABITS: usize = if cfg!(target_arch = "x86_64") { 47 } else { 48 };
+
+/// Defines a `static` with hidden visibility and a crate-private link name
+/// on ELF targets so `static_addr!` and hosted ELF TLS bind directly to this
+/// image's copy without exporting a symbol. On other targets it expands to an
+/// ordinary Rust static.
+#[cfg(rimalloc_elf)]
+macro_rules! elf_hidden_static {
+    ($(#[$meta:meta])* $vis:vis static $name:ident: $ty:ty = $init:expr;) => {
+        $(#[$meta])*
+        #[unsafe(export_name = concat!("__rimalloc_", stringify!($name)))]
+        $vis static $name: $ty = $init;
+        core::arch::global_asm!(concat!(".hidden __rimalloc_", stringify!($name)));
+    };
+}
+#[cfg(not(rimalloc_elf))]
+macro_rules! elf_hidden_static {
+    ($(#[$meta:meta])* $vis:vis static $name:ident: $ty:ty = $init:expr;) => {
+        $(#[$meta])*
+        $vis static $name: $ty = $init;
+    };
+}
+pub(crate) use elf_hidden_static;
+
+#[cfg(test)]
+pub(crate) mod tests;

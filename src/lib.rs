@@ -159,9 +159,7 @@ macro_rules! supported_target {
 // rustfmt, which follows `mod` items without evaluating `cfg`; `cfg(any())` is
 // never true, so they compile to nothing and the real ones stay in the macro.
 #[cfg(any())]
-mod allocator;
-#[cfg(any())]
-mod internal;
+mod host_tests;
 #[cfg(any())]
 mod pal;
 #[cfg(any())]
@@ -178,7 +176,12 @@ pub mod __artifact {
     /// Reports a Rust panic as a failed internal assertion and ends the
     /// process.
     pub fn panic() -> ! {
-        crate::allocator::options::assert_fail::<crate::pal::ActivePal>("panic", "rust", 0, None)
+        rimalloc_core::__raw::options::assert_fail::<crate::pal::ActivePal>(
+            "panic",
+            "rust",
+            0,
+            None,
+        )
     }
 }
 
@@ -221,14 +224,14 @@ pub mod __capi {
         }
     }
 
-    type Heap<'a> = Option<crate::allocator::heap::HeapRef<'a>>;
+    type Heap<'a> = Option<rimalloc_core::__raw::heap::HeapRef<'a>>;
 
     #[inline]
     unsafe fn alloc_in(heap: Heap, size: usize, align: usize, zero: bool) -> *mut c_void {
         let Some(align) = valid_align(align) else {
             return ptr::null_mut();
         };
-        unsafe { crate::safe::alloc_routed::<P, *mut c_void>(heap, size, align, zero) }
+        unsafe { rimalloc_core::__raw::alloc::alloc_routed::<P, *mut c_void>(heap, size, align, zero) }
     }
 
     #[inline]
@@ -238,17 +241,20 @@ pub mod __capi {
         };
         let ptr_aligned = (p.addr() & (align - 1)) == 0;
         unsafe {
-            crate::safe::realloc_in::<P>(
+            rimalloc_core::__raw::alloc::realloc_in::<P>(
                 heap,
                 p.cast(),
                 new_size,
                 align,
-                crate::allocator::layout::Zeroed::No,
-                crate::allocator::layout::ShrinkPolicy::MayShrink,
+                rimalloc_core::__raw::layout::Zeroed::No,
+                rimalloc_core::__raw::layout::ShrinkPolicy::MayShrink,
                 ptr_aligned,
             )
         }
-            .map_or(ptr::null_mut(), crate::allocator::layout::ReallocOutcome::as_c_void)
+        .map_or(
+            ptr::null_mut(),
+            rimalloc_core::__raw::layout::ReallocOutcome::as_c_void,
+        )
     }
 
     /// # Safety
@@ -272,32 +278,32 @@ pub mod __capi {
     /// # Safety
     /// `p` must be null or a live allocation returned by this allocator.
     pub unsafe fn free(p: *mut c_void) {
-        unsafe { crate::allocator::free::free::<P>(p) }
+        unsafe { rimalloc_core::__raw::free::free::<P>(p) }
     }
 
     /// # Safety
     /// `p` must be null or a live allocation returned by this allocator with
     /// matching `size` and `align`.
     pub unsafe fn free_sized(p: *mut c_void, size: usize, align: usize) {
-        unsafe { crate::allocator::free::free_size_aligned::<P>(p, size, align.max(1)) }
+        unsafe { rimalloc_core::__raw::free::free_size_aligned::<P>(p, size, align.max(1)) }
     }
 
     /// # Safety
     /// `p` must be null or a live allocation returned by this allocator.
     pub unsafe fn usable_size(p: *const c_void) -> usize {
-        unsafe { crate::allocator::free::usable_size::<P>(p) }
+        unsafe { rimalloc_core::__raw::free::usable_size::<P>(p) }
     }
 
     /// # Safety
     /// `p` may be null or arbitrary.
     pub unsafe fn owns(p: *const c_void) -> bool {
-        unsafe { crate::allocator::heap::check_owned::<P>(p) }
+        unsafe { rimalloc_core::__raw::heap::check_owned::<P>(p) }
     }
 
     /// # Safety
     /// Must not race with allocator teardown.
     pub unsafe fn collect(force: bool) {
-        unsafe { crate::allocator::thread_heap::collect::<P>(force) }
+        unsafe { rimalloc_core::__raw::thread_heap::collect::<P>(force) }
     }
 
     impl From<crate::Stats> for RawStats {
@@ -328,7 +334,7 @@ pub mod __capi {
     /// # Safety
     /// Must not race with allocator teardown.
     pub unsafe fn heap_new() -> *mut RawHeap {
-        unsafe { crate::allocator::heap::create::<P>().cast::<RawHeap>() }
+        unsafe { rimalloc_core::__raw::heap::create::<P>().cast::<RawHeap>() }
     }
 
     /// # Safety
@@ -336,16 +342,20 @@ pub mod __capi {
     /// concurrent operations on `heap`.
     pub unsafe fn heap_destroy(heap: *mut RawHeap) {
         unsafe {
-            crate::allocator::heap::destroy::<P>(heap.cast::<crate::allocator::heap::HeapMeta>())
+            rimalloc_core::__raw::heap::destroy::<P>(
+                heap.cast::<rimalloc_core::__raw::heap::HeapMeta>(),
+            )
         }
     }
 
     /// # Safety
     /// `heap` must be null or a live heap returned by `heap_new`, live for `'a`.
     #[inline(always)]
-    unsafe fn heap_ref<'a>(heap: *mut RawHeap) -> Option<crate::allocator::heap::HeapRef<'a>> {
-        crate::allocator::heap::HeapPtr::new(heap.cast())
-            .map(|heap| unsafe { crate::allocator::heap::HeapRef::new_unchecked(heap) })
+    unsafe fn heap_ref<'a>(
+        heap: *mut RawHeap,
+    ) -> Option<rimalloc_core::__raw::heap::HeapRef<'a>> {
+        rimalloc_core::__raw::heap::HeapPtr::new(heap.cast())
+            .map(|heap| unsafe { rimalloc_core::__raw::heap::HeapRef::new_unchecked(heap) })
     }
 
     /// # Safety
@@ -387,8 +397,8 @@ pub mod __capi {
 #[cfg(any(rimalloc_pal = "hooks", target_os = "none"))]
 pub use pal::hooks;
 
-mod allocator;
-mod internal;
+#[cfg(test)]
+mod host_tests;
 mod pal;
 mod raw;
 mod safe;
@@ -404,27 +414,27 @@ pub mod __bench {
 
     #[inline(always)]
     pub fn malloc(size: usize) -> *mut c_void {
-        crate::allocator::alloc::malloc::<P>(size)
+        rimalloc_core::__raw::alloc::malloc::<P>(size)
     }
 
     #[inline(always)]
     pub fn zalloc(size: usize) -> *mut c_void {
-        crate::allocator::alloc::zalloc::<P>(size)
+        rimalloc_core::__raw::alloc::zalloc::<P>(size)
     }
 
     #[inline(always)]
     pub unsafe fn realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
-        unsafe { crate::allocator::alloc::realloc::<P>(p, newsize) }
+        unsafe { rimalloc_core::__raw::alloc::realloc::<P>(p, newsize) }
     }
 
     #[inline(always)]
     pub unsafe fn alloc_aligned(size: usize, alignment: usize) -> *mut c_void {
-        unsafe { crate::allocator::alloc::aligned::alloc_aligned::<P>(size, alignment) }
+        unsafe { rimalloc_core::__raw::alloc::aligned::alloc_aligned::<P>(size, alignment) }
     }
 
     #[inline(always)]
     pub unsafe fn zalloc_aligned(size: usize, alignment: usize) -> *mut c_void {
-        unsafe { crate::allocator::alloc::aligned::zalloc_aligned::<P>(size, alignment) }
+        unsafe { rimalloc_core::__raw::alloc::aligned::zalloc_aligned::<P>(size, alignment) }
     }
 
     #[inline(always)]
@@ -433,23 +443,25 @@ pub mod __bench {
         newsize: usize,
         alignment: usize,
     ) -> *mut c_void {
-        unsafe { crate::allocator::alloc::aligned::realloc_aligned::<P>(p, newsize, alignment) }
+        unsafe {
+            rimalloc_core::__raw::alloc::aligned::realloc_aligned::<P>(p, newsize, alignment)
+        }
     }
 
     #[inline(always)]
     pub unsafe fn free(p: *mut c_void) {
-        unsafe { crate::allocator::free::free::<P>(p) }
+        unsafe { rimalloc_core::__raw::free::free::<P>(p) }
     }
 
     #[cfg(feature = "bench-diagnostics")]
-    pub use crate::allocator::bench_diagnostics::{
+    pub use crate::raw::bench_diagnostics::{
         rimalloc_bench_page_batch_fixture_destroy, rimalloc_bench_page_batch_fixture_new,
         rimalloc_bench_page_batch_fixture_prepare, rimalloc_bench_page_batch_fixture_run,
     };
 
     #[inline(always)]
     pub const fn satisfies_alignment(size: usize, alignment: usize) -> bool {
-        crate::allocator::alloc::aligned::malloc_satisfies_alignment(size, alignment)
+        rimalloc_core::__raw::alloc::aligned::malloc_satisfies_alignment(size, alignment)
     }
 }
 
@@ -458,7 +470,7 @@ pub mod __bench {
 #[cfg(rimalloc_model_trace)]
 #[doc(hidden)]
 pub mod __model_trace {
-    pub use crate::allocator::model_trace::recorder::{TraceError, write};
+    pub use rimalloc_core::__raw::model_trace::{TraceError, write};
 }
 
 pub use safe::{AllocError, Config, Heap, Rimalloc, Stats};

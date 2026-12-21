@@ -33,14 +33,14 @@ if grep -rnwE 'sorry|admit|axiom' --include='*.lean' Rimalloc Rimalloc.lean; the
   exit 1
 fi
 
-# src/allocator/spec_tables.txt holds what the proved arithmetic computes, for
-# src/allocator/spec_tables_tests.rs to compare with the Rust functions.
+# core/src/allocator/spec_tables.txt holds what the proved arithmetic computes, for
+# core/src/allocator/spec_tables_tests.rs to compare with the Rust functions.
 tables="$(mktemp)"
 run "$bin/tables" "$tables"
-if ! cmp -s "$tables" ../src/allocator/spec_tables.txt; then
-  { diff ../src/allocator/spec_tables.txt "$tables" || true; } | head -20 >&2
+if ! cmp -s "$tables" ../core/src/allocator/spec_tables.txt; then
+  { diff ../core/src/allocator/spec_tables.txt "$tables" || true; } | head -20 >&2
   rm -f "$tables"
-  printf 'error: src/allocator/spec_tables.txt is stale; run: (cd formal && lake exe tables ../src/allocator/spec_tables.txt)\n' >&2
+  printf 'error: core/src/allocator/spec_tables.txt is stale; run: (cd formal && lake exe tables ../core/src/allocator/spec_tables.txt)\n' >&2
   exit 1
 fi
 rm -f "$tables"

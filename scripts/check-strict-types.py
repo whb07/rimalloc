@@ -25,17 +25,17 @@ METADATA_DEREF_RE = re.compile(
 )
 
 ALLOWED_DIRECT_MEMID = {
-    "src/allocator/memid.rs",
+    "core/src/allocator/memid.rs",
 }
 ALLOWED_BLOCK_NEXT = {
-    "src/allocator/block.rs",
+    "core/src/allocator/block.rs",
 }
 ALLOWED_XTHREAD_ID = {
-    "src/allocator/page/model.rs",
+    "core/src/allocator/page/model.rs",
 }
 ALLOWED_XTHREAD_FREE = {
-    "src/allocator/block/atomic.rs",
-    "src/allocator/page/model.rs",
+    "core/src/allocator/block/atomic.rs",
+    "core/src/allocator/page/model.rs",
 }
 
 RAW_STRING_RE = re.compile(r'(?:b|c)?r(?P<hashes>#{0,255})"')
@@ -43,7 +43,7 @@ CHAR_LITERAL_RE = re.compile(r"'(?:\\.|[^'\\\r\n])'")
 
 
 def source_files() -> list[pathlib.Path]:
-    return sorted((ROOT / "src").rglob("*.rs"))
+    return sorted([*(ROOT / "src").rglob("*.rs"), *(ROOT / "core/src").rglob("*.rs")])
 
 
 def is_test_source(path: pathlib.Path) -> bool:
@@ -51,6 +51,8 @@ def is_test_source(path: pathlib.Path) -> bool:
         path.name == "tests.rs"
         or path.name.endswith("_tests.rs")
         or path.name == "concurrency_models.rs"
+        or path.name == "test_pal.rs"
+        or "host_tests" in path.parts
     )
 
 
@@ -311,9 +313,9 @@ def main() -> int:
         )
 
         if not (
-            rel == "src/internal/atomic.rs"
-            or rel == "src/allocator/block/atomic.rs"
-            or rel == "src/allocator/page/model.rs"
+            rel == "core/src/internal/atomic.rs"
+            or rel == "core/src/allocator/block/atomic.rs"
+            or rel == "core/src/allocator/page/model.rs"
         ):
             add_pattern_violations(
                 violations,
@@ -324,7 +326,7 @@ def main() -> int:
                 message="pointer-to-atomic casts must stay in atomic owners",
             )
 
-        if rel.startswith(("src/allocator/", "src/internal/", "src/pal/")):
+        if rel.startswith(("core/src/allocator/", "core/src/internal/", "core/src/pal/", "src/pal/")):
             add_pattern_violations(
                 violations,
                 rel=rel,

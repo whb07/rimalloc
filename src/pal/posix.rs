@@ -13,14 +13,13 @@ use core::sync::atomic::AtomicI32;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::sys;
-use crate::internal::alloc_debug_assert;
-#[cfg(not(miri))]
-use crate::internal::{DEBUG_MODE, SECURE_MODE};
 use crate::pal::contract;
 #[cfg(not(miri))]
 use crate::pal::contract::{
     CommitMode, CommitOutcome, DecommitOutcome, MemConfig, OsError, PageAccess, ProcessInfo,
 };
+#[cfg(not(miri))]
+use rimalloc_core::__raw::internal::{DEBUG_MODE, SECURE_MODE};
 
 /// Saves and restores the calling thread's `errno` on drop.
 pub(crate) struct PreserveErrno(c_int);
@@ -85,10 +84,14 @@ pub(crate) fn mem_init_config() -> MemConfig {
         Ok(psize) if psize > 0 => psize,
         _ => MemConfig::DEFAULT.page_size(),
     };
-    MemConfig::new(page_size, page_size, crate::allocator::config::MAX_VA_BITS)
-        .with_can_decommit(true)
-        .with_overcommit(true)
-        .with_partial_free(true)
+    MemConfig::new(
+        page_size,
+        page_size,
+        rimalloc_core::__raw::config::MAX_VA_BITS,
+    )
+    .with_can_decommit(true)
+    .with_overcommit(true)
+    .with_partial_free(true)
 }
 
 #[cfg(not(miri))]
@@ -453,7 +456,7 @@ static THREAD_EXIT_KEY: PthreadKey = PthreadKey::uninit();
 unsafe impl contract::Threads for super::Os {
     #[inline]
     unsafe fn exit_hook_install(on_exit: unsafe extern "C" fn(*mut c_void)) {
-        alloc_debug_assert!(THREAD_EXIT_KEY.load().is_none());
+        debug_assert!(THREAD_EXIT_KEY.load().is_none());
         let _ = THREAD_EXIT_KEY.create_with(Some(on_exit));
     }
 

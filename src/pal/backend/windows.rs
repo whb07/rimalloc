@@ -24,15 +24,16 @@ use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
-use crate::allocator::config::MIB;
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
-    self, CommitOutcome, CpuNodeCache, DecommitOutcome, MemConfig, NumaNodeMask, OsAlloc,
-    OsAllocRequest, OsError, PageAccess,
+    self, CommitOutcome, DecommitOutcome, MemConfig, NumaNodeMask, OsAlloc, OsAllocRequest,
+    OsError, PageAccess,
 };
+use crate::pal::cpu_nodes::CpuNodeCache;
 #[cfg(miri)]
 use crate::pal::parts::SpinLock;
+use rimalloc_core::__raw::config::MIB;
 
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
@@ -639,7 +640,7 @@ unsafe extern "system" fn loader_detach(module: *mut c_void, reason: u32, _reser
                 crate::pal::process_detach();
             }
             sys::DLL_THREAD_DETACH => {
-                crate::allocator::init::thread_done::<HostPal>(ptr::null_mut())
+                rimalloc_core::__raw::init::thread_done::<HostPal>(ptr::null_mut())
             }
             _ => {}
         }

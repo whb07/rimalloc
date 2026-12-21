@@ -130,6 +130,7 @@ unsafe extern "C" {
     pub(crate) fn pthread_key_delete(key: pthread_key_t) -> c_int;
     pub(crate) fn pthread_getspecific(key: pthread_key_t) -> *mut c_void;
     pub(crate) fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
+    #[cfg(not(rimalloc_osx_interpose))]
     pub(crate) fn pthread_atfork(
         prepare: Option<extern "C" fn()>,
         parent: Option<extern "C" fn()>,

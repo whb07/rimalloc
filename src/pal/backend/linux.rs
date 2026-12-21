@@ -30,10 +30,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(miri))]
 use core::sync::atomic::{AtomicU32, AtomicUsize};
 
-#[cfg(not(miri))]
-use crate::allocator::config::MIB;
-#[cfg(all(target_os = "linux", not(miri)))]
-use crate::internal::stack_str::StackStr;
 use crate::pal::contract;
 #[cfg(all(target_os = "linux", not(miri)))]
 use crate::pal::contract::NumaNodeMask;
@@ -42,10 +38,16 @@ use crate::pal::contract::{
     CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
     ProcessInfo,
 };
+#[cfg(all(target_os = "linux", not(miri)))]
+use crate::pal::cpu_nodes::CpuNodeCache;
 #[cfg(miri)]
 use crate::pal::parts::SpinLock;
 #[cfg(not(miri))]
 use crate::pal::parts::{WaitLock, WaitWord};
+#[cfg(not(miri))]
+use rimalloc_core::__raw::config::MIB;
+#[cfg(all(target_os = "linux", not(miri)))]
+use rimalloc_core::__raw::stack_str::StackStr;
 
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
@@ -112,7 +114,7 @@ static NO_GETRANDOM: AtomicBool = AtomicBool::new(false);
 static NO_MBIND: AtomicBool = AtomicBool::new(false);
 /// With the vDSO's `sched_getcpu()`, this avoids a `SYS_getcpu` kernel trap.
 #[cfg(all(target_os = "linux", not(miri)))]
-static CPU_TO_NODE: contract::CpuNodeCache = contract::CpuNodeCache::new();
+static CPU_TO_NODE: CpuNodeCache = CpuNodeCache::new();
 /// Set by the first `thp_enable`: from then on new mappings ask for huge pages.
 #[cfg(not(miri))]
 static THP_ARMED: AtomicBool = AtomicBool::new(false);

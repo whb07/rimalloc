@@ -16,6 +16,7 @@ ALLOWED_SAFE_BACKENDS = {
     "allocator::init",
     "allocator::layout",
     "allocator::options",
+    "allocator::region",
     "allocator::stats",
     "allocator::thread_heap",
     "pal",
@@ -115,9 +116,9 @@ def backend_modules_used(text: str) -> set[str]:
 
 
 # Where target predicates may appear.
-PLATFORM_LAYER = ("src/pal/",)
-# Tier C: C ABI symbol aliases and fast-override assembly. `src/lib.rs` holds
-# the supported-target gate.
+PLATFORM_LAYER = ("src/pal/", "core/src/pal/")
+# Tier C: C ABI symbol aliases and fast-override assembly. `src/lib.rs` and
+# `core/src/lib.rs` hold the supported-target gates.
 TIER_C = {
     "src/raw/bootstrap.rs",
     "src/raw/cxx.rs",
@@ -125,7 +126,7 @@ TIER_C = {
     "src/raw/macos_interpose.rs",
     "src/raw/msvc.rs",
 }
-SEAM_EXEMPT = TIER_C | {"src/lib.rs"}
+SEAM_EXEMPT = TIER_C | {"src/lib.rs", "core/src/lib.rs"}
 MIRI_THREAD_LOCAL = "src/pal/tls/std_tls.rs"
 
 OS_ARCH_PREDICATE = re.compile(
@@ -149,10 +150,14 @@ MIRI_SYS_EXEMPTION = re.compile(
 
 
 def is_test_file(rel: str) -> bool:
-    return "/tests/" in rel or rel.endswith(("/tests.rs", "_tests.rs", "/concurrency_models.rs"))
+    return (
+        "/tests/" in rel
+        or "/host_tests/" in rel
+        or rel.endswith(("/tests.rs", "_tests.rs", "/concurrency_models.rs", "/test_pal.rs"))
+    )
 
 
-def production_files(roots: tuple[str, ...] = ("src",)) -> list[tuple[str, str]]:
+def production_files(roots: tuple[str, ...] = ("src", "core/src")) -> list[tuple[str, str]]:
     files = []
     for root in roots:
         root_dir = ROOT / root
@@ -306,20 +311,21 @@ def check_platform_seam(src_files: list[tuple[str, str]]) -> None:
 BARE_OPTION_SETTER = re.compile(
     r"\bOptionId::[A-Za-z0-9_]+\s*\.\s*(?:set|set_enabled|enable|disable)\s*(?:::<[^>]+>)?\s*\("
 )
-OPTIONS_MODULE = "src/allocator/options"
+OPTIONS_MODULE = "core/src/allocator/options"
 
 # Core allocator / internal production code must remain generic over `P: Pal`
 # and never bind a concrete platform (`HostPal`, `ActivePal`, `backend::`).
-# `bench_diagnostics/ffi.rs` is the sole temporary C-FFI exception until Phase 4
-# splits `rimalloc-core` from the hosted crate.
 CORE_PAL_CONCRETE = re.compile(r"\b(?:HostPal|ActivePal)\b|\bbackend::")
-CORE_PAL_EXEMPT = {"src/allocator/bench_diagnostics/ffi.rs"}
+CORE_PAL_EXEMPT: set[str] = set()
 
 
 def check_core_pal_genericity(src_files: list[tuple[str, str]]) -> None:
     offenders = []
     for rel, prod_text in src_files:
-        if not rel.startswith(("src/allocator/", "src/internal/")) or rel in CORE_PAL_EXEMPT:
+        if (
+            not rel.startswith(("core/src/allocator/", "core/src/internal/"))
+            or rel in CORE_PAL_EXEMPT
+        ):
             continue
         code = strip_strings_and_comments(prod_text)
         hits = sorted(set(CORE_PAL_CONCRETE.findall(code)))
@@ -354,7 +360,7 @@ def check_test_option_setters() -> None:
         "bare option setter detector regressed on synthetic test code",
     )
     offenders = []
-    for path in sorted((ROOT / "src").rglob("*.rs")):
+    for path in sorted([*(ROOT / "src").rglob("*.rs"), *(ROOT / "core/src").rglob("*.rs")]):
         rel = path.relative_to(ROOT).as_posix()
         if rel.startswith(OPTIONS_MODULE):
             continue
@@ -375,7 +381,7 @@ def main() -> int:
 
     offenders = []
     for rel, text in src_files:
-        if pathlib.Path(rel).parent != pathlib.Path("src/safe"):
+        if pathlib.Path(rel).parent != pathlib.Path("src/safe") and rel != "core/src/api.rs":
             continue
         actual = backend_modules_used(text)
         forbidden = actual - ALLOWED_SAFE_BACKENDS

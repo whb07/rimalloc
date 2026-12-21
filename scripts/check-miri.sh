@@ -44,10 +44,60 @@ esac
 
 export MIRIFLAGS="${effective_miriflags}"
 
+run_miri_crate() {
+  local pkg="$1"
+  shift
+  local cargo_args=()
+  while [[ "$1" != "--" ]]; do
+    cargo_args+=("$1")
+    shift
+  done
+  shift
+  local filters=("$@")
+
+  local test_list ignored_list
+  test_list="$(
+    env MIRIFLAGS="${MIRIFLAGS}" \
+      cargo +"${toolchain}" miri test --quiet -p "${pkg}" ${cargo_args[@]+"${cargo_args[@]}"} --lib -- --list
+  )"
+  ignored_list="$(
+    env MIRIFLAGS="${MIRIFLAGS}" \
+      cargo +"${toolchain}" miri test --quiet -p "${pkg}" ${cargo_args[@]+"${cargo_args[@]}"} --lib -- --ignored --list
+  )"
+
+  for filter in "${filters[@]}"; do
+    local total_count ignored_count selected_count
+    total_count="$(
+      printf '%s\n' "${test_list}" \
+        | awk -v filter="${filter}" 'index($0, filter) && /: test$/ { count++ } END { print count + 0 }'
+    )"
+    ignored_count="$(
+      printf '%s\n' "${ignored_list}" \
+        | awk -v filter="${filter}" 'index($0, filter) && /: test$/ { count++ } END { print count + 0 }'
+    )"
+    selected_count=$((total_count - ignored_count))
+    if [[ "${selected_count}" == "0" ]]; then
+      printf 'error: Miri filter selected no runnable tests in %s: %s (total=%s, ignored=%s)\n' \
+        "${pkg}" "${filter}" "${total_count}" "${ignored_count}" >&2
+      exit 1
+    fi
+    printf 'selected %s runnable Miri tests in %s for %s\n' "${selected_count}" "${pkg}" "${filter}"
+    if [[ "${MIRI_ONE_RUN:-0}" == "0" ]]; then
+      run env MIRIFLAGS="${MIRIFLAGS}" cargo +"${toolchain}" miri test \
+        -p "${pkg}" ${cargo_args[@]+"${cargo_args[@]}"} --lib "${filter}"
+    fi
+  done
+
+  if [[ "${MIRI_ONE_RUN:-0}" != "0" ]]; then
+    run env MIRIFLAGS="${MIRIFLAGS}" cargo +"${toolchain}" miri test \
+      -p "${pkg}" ${cargo_args[@]+"${cargo_args[@]}"} --lib -- "${filters[@]}"
+  fi
+}
+
 if (($# > 0)); then
-  filters=("$@")
+  run_miri_crate rimalloc-core -- "$@"
 else
-  filters=(
+  core_filters=(
     allocator::arena::model::tests::
     allocator::block::atomic::tests::
     allocator::block::padding::tests::
@@ -71,40 +121,6 @@ else
     internal::tests::
     pal::tests::
   )
-fi
-
-test_list="$(
-  env MIRIFLAGS="${MIRIFLAGS}" \
-    cargo +"${toolchain}" miri test --quiet --features std --lib -- --list
-)"
-ignored_list="$(
-  env MIRIFLAGS="${MIRIFLAGS}" \
-    cargo +"${toolchain}" miri test --quiet --features std --lib -- --ignored --list
-)"
-
-for filter in "${filters[@]}"; do
-  total_count="$(
-    printf '%s\n' "${test_list}" \
-      | awk -v filter="${filter}" 'index($0, filter) && /: test$/ { count++ } END { print count + 0 }'
-  )"
-  ignored_count="$(
-    printf '%s\n' "${ignored_list}" \
-      | awk -v filter="${filter}" 'index($0, filter) && /: test$/ { count++ } END { print count + 0 }'
-  )"
-  selected_count=$((total_count - ignored_count))
-  if [[ "${selected_count}" == "0" ]]; then
-    printf 'error: Miri filter selected no runnable tests: %s (total=%s, ignored=%s)\n' \
-      "${filter}" "${total_count}" "${ignored_count}" >&2
-    exit 1
-  fi
-  printf 'selected %s runnable Miri tests for %s\n' "${selected_count}" "${filter}"
-  if [[ "${MIRI_ONE_RUN:-0}" == "0" ]]; then
-    run env MIRIFLAGS="${MIRIFLAGS}" cargo +"${toolchain}" miri test --features std --lib "${filter}"
-  fi
-done
-
-# One interpreter launch for every group: the same tests, several times faster.
-if [[ "${MIRI_ONE_RUN:-0}" != "0" ]]; then
-  run env MIRIFLAGS="${MIRIFLAGS}" \
-    cargo +"${toolchain}" miri test --features std --lib -- "${filters[@]}"
+  run_miri_crate rimalloc-core -- "${core_filters[@]}"
+  run_miri_crate rimalloc --features std -- pal::tests::
 fi

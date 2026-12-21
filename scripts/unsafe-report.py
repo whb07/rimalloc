@@ -37,40 +37,44 @@ production_files = _layers.production_files
 # away: a fact enters the system from outside it.
 BOUNDARY = (
     # OS memory and the platform layer.
-    "src/allocator/os.rs",
-    "src/allocator/os/",
+    "core/src/allocator/os.rs",
+    "core/src/allocator/os/",
+    "core/src/allocator/region.rs",
+    "core/src/pal/",
     "src/pal/",
     # Process and thread initialization, TLS, token minting.
-    "src/allocator/init.rs",
-    "src/allocator/init/",
-    "src/allocator/thread_local.rs",
+    "core/src/allocator/init.rs",
+    "core/src/allocator/init/",
+    "core/src/allocator/thread_local.rs",
     # Entry points: C ABI, the Rust API, platform exports, bench fixtures.
+    "core/src/lib.rs",
+    "core/src/api.rs",
+    "core/src/allocator/bench_diagnostics",
     "src/lib.rs",
     "src/safe/",
     "src/raw/",
-    "src/allocator/bench_diagnostics",
     "capi/src/",
 )
 
 # The allocator's own kernels: where a proved protocol is encoded.
 KERNELS = (
     # Page metadata: the `Page` struct, the page proofs and their reads.
-    "src/allocator/page/model.rs",
-    "src/allocator/page/states.rs",
-    "src/allocator/page/access.rs",
+    "core/src/allocator/page/model.rs",
+    "core/src/allocator/page/states.rs",
+    "core/src/allocator/page/access.rs",
     # Page queues: a queue's own fields, the link operations, and the typed
     # moves of a page between queue states.
-    "src/allocator/page/queues.rs",
+    "core/src/allocator/page/queues.rs",
     # Arena metadata and the page map.
-    "src/allocator/arena/model.rs",
-    "src/allocator/arena/metadata.rs",
-    "src/allocator/page_map.rs",
+    "core/src/allocator/arena/model.rs",
+    "core/src/allocator/arena/metadata.rs",
+    "core/src/allocator/page_map.rs",
     # Blocks and free lists, and low-level containers.
-    "src/allocator/block.rs",
-    "src/allocator/block/",
-    "src/allocator/free/padding.rs",
-    "src/allocator/page/batch.rs",
-    "src/internal/",
+    "core/src/allocator/block.rs",
+    "core/src/allocator/block/",
+    "core/src/allocator/free/padding.rs",
+    "core/src/allocator/page/batch.rs",
+    "core/src/internal/",
 )
 
 # Capabilities whose unchecked constructors (`new_unchecked`, any other
@@ -128,7 +132,7 @@ def main() -> int:
     summary = "--summary" in sys.argv[1:]
     rows = []
     mints = escapes = views = 0
-    for relative, prod in production_files(("src", "capi/src")):
+    for relative, prod in production_files(("core/src", "src", "capi/src")):
         counts = {name: len(p.findall(prod)) for name, p in PATTERNS.items()}
         rows.append((relative, counts, denies_unsafe(ROOT / relative)))
         if side_of(relative) != "boundary":

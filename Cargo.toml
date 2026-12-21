@@ -34,9 +34,9 @@ include = [
 [lib]
 crate-type = ["rlib"]
 
-# `capi` builds the C artifacts. The others are standalone builds.
+# `core` is the zero-dependency allocator core; `capi` builds the C artifacts.
 [workspace]
-members = ["capi"]
+members = ["core", "capi"]
 exclude = ["fuzz"]
 
 [features]
@@ -45,13 +45,13 @@ exclude = ["fuzz"]
 default = []
 # Enable Valgrind tracking shims. When enabled together with `track-asan`
 # through aggregate tooling builds, Valgrind mode takes precedence.
-track-valgrind = []
+track-valgrind = ["rimalloc-core/track-valgrind"]
 # Enable ASan tracking shims.
-track-asan = []
+track-asan = ["rimalloc-core/track-asan"]
 # Enable secure-mode padding and encoded free lists.
-secure = []
+secure = ["rimalloc-core/secure"]
 # Enable guarded allocation sampling.
-guarded = []
+guarded = ["rimalloc-core/guarded"]
 # Opt into `std` for tests, docs, examples, and tooling builds.
 std = []
 # Enable Criterion benchmark targets.
@@ -60,7 +60,7 @@ bench = ["std"]
 compare = []
 # Enable benchmark-only hotspot counters. This is intended for local profiling
 # builds and is compiled out unless explicitly requested.
-bench-diagnostics = ["std"]
+bench-diagnostics = ["std", "rimalloc-core/bench-diagnostics"]
 # Prepare the shared library's symbol export list for the minimal `rimalloc_*`
 # C API (`include/rimalloc.h`). The C artifacts themselves are built by the
 # `rimalloc-capi` crate:
@@ -153,6 +153,7 @@ lto = "fat"
 codegen-units = 1
 
 [dependencies]
+rimalloc-core = { path = "core", version = "=0.1.0", default-features = false }
 
 [dev-dependencies]
 criterion = "0.5"

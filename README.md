@@ -94,7 +94,7 @@ sudo bpftrace -p 1234 benchmarks/trace.bt /path/to/librimalloc.so    # only this
 
 This prints new arenas, errors and the switch to huge pages as they happen, and at the end how
 many pages were created, abandoned and taken over, and how long returning memory took. Ordinary
-builds for x86-64 and 64-bit ARM have the probes it uses (`src/pal/probe.rs`): a `nop` each, on
+builds for x86-64 and 64-bit ARM have the probes it uses (`core/src/pal/probe.rs`): a `nop` each, on
 rare events only. `perf`, SystemTap and gdb (`break -probe-stap rimalloc:error`, no root needed)
 can use them as well.
 

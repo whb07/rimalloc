@@ -1,5 +1,5 @@
 """Why the allocator did what it did: explains the counters of a `bench-diagnostics` build
-(`src/allocator/bench_diagnostics/mod.rs`), which `heapview.py --decisions` runs a program with."""
+(`core/src/allocator/bench_diagnostics/mod.rs`), which `heapview.py --decisions` runs a program with."""
 from __future__ import annotations
 
 # Each part: a title, the counter that all others in it are shares of, and rows. A row has a text and a

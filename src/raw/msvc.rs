@@ -12,35 +12,35 @@ use super::finish_aligned;
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _expand(block: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { crate::allocator::alloc::try_expand_in_place::<P>(block, size) }
+    unsafe { rimalloc_core::__raw::alloc::try_expand_in_place::<P>(block, size) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _msize_base(block: *mut c_void) -> usize {
-    unsafe { crate::allocator::free::usable_size::<P>(block) }
+    unsafe { rimalloc_core::__raw::free::usable_size::<P>(block) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _msize(block: *mut c_void) -> usize {
-    unsafe { crate::allocator::free::usable_size::<P>(block) }
+    unsafe { rimalloc_core::__raw::free::usable_size::<P>(block) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _free_base(block: *mut c_void) {
-    unsafe { crate::allocator::free::free::<P>(block) }
+    unsafe { rimalloc_core::__raw::free::free::<P>(block) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(block: *mut c_void) {
-    unsafe { crate::allocator::free::free::<P>(block) }
+    unsafe { rimalloc_core::__raw::free::free::<P>(block) }
 }
 
 /// # Safety
@@ -61,14 +61,14 @@ pub unsafe extern "C" fn _malloc_base(size: usize) -> *mut c_void {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _realloc_base(block: *mut c_void, size: usize) -> *mut c_void {
-    finish_alloc(unsafe { crate::allocator::alloc::realloc::<P>(block, size) })
+    finish_alloc(unsafe { rimalloc_core::__raw::alloc::realloc::<P>(block, size) })
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void {
-    finish_alloc(unsafe { crate::allocator::alloc::realloc::<P>(block, size) })
+    finish_alloc(unsafe { rimalloc_core::__raw::alloc::realloc::<P>(block, size) })
 }
 
 /// # Safety
@@ -93,21 +93,21 @@ pub unsafe extern "C" fn _recalloc_base(
     count: usize,
     size: usize,
 ) -> *mut c_void {
-    finish_alloc(unsafe { crate::allocator::alloc::recalloc::<P>(block, count, size) })
+    finish_alloc(unsafe { rimalloc_core::__raw::alloc::recalloc::<P>(block, count, size) })
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _recalloc(block: *mut c_void, count: usize, size: usize) -> *mut c_void {
-    finish_alloc(unsafe { crate::allocator::alloc::recalloc::<P>(block, count, size) })
+    finish_alloc(unsafe { rimalloc_core::__raw::alloc::recalloc::<P>(block, count, size) })
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
-    unsafe { crate::allocator::free::free::<P>(block) }
+    unsafe { rimalloc_core::__raw::free::free::<P>(block) }
 }
 
 /// # Safety
@@ -115,7 +115,7 @@ pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::alloc::aligned::alloc_aligned_at::<P>(size, alignment, 0) },
+        unsafe { rimalloc_core::__raw::alloc::aligned::alloc_aligned_at::<P>(size, alignment, 0) },
         alignment,
     )
 }
@@ -129,7 +129,9 @@ pub unsafe extern "C" fn _aligned_offset_malloc(
     offset: usize,
 ) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::alloc::aligned::alloc_aligned_at::<P>(size, alignment, offset) },
+        unsafe {
+            rimalloc_core::__raw::alloc::aligned::alloc_aligned_at::<P>(size, alignment, offset)
+        },
         alignment,
     )
 }
@@ -142,7 +144,7 @@ pub unsafe extern "C" fn _aligned_msize(
     _alignment: usize,
     _offset: usize,
 ) -> usize {
-    unsafe { crate::allocator::free::usable_size::<P>(block) }
+    unsafe { rimalloc_core::__raw::free::usable_size::<P>(block) }
 }
 
 /// # Safety
@@ -156,7 +158,7 @@ pub unsafe extern "C" fn _aligned_offset_realloc(
 ) -> *mut c_void {
     finish_aligned(
         unsafe {
-            crate::allocator::alloc::aligned::realloc_aligned_at::<P>(
+            rimalloc_core::__raw::alloc::aligned::realloc_aligned_at::<P>(
                 block, size, alignment, offset,
             )
         },
@@ -176,7 +178,7 @@ pub unsafe extern "C" fn _aligned_offset_recalloc(
 ) -> *mut c_void {
     finish_aligned(
         unsafe {
-            crate::allocator::alloc::aligned::recalloc_aligned_at::<P>(
+            rimalloc_core::__raw::alloc::aligned::recalloc_aligned_at::<P>(
                 block, count, size, alignment, offset,
             )
         },
@@ -194,7 +196,7 @@ pub unsafe extern "C" fn _aligned_realloc(
 ) -> *mut c_void {
     finish_aligned(
         unsafe {
-            crate::allocator::alloc::aligned::realloc_aligned_at::<P>(block, size, alignment, 0)
+            rimalloc_core::__raw::alloc::aligned::realloc_aligned_at::<P>(block, size, alignment, 0)
         },
         alignment,
     )
@@ -211,7 +213,7 @@ pub unsafe extern "C" fn _aligned_recalloc(
 ) -> *mut c_void {
     finish_aligned(
         unsafe {
-            crate::allocator::alloc::aligned::recalloc_aligned_at::<P>(
+            rimalloc_core::__raw::alloc::aligned::recalloc_aligned_at::<P>(
                 block, count, size, alignment, 0,
             )
         },

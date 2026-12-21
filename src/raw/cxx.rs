@@ -9,7 +9,7 @@ mod cxx_shim_bridge {
     /// Forwards to `malloc`.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn __rimalloc_cxx_malloc(size: usize) -> *mut c_void {
-        crate::allocator::alloc::malloc::<P>(size)
+        rimalloc_core::__raw::alloc::malloc::<P>(size)
     }
 
     /// # Safety
@@ -19,7 +19,7 @@ mod cxx_shim_bridge {
         size: usize,
         alignment: usize,
     ) -> *mut c_void {
-        unsafe { crate::allocator::alloc::aligned::alloc_aligned::<P>(size, alignment) }
+        unsafe { rimalloc_core::__raw::alloc::aligned::alloc_aligned::<P>(size, alignment) }
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
@@ -86,35 +86,35 @@ mod cxx_delete_aliases {
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "_ZdlPv")]
         pub unsafe extern "C" fn cxx_delete(p: *mut c_void) {
-            unsafe { crate::allocator::free::free::<P>(p) }
+            unsafe { rimalloc_core::__raw::free::free::<P>(p) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "_ZdaPv")]
         pub unsafe extern "C" fn cxx_delete_array(p: *mut c_void) {
-            unsafe { crate::allocator::free::free::<P>(p) }
+            unsafe { rimalloc_core::__raw::free::free::<P>(p) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "_ZdlPvm")]
         pub unsafe extern "C" fn cxx_delete_sized(p: *mut c_void, n: usize) {
-            unsafe { crate::allocator::free::free_size::<P>(p, n) }
+            unsafe { rimalloc_core::__raw::free::free_size::<P>(p, n) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "_ZdaPvm")]
         pub unsafe extern "C" fn cxx_delete_array_sized(p: *mut c_void, n: usize) {
-            unsafe { crate::allocator::free::free_size::<P>(p, n) }
+            unsafe { rimalloc_core::__raw::free::free_size::<P>(p, n) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "_ZdlPvmSt11align_val_t")]
         pub unsafe extern "C" fn cxx_delete_sized_aligned(p: *mut c_void, n: usize, al: usize) {
-            unsafe { crate::allocator::free::free_size_aligned::<P>(p, n, al) }
+            unsafe { rimalloc_core::__raw::free::free_size_aligned::<P>(p, n, al) }
         }
 
         /// # Safety
@@ -125,7 +125,7 @@ mod cxx_delete_aliases {
             n: usize,
             al: usize,
         ) {
-            unsafe { crate::allocator::free::free_size_aligned::<P>(p, n, al) }
+            unsafe { rimalloc_core::__raw::free::free_size_aligned::<P>(p, n, al) }
         }
     }
 
@@ -133,28 +133,28 @@ mod cxx_delete_aliases {
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "_ZdlPvSt11align_val_t")]
     pub unsafe extern "C" fn cxx_delete_aligned(p: *mut c_void, al: usize) {
-        unsafe { crate::allocator::free::free_aligned::<P>(p, al) }
+        unsafe { rimalloc_core::__raw::free::free_aligned::<P>(p, al) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "_ZdaPvSt11align_val_t")]
     pub unsafe extern "C" fn cxx_delete_array_aligned(p: *mut c_void, al: usize) {
-        unsafe { crate::allocator::free::free_aligned::<P>(p, al) }
+        unsafe { rimalloc_core::__raw::free::free_aligned::<P>(p, al) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "_ZdlPvRKSt9nothrow_t")]
     pub unsafe extern "C" fn cxx_delete_nothrow(p: *mut c_void, _tag: NothrowTag) {
-        unsafe { crate::allocator::free::free::<P>(p) }
+        unsafe { rimalloc_core::__raw::free::free::<P>(p) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "_ZdaPvRKSt9nothrow_t")]
     pub unsafe extern "C" fn cxx_delete_array_nothrow(p: *mut c_void, _tag: NothrowTag) {
-        unsafe { crate::allocator::free::free::<P>(p) }
+        unsafe { rimalloc_core::__raw::free::free::<P>(p) }
     }
 
     /// # Safety
@@ -165,7 +165,7 @@ mod cxx_delete_aliases {
         al: usize,
         _tag: NothrowTag,
     ) {
-        unsafe { crate::allocator::free::free_aligned::<P>(p, al) }
+        unsafe { rimalloc_core::__raw::free::free_aligned::<P>(p, al) }
     }
 
     /// # Safety
@@ -176,6 +176,6 @@ mod cxx_delete_aliases {
         al: usize,
         _tag: NothrowTag,
     ) {
-        unsafe { crate::allocator::free::free_aligned::<P>(p, al) }
+        unsafe { rimalloc_core::__raw::free::free_aligned::<P>(p, al) }
     }
 }

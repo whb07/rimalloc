@@ -122,7 +122,7 @@ unsafe extern "C" {
         uaddr2: *mut c_void,
     ) -> c_int;
 
-    pub(crate) static environ: crate::internal::atomic::SyncCell<*mut *mut c_char>;
+    pub(crate) static environ: rimalloc_core::__raw::atomic::SyncCell<*mut *mut c_char>;
 }
 
 /// The calling thread's `errno` slot.

@@ -188,9 +188,9 @@ fn linux_node_list_and_proc_status_parsers_handle_sparse_ranges_and_malformed_in
 #[cfg(all(target_os = "linux", not(miri)))]
 #[test]
 fn linux_distance_row_picks_the_nearest_candidate_and_shares_out_ties() {
-    use crate::pal::NumaNodeMask;
     use crate::pal::backend::nearest_node_in_distance_row as nearest;
     use crate::pal::tests::node_mask as mask;
+    use rimalloc_core::NumaNodeMask;
 
     let online = mask(&[0, 1, 2, 3]);
 
@@ -246,8 +246,9 @@ pub(crate) fn mempolicy_mode(addr: Option<*mut u8>) -> Option<core::ffi::c_int> 
 fn linux_numa_node_mask_and_mbind_preferred_work_on_host() {
     use core::num::NonZeroUsize;
 
-    use crate::pal::{
-        ActivePal, CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, Services as _,
+    use crate::pal::ActivePal;
+    use rimalloc_core::{
+        CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, Services as _,
     };
     type Mem = <ActivePal as Pal>::Memory;
     type Svc = <ActivePal as Pal>::Services;

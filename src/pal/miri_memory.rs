@@ -34,8 +34,12 @@ unsafe impl contract::Memory for Os {
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
 
     fn mem_config() -> MemConfig {
-        MemConfig::new(PAGE_SIZE, PAGE_SIZE, crate::allocator::config::MAX_VA_BITS)
-            .with_can_decommit(true)
+        MemConfig::new(
+            PAGE_SIZE,
+            PAGE_SIZE,
+            rimalloc_core::__raw::config::MAX_VA_BITS,
+        )
+        .with_can_decommit(true)
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {

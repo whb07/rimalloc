@@ -86,7 +86,7 @@ fn isolated_heap_bulk_destroy() {
 
 #[test]
 fn stats_and_config_smoke() {
-    let _options = crate::allocator::options::OptionOverrides::lock::<P>();
+    let _options = rimalloc_core::__raw::options::OptionOverrides::<P>::lock();
     let probe_layout = Layout::from_size_align(32, 8).unwrap();
     let probe = Rimalloc.allocate(probe_layout).unwrap();
     let stats = Stats::capture();
@@ -155,12 +155,12 @@ fn stats_capture_does_not_initialize_fresh_thread() {
         // allocate through rimalloc before the closure runs; explicitly
         // tear down the thread's allocator state so we always test the
         // uninitialized -> `Stats::capture()` -> still uninitialized path.
-        unsafe { crate::allocator::init::thread_done::<P>(core::ptr::null_mut()) };
-        assert!(!unsafe { crate::allocator::init::thread_is_initialized::<P>() });
+        unsafe { rimalloc_core::__raw::init::thread_done::<P>(core::ptr::null_mut()) };
+        assert!(!unsafe { rimalloc_core::__raw::init::thread_is_initialized::<P>() });
         let stats = Stats::capture();
         assert!(stats.peak_reserved_bytes >= stats.reserved_bytes);
         assert!(stats.peak_committed_bytes >= stats.committed_bytes);
-        assert!(!unsafe { crate::allocator::init::thread_is_initialized::<P>() });
+        assert!(!unsafe { rimalloc_core::__raw::init::thread_is_initialized::<P>() });
     })
     .join()
     .unwrap();
@@ -168,7 +168,7 @@ fn stats_capture_does_not_initialize_fresh_thread() {
 
 #[test]
 fn config_setters_and_reserve_os_memory_bounds() {
-    let _options = crate::allocator::options::OptionOverrides::lock::<P>();
+    let _options = rimalloc_core::__raw::options::OptionOverrides::<P>::lock();
     // Reserve rejects zero and overflow without panicking.
     assert_eq!(Config::reserve_os_memory(0, false, false), Err(AllocError));
     assert_eq!(
@@ -191,12 +191,12 @@ fn config_setters_and_reserve_os_memory_bounds() {
 
     let prev_eager = Config::eager_commit();
     Config::set_eager_commit(!prev_eager);
-    if crate::allocator::os::can_decommit::<P>() && <P as Pal>::Memory::HAS_VIRTUAL_RESERVE {
+    if rimalloc_core::__raw::os::can_decommit::<P>() && <P as Pal>::Memory::HAS_VIRTUAL_RESERVE {
         assert_eq!(Config::eager_commit(), !prev_eager);
     } else {
         assert!(Config::eager_commit());
         assert_eq!(
-            crate::allocator::options::arena_eager_commit::<P>().is_enabled(|| false),
+            rimalloc_core::__raw::options::arena_eager_commit::<P>().is_enabled(|| false),
             !prev_eager
         );
     }
@@ -533,9 +533,10 @@ fn usable_size_dangling_zst_returns_zero_safely() {
     let warm = Rimalloc.allocate(warm_layout).unwrap();
     unsafe { Rimalloc.deallocate(warm.cast(), warm_layout) };
     for align in [1usize, 8, 16, 4096] {
-        let dangling = super::dangling_for(Layout::from_size_align(0, align).unwrap());
+        let dangling =
+            core::ptr::NonNull::new(core::ptr::without_provenance_mut::<u8>(align)).unwrap();
         assert_eq!(
-            unsafe { crate::allocator::free::usable_size::<P>(dangling.as_ptr().cast()) },
+            unsafe { rimalloc_core::__raw::free::usable_size::<P>(dangling.as_ptr().cast()) },
             0
         );
     }
@@ -592,29 +593,29 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         Rimalloc.collect(true);
 
         let baseline = Stats::capture().committed_bytes;
-        let page_map_baseline = crate::allocator::page_map::committed_bytes();
+        let page_map_baseline = rimalloc_core::__raw::page_map::committed_bytes();
         for _ in 0..4 {
             let block = Rimalloc.allocate_zeroed(over_os).unwrap();
             assert_eq!((block.as_ptr().cast::<u8>() as usize) % (256 * 1024), 0);
             unsafe { Rimalloc.deallocate(block.cast(), over_os) };
         }
         unsafe {
-            let alloc = crate::allocator::os::alloc_aligned_at_offset::<P>(
+            let alloc = rimalloc_core::__raw::os::alloc_aligned_at_offset::<P>(
                 256 * 1024,
                 128 * 1024,
                 64 * 1024,
                 true,
                 false,
-                crate::allocator::scalar::NumaNode::Any,
+                rimalloc_core::__raw::scalar::NumaNode::Any,
             )
             .expect("offset OS allocation should succeed");
-            crate::allocator::os::free::<P>(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
+            rimalloc_core::__raw::os::free::<P>(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
         }
         Rimalloc.collect(true);
         // A fresh OS mapping in a 512 MiB region the page map has not covered
         // yet adds page-map metadata, which is kept.
         let page_map_growth =
-            (crate::allocator::page_map::committed_bytes() - page_map_baseline) as u64;
+            (rimalloc_core::__raw::page_map::committed_bytes() - page_map_baseline) as u64;
         assert_eq!(Stats::capture().committed_bytes, baseline + page_map_growth);
     }
 
@@ -634,15 +635,15 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
     // The block's range mixes a slice purged above with slices never used
     // before, which are counted on first use.
     #[cfg(not(rimalloc_pal = "hooks"))]
-    if crate::allocator::os::can_decommit::<P>() {
+    if rimalloc_core::__raw::os::can_decommit::<P>() {
         let purged_bytes = || {
-            crate::allocator::stats::subproc_snapshot::<P>()
+            rimalloc_core::__raw::stats::subproc_snapshot::<P>()
                 .purged
                 .total
         };
         Rimalloc.collect(true);
         let idle = Stats::capture().committed_bytes;
-        let page_map_idle = crate::allocator::page_map::committed_bytes();
+        let page_map_idle = rimalloc_core::__raw::page_map::committed_bytes();
         Config::set_purge_delay_ms(60_000);
         let big = Layout::from_size_align(8 << 20, 4096).unwrap();
         let block = Rimalloc.allocate(big).unwrap();
@@ -666,8 +667,9 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         // commits a submap for it, which stays committed.
         let committed = Stats::capture().committed_bytes;
         let page_map_growth =
-            (crate::allocator::page_map::committed_bytes() - page_map_idle) as u64;
-        if crate::internal::DEBUG_MODE || crate::internal::SECURE_MODE {
+            (rimalloc_core::__raw::page_map::committed_bytes() - page_map_idle) as u64;
+        if rimalloc_core::__raw::internal::DEBUG_MODE || rimalloc_core::__raw::internal::SECURE_MODE
+        {
             assert!(
                 committed <= idle + page_map_growth,
                 "{idle} -> {queued} -> {committed} (page map grew {page_map_growth})"
@@ -679,7 +681,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         // Lowering a long positive delay to a short positive delay tightens
         // already-scheduled arena deadlines so `collect(false)` drains once
         // the shorter delay elapses.
-        use crate::pal::Services as _;
+        use rimalloc_core::Services as _;
         if <P as Pal>::Services::clock_now_ms().is_some() {
             Config::set_purge_delay_ms(60_000);
             let block2 = Rimalloc.allocate(big).unwrap();

@@ -1,0 +1,818 @@
+//! Safe Rust public API for `rimalloc-core`.
+//!
+//! Exposes [`Allocator<P>`], [`Heap<P>`], [`Config<P>`], [`Stats`], and
+//! [`AllocError`] parameterized over any platform `P: Pal`.
+
+use core::alloc::{GlobalAlloc, Layout};
+use core::fmt;
+use core::marker::PhantomData;
+use core::ptr::{self, NonNull};
+
+use crate::allocator::alloc::{self, aligned};
+use crate::allocator::arena;
+use crate::allocator::free;
+use crate::allocator::heap::{self, HeapPtr, HeapRef};
+use crate::allocator::init;
+use crate::allocator::layout::{AllocatedBlock, ReallocOutcome, ShrinkPolicy, Zeroed};
+use crate::allocator::options;
+use crate::allocator::region;
+use crate::allocator::stats;
+use crate::allocator::thread_heap;
+use crate::pal::Pal;
+
+/// Error returned when an allocation or reservation fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AllocError;
+
+impl fmt::Display for AllocError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("memory allocation failed")
+    }
+}
+
+impl core::error::Error for AllocError {}
+
+#[inline]
+fn dangling_for(layout: Layout) -> NonNull<u8> {
+    // SAFETY: `Layout::align` is always a non-zero power of two.
+    unsafe { NonNull::new_unchecked(ptr::without_provenance_mut(layout.align())) }
+}
+
+#[inline]
+unsafe fn dealloc_raw<P: Pal>(ptr: *mut u8, layout: Layout) {
+    // SAFETY: caller proves `ptr` is a live allocation from this allocator
+    // matching `layout`; `free_size_aligned` validates size and alignment
+    // only when `DEBUG_MODE` is true and inlines straight to `free` in release.
+    unsafe { free::free_size_aligned::<P>(ptr.cast(), layout.size(), layout.align()) };
+}
+
+#[inline]
+unsafe fn finish_slice<P: Pal>(block: AllocatedBlock, min_size: usize) -> NonNull<[u8]> {
+    // SAFETY: `block.ptr` is a live allocation just returned by this allocator.
+    let len = unsafe { block.resolve_usable::<P>() }.max(min_size);
+    NonNull::slice_from_raw_parts(block.ptr, len)
+}
+
+/// Allocates `size > 0` bytes aligned to the power of two `align`, from `heap`
+/// or from the calling thread's default heap.
+///
+/// # Safety
+/// `heap`, if any, must be a live heap that the calling thread may allocate from.
+#[inline]
+pub unsafe fn alloc_routed<P: Pal, R: alloc::AllocResult>(
+    heap: Option<HeapRef<'_>>,
+    size: usize,
+    align: usize,
+    zero: bool,
+) -> R {
+    let natural = aligned::malloc_satisfies_alignment(size, align);
+    unsafe {
+        match (heap, natural) {
+            (None, true) => alloc::alloc_with_usable::<P, R>(size, zero),
+            (None, false) => R::alloc_aligned::<P>(size, align, zero),
+            (Some(h), true) => R::from_block(h.alloc_with_usable::<P>(size, zero)),
+            (Some(h), false) => R::from_block(h.alloc_aligned_with_usable::<P>(size, align, zero)),
+        }
+    }
+}
+
+#[inline]
+fn allocate_in<P: Pal>(
+    heap_ptr: Option<HeapRef<'_>>,
+    layout: Layout,
+    zero: bool,
+) -> Result<NonNull<[u8]>, AllocError> {
+    if layout.size() == 0 {
+        return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
+    }
+    // SAFETY: `layout.size() > 0`, `layout.align()` is a power of two, and any
+    // `Some(h)` is a live heap owned by the calling thread.
+    let block = unsafe {
+        alloc_routed::<P, Option<AllocatedBlock>>(heap_ptr, layout.size(), layout.align(), zero)
+    }
+    .ok_or(AllocError)?;
+    Ok(unsafe { finish_slice::<P>(block, layout.size()) })
+}
+
+#[inline(always)]
+fn is_aligned_pow2(ptr: *const u8, align: usize) -> bool {
+    debug_assert!(align.is_power_of_two());
+    (ptr.addr() & (align - 1)) == 0
+}
+
+/// Reallocates `ptr` to `new_size > 0` bytes aligned to the power of two
+/// `new_align`, in `heap_ptr` or the calling thread's default heap.
+///
+/// # Safety
+/// `ptr` must be null or a live allocation of this allocator, `heap_ptr`,
+/// if any, a live heap that the calling thread may allocate from, and when
+/// `ptr_aligned` is `true`, `ptr` must already be aligned to `new_align`.
+#[inline]
+pub unsafe fn realloc_in<P: Pal>(
+    heap_ptr: Option<HeapRef<'_>>,
+    ptr: *mut u8,
+    new_size: usize,
+    new_align: usize,
+    zeroed: Zeroed,
+    shrink: ShrinkPolicy,
+    ptr_aligned: bool,
+) -> Option<ReallocOutcome> {
+    debug_assert!(!ptr_aligned || is_aligned_pow2(ptr, new_align));
+    let natural = ptr_aligned && aligned::malloc_satisfies_alignment(new_size, new_align);
+    // SAFETY: forwarded from the caller's contract.
+    unsafe {
+        match (heap_ptr, natural) {
+            (None, true) => alloc::realloc_with_usable::<P>(ptr.cast(), new_size, zeroed, shrink),
+            (None, false) => aligned::realloc_aligned_with_usable::<P>(
+                ptr.cast(),
+                new_size,
+                new_align,
+                zeroed,
+                shrink,
+            ),
+            (Some(h), true) => h.realloc_with_usable::<P>(ptr.cast(), new_size, zeroed, shrink),
+            (Some(h), false) => {
+                h.realloc_aligned_with_usable::<P>(ptr.cast(), new_size, new_align, zeroed, shrink)
+            }
+        }
+    }
+}
+
+#[inline]
+unsafe fn alloc_copy_dealloc<P: Pal>(
+    heap_ptr: Option<HeapRef<'_>>,
+    ptr: NonNull<u8>,
+    old_layout: Layout,
+    new_layout: Layout,
+    copy_len: usize,
+    zero: bool,
+) -> Result<NonNull<[u8]>, AllocError> {
+    let new_slice = allocate_in::<P>(heap_ptr, new_layout, zero)?;
+    // SAFETY: old and new allocations do not overlap and are valid for `copy_len` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(ptr.as_ptr(), new_slice.as_ptr().cast::<u8>(), copy_len);
+        dealloc_raw::<P>(ptr.as_ptr(), old_layout);
+    }
+    Ok(new_slice)
+}
+
+#[inline]
+unsafe fn resize_in<P: Pal>(
+    heap_ptr: Option<HeapRef<'_>>,
+    ptr: NonNull<u8>,
+    old_layout: Layout,
+    new_layout: Layout,
+) -> Result<NonNull<[u8]>, AllocError> {
+    if old_layout.size() == 0 {
+        return allocate_in::<P>(heap_ptr, new_layout, false);
+    }
+    if new_layout.size() == 0 {
+        // SAFETY: `old_layout.size() > 0` and caller proves `ptr` is live.
+        unsafe { dealloc_raw::<P>(ptr.as_ptr(), old_layout) };
+        return Ok(NonNull::slice_from_raw_parts(dangling_for(new_layout), 0));
+    }
+    if old_layout == new_layout {
+        return Ok(unsafe { finish_slice::<P>(AllocatedBlock::new(ptr, 0), new_layout.size()) });
+    }
+    if new_layout.align() <= old_layout.align() || is_aligned_pow2(ptr.as_ptr(), new_layout.align())
+    {
+        let shrink = if new_layout.size() >= old_layout.size() {
+            ShrinkPolicy::KeepInPlace
+        } else {
+            ShrinkPolicy::MayShrink
+        };
+        // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`,
+        // and the branch condition proves `ptr` is aligned to `new_layout.align()`.
+        let outcome = unsafe {
+            realloc_in::<P>(
+                heap_ptr,
+                ptr.as_ptr(),
+                new_layout.size(),
+                new_layout.align(),
+                Zeroed::No,
+                shrink,
+                true,
+            )
+        }
+        .ok_or(AllocError)?;
+        return Ok(unsafe { finish_slice::<P>(outcome.block(), new_layout.size()) });
+    }
+    let copy_len = old_layout.size().min(new_layout.size());
+    unsafe { alloc_copy_dealloc::<P>(heap_ptr, ptr, old_layout, new_layout, copy_len, false) }
+}
+
+#[inline]
+unsafe fn grow_zeroed_in<P: Pal>(
+    heap_ptr: Option<HeapRef<'_>>,
+    ptr: NonNull<u8>,
+    old_layout: Layout,
+    new_layout: Layout,
+) -> Result<NonNull<[u8]>, AllocError> {
+    if old_layout.size() == 0 {
+        return allocate_in::<P>(heap_ptr, new_layout, true);
+    }
+    if new_layout.align() <= old_layout.align() || is_aligned_pow2(ptr.as_ptr(), new_layout.align())
+    {
+        // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`,
+        // and the branch condition proves `ptr` is aligned to `new_layout.align()`.
+        let outcome = unsafe {
+            realloc_in::<P>(
+                heap_ptr,
+                ptr.as_ptr(),
+                new_layout.size(),
+                new_layout.align(),
+                Zeroed::Yes,
+                ShrinkPolicy::KeepInPlace,
+                true,
+            )
+        }
+        .ok_or(AllocError)?;
+        let block = outcome.block();
+        let grown = unsafe { finish_slice::<P>(block, new_layout.size()) };
+        let new_len = grown.len();
+        let zero_end = match outcome {
+            ReallocOutcome::InPlace { .. } => new_len,
+            ReallocOutcome::Moved { old_usable, .. } => {
+                old_usable.min(new_layout.size()).min(new_len)
+            }
+        };
+        if zero_end > old_layout.size() {
+            // SAFETY: `block` is valid for `new_len >= zero_end >= old_layout.size()` bytes.
+            unsafe {
+                block
+                    .as_ptr()
+                    .add(old_layout.size())
+                    .write_bytes(0, zero_end - old_layout.size());
+            }
+        }
+        return Ok(grown);
+    }
+    unsafe {
+        alloc_copy_dealloc::<P>(
+            heap_ptr,
+            ptr,
+            old_layout,
+            new_layout,
+            old_layout.size(),
+            true,
+        )
+    }
+}
+
+/// Process-wide allocator handle bound statically to platform `P`.
+pub struct Allocator<P: Pal>(PhantomData<fn() -> P>);
+
+impl<P: Pal> Clone for Allocator<P> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P: Pal> Copy for Allocator<P> {}
+
+impl<P: Pal> Default for Allocator<P> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P: Pal> fmt::Debug for Allocator<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Allocator").finish()
+    }
+}
+
+impl<P: Pal> Allocator<P> {
+    /// Creates a zero-sized handle to the process-wide allocator for `P`.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+
+    /// Initializes process-wide allocator state eagerly (idempotent).
+    #[inline]
+    pub fn init(&self) {
+        // SAFETY: process initialization is idempotent and thread-safe.
+        unsafe { init::process_init::<P>() };
+    }
+
+    /// Donates `len` bytes at `start` to the allocator permanently.
+    ///
+    /// # Safety
+    /// `start..start + len` must satisfy [`Pal`] obligation 4 (exclusively
+    /// owned by the allocator for the rest of the process lifetime), and
+    /// `is_zero` must be true only if every byte is zero.
+    #[inline]
+    #[must_use]
+    pub unsafe fn add_region(&self, start: NonNull<u8>, len: usize, is_zero: bool) -> bool {
+        // SAFETY: forwarded from caller contract.
+        unsafe { region::add_region::<P>(start, len, is_zero) }
+    }
+
+    /// Allocates a block satisfying `layout`.
+    #[inline]
+    pub fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        allocate_in::<P>(None, layout, false)
+    }
+
+    /// Allocates a zero-initialized block satisfying `layout`.
+    #[inline]
+    pub fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        allocate_in::<P>(None, layout, true)
+    }
+
+    /// Deallocates a block previously returned by this allocator.
+    ///
+    /// # Safety
+    /// If `layout.size() > 0`, `ptr` must denote a live allocation returned by
+    /// this allocator with a layout compatible with `layout`, and must not be
+    /// used after this call.
+    #[inline]
+    pub unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() == 0 {
+            return;
+        }
+        // SAFETY: forwarded from caller contract.
+        unsafe { dealloc_raw::<P>(ptr.as_ptr(), layout) };
+    }
+
+    /// Grows an existing allocation to `new_layout` (`new_layout.size() >=
+    /// old_layout.size()`), preserving the first `old_layout.size()` bytes.
+    ///
+    /// # Safety
+    /// `ptr` and `old_layout` must describe a live allocation from this
+    /// allocator (or a zero-size layout), and `new_layout.size() >=
+    /// old_layout.size()`.
+    #[inline]
+    pub unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        debug_assert!(new_layout.size() >= old_layout.size());
+        unsafe { resize_in::<P>(None, ptr, old_layout, new_layout) }
+    }
+
+    /// Like [`grow`](Self::grow), zero-initializing bytes in
+    /// `old_layout.size()..returned.len()`.
+    ///
+    /// # Safety
+    /// Same safety contract as [`grow`](Self::grow).
+    #[inline]
+    pub unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        debug_assert!(new_layout.size() >= old_layout.size());
+        unsafe { grow_zeroed_in::<P>(None, ptr, old_layout, new_layout) }
+    }
+
+    /// Shrinks an existing allocation to `new_layout` (`new_layout.size() <=
+    /// old_layout.size()`), preserving the first `new_layout.size()` bytes.
+    ///
+    /// # Safety
+    /// `ptr` and `old_layout` must describe a live allocation from this
+    /// allocator, and `new_layout.size() <= old_layout.size()`.
+    #[inline]
+    pub unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        debug_assert!(new_layout.size() <= old_layout.size());
+        unsafe { resize_in::<P>(None, ptr, old_layout, new_layout) }
+    }
+
+    /// Lock-free, non-allocating fast-path allocation from the current thread's
+    /// already-populated small-page free list.
+    ///
+    /// # Safety
+    /// The caller must hold exclusive access to the calling thread/CPU's
+    /// allocator context — this call must not interrupt any in-progress
+    /// allocator operation on that same thread/context — and any returned
+    /// pointer must be freed via this allocator.
+    #[inline]
+    #[must_use]
+    pub unsafe fn try_alloc_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds exclusive access to the current thread context.
+        unsafe { alloc::try_alloc_local_fast::<P>(layout, false) }
+    }
+
+    /// Zero-initialized variant of [`try_alloc_atomic`](Self::try_alloc_atomic).
+    ///
+    /// # Safety
+    /// Same safety contract as [`try_alloc_atomic`](Self::try_alloc_atomic).
+    #[inline]
+    #[must_use]
+    pub unsafe fn try_alloc_zeroed_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds exclusive access to the current thread context.
+        unsafe { alloc::try_alloc_local_fast::<P>(layout, true) }
+    }
+
+    /// Lock-free, non-blocking free attempt that never takes an allocator lock
+    /// or calls the OS/platform memory layer.
+    ///
+    /// Returns `true` when `ptr` was freed immediately, or `false` if freeing
+    /// could block or require locking (the block is not freed and must still be
+    /// passed to [`deallocate`](Self::deallocate) later, though word 0 may have
+    /// been modified by an uncommitted foreign push attempt).
+    ///
+    /// # Safety
+    /// `ptr` must point to a live non-zero-sized allocation returned by this
+    /// allocator or a live [`Heap<P>`] that is not concurrently freed or
+    /// reallocated, and the caller must hold exclusive access to the calling
+    /// thread/CPU's allocator context.
+    #[inline]
+    #[must_use]
+    pub unsafe fn try_free_atomic(&self, ptr: NonNull<u8>) -> bool {
+        // SAFETY: caller upholds liveness of `ptr` and current-context exclusivity.
+        unsafe { free::try_free_atomic::<P>(ptr) }
+    }
+
+    /// Returns the usable byte capacity of a live non-zero-sized allocation.
+    ///
+    /// # Safety
+    /// `ptr` must point to a live non-zero-sized allocation returned by this
+    /// allocator or a [`Heap<P>`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn usable_size(&self, ptr: NonNull<u8>) -> usize {
+        // SAFETY: caller proves `ptr` is a live non-ZST allocation from this allocator.
+        unsafe { free::usable_size::<P>(ptr.as_ptr().cast()) }
+    }
+
+    /// Returns `true` if `ptr` maps to a registered allocator page slice
+    /// currently managed by this allocator.
+    #[inline]
+    #[must_use]
+    pub fn owns(&self, ptr: *const u8) -> bool {
+        // SAFETY: `check_owned` reads only the immortal atomic page map.
+        unsafe { heap::check_owned::<P>(ptr.cast()) }
+    }
+
+    /// Triggers garbage collection and memory reclamation for the current
+    /// thread (`force = true` performs eager purging of idle arena slices).
+    #[inline]
+    pub fn collect(&self, force: bool) {
+        // SAFETY: safe to invoke on any live thread.
+        unsafe { thread_heap::collect::<P>(force) };
+    }
+
+    /// Captures a point-in-time snapshot of process-wide allocator statistics.
+    #[inline]
+    pub fn stats(&self) -> Stats {
+        Stats::capture::<P>()
+    }
+}
+
+unsafe impl<P: Pal> GlobalAlloc for Allocator<P> {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: `GlobalAlloc::alloc` guarantees `layout.size() > 0`.
+        unsafe {
+            alloc_routed::<P, *mut core::ffi::c_void>(None, layout.size(), layout.align(), false)
+        }
+        .cast()
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: `GlobalAlloc::alloc_zeroed` guarantees `layout.size() > 0`.
+        unsafe {
+            alloc_routed::<P, *mut core::ffi::c_void>(None, layout.size(), layout.align(), true)
+        }
+        .cast()
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `GlobalAlloc::dealloc` guarantees `ptr` is live with `layout`.
+        unsafe { dealloc_raw::<P>(ptr, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let shrink = if new_size >= layout.size() {
+            ShrinkPolicy::KeepInPlace
+        } else {
+            ShrinkPolicy::MayShrink
+        };
+        // SAFETY: `GlobalAlloc::realloc` guarantees `ptr` is live with `layout`
+        // and `new_size > 0`.
+        unsafe {
+            realloc_in::<P>(
+                None,
+                ptr,
+                new_size,
+                layout.align(),
+                Zeroed::No,
+                shrink,
+                true,
+            )
+        }
+        .map_or(ptr::null_mut(), ReallocOutcome::as_ptr)
+    }
+}
+
+/// An isolated allocator heap bound to its creating thread (`!Send`, `!Sync`).
+#[must_use = "dropping a Heap immediately bulk-frees all allocations belonging to it"]
+pub struct Heap<P: Pal> {
+    ptr: HeapPtr,
+    _not_send_sync: PhantomData<*mut P>,
+}
+
+impl<P: Pal> fmt::Debug for Heap<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Heap").finish_non_exhaustive()
+    }
+}
+
+impl<P: Pal> Heap<P> {
+    /// Creates a new isolated heap owned by the calling thread.
+    #[inline]
+    pub fn new() -> Result<Self, AllocError> {
+        // SAFETY: `heap::create` initializes allocator state as needed.
+        let raw = unsafe { heap::create::<P>() };
+        let ptr = HeapPtr::new(raw).ok_or(AllocError)?;
+        Ok(Self {
+            ptr,
+            _not_send_sync: PhantomData,
+        })
+    }
+
+    #[inline(always)]
+    fn heap(&self) -> HeapRef<'_> {
+        // SAFETY: `self.ptr` is the initialized heap this handle owns.
+        unsafe { HeapRef::new_unchecked(self.ptr) }
+    }
+
+    /// Allocates a block satisfying `layout` from this heap.
+    #[inline]
+    pub fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        allocate_in::<P>(Some(self.heap()), layout, false)
+    }
+
+    /// Allocates a zero-initialized block satisfying `layout` from this heap.
+    #[inline]
+    pub fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        allocate_in::<P>(Some(self.heap()), layout, true)
+    }
+
+    /// Deallocates a block previously allocated from this heap.
+    ///
+    /// # Safety
+    /// If `layout.size() > 0`, `ptr` must denote a live allocation returned by
+    /// this heap with a layout compatible with `layout`.
+    #[inline]
+    pub unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() == 0 {
+            return;
+        }
+        // SAFETY: forwarded from caller contract.
+        unsafe { dealloc_raw::<P>(ptr.as_ptr(), layout) };
+    }
+
+    /// Grows an existing allocation from this heap to `new_layout`.
+    ///
+    /// # Safety
+    /// `ptr` and `old_layout` must describe a live allocation from this heap
+    /// (or a zero-size layout), and `new_layout.size() >= old_layout.size()`.
+    #[inline]
+    pub unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        debug_assert!(new_layout.size() >= old_layout.size());
+        unsafe { resize_in::<P>(Some(self.heap()), ptr, old_layout, new_layout) }
+    }
+
+    /// Like [`grow`](Self::grow), zero-initializing newly added bytes.
+    ///
+    /// # Safety
+    /// Same safety contract as [`grow`](Self::grow).
+    #[inline]
+    pub unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        debug_assert!(new_layout.size() >= old_layout.size());
+        unsafe { grow_zeroed_in::<P>(Some(self.heap()), ptr, old_layout, new_layout) }
+    }
+
+    /// Shrinks an existing allocation from this heap to `new_layout`.
+    ///
+    /// # Safety
+    /// `ptr` and `old_layout` must describe a live allocation from this heap,
+    /// and `new_layout.size() <= old_layout.size()`.
+    #[inline]
+    pub unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        debug_assert!(new_layout.size() <= old_layout.size());
+        unsafe { resize_in::<P>(Some(self.heap()), ptr, old_layout, new_layout) }
+    }
+
+    /// Returns `true` if `ptr` maps to a registered allocator page slice
+    /// currently owned by this heap.
+    #[inline]
+    #[must_use]
+    pub fn owns(&self, ptr: *const u8) -> bool {
+        self.heap().contains_ptr::<P>(ptr.cast())
+    }
+
+    /// Collects unused memory belonging to this heap.
+    #[inline]
+    pub fn collect(&self, force: bool) {
+        // SAFETY: the caller holds no internal token or page proof.
+        unsafe { self.heap().collect::<P>(force) };
+    }
+}
+
+impl<P: Pal> Drop for Heap<P> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` is owned exclusively by this `Heap` and destroyed once.
+        unsafe { heap::destroy::<P>(self.ptr.as_ptr()) };
+    }
+}
+
+/// Immutable snapshot of process-wide allocator statistics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[must_use]
+#[non_exhaustive]
+pub struct Stats {
+    /// Currently reserved virtual address bytes.
+    pub reserved_bytes: u64,
+    /// Peak reserved virtual address bytes.
+    pub peak_reserved_bytes: u64,
+    /// Currently committed backing bytes.
+    pub committed_bytes: u64,
+    /// Peak committed backing bytes.
+    pub peak_committed_bytes: u64,
+    /// Currently active allocator pages.
+    pub pages_active: u64,
+    /// Currently abandoned allocator pages awaiting reclaim.
+    pub pages_abandoned: u64,
+    /// Total arenas registered in the current process.
+    pub arena_count: u64,
+    /// Currently active thread heaps.
+    pub active_threads: u64,
+}
+
+impl Stats {
+    /// Captures a point-in-time snapshot of process-wide allocator statistics.
+    #[inline]
+    pub fn capture<P: Pal>() -> Self {
+        #[inline]
+        const fn clamp_u64(v: i64) -> u64 {
+            if v <= 0 { 0 } else { v as u64 }
+        }
+
+        let raw = stats::summary::<P>();
+        Self {
+            reserved_bytes: clamp_u64(raw.reserved_current),
+            peak_reserved_bytes: clamp_u64(raw.reserved_peak),
+            committed_bytes: clamp_u64(raw.committed_current),
+            peak_committed_bytes: clamp_u64(raw.committed_peak),
+            pages_active: clamp_u64(raw.pages_current),
+            pages_abandoned: clamp_u64(raw.pages_abandoned_current),
+            arena_count: clamp_u64(raw.arena_count_total),
+            active_threads: clamp_u64(raw.threads_current),
+        }
+    }
+}
+
+/// Process-wide runtime allocator configuration for platform `P`.
+pub struct Config<P: Pal>(PhantomData<fn() -> P>);
+
+impl<P: Pal> Clone for Config<P> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P: Pal> Copy for Config<P> {}
+
+impl<P: Pal> Default for Config<P> {
+    #[inline]
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<P: Pal> fmt::Debug for Config<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config").finish()
+    }
+}
+
+impl<P: Pal> Config<P> {
+    /// Delay in milliseconds before idle arena slices are purged/decommitted.
+    #[inline]
+    #[must_use]
+    pub fn purge_delay_ms() -> i64 {
+        options::purge_delay_ms::<P>()
+    }
+
+    /// Sets the purge delay in milliseconds (`0` = immediate, `< 0` = disabled).
+    #[inline]
+    pub fn set_purge_delay_ms(delay_ms: i64) {
+        options::OptionId::PurgeDelay.set::<P>(delay_ms);
+        arena::on_purge_delay_changed::<P>();
+    }
+
+    /// Whether newly reserved memory is eagerly committed.
+    #[inline]
+    #[must_use]
+    pub fn eager_commit() -> bool {
+        // SAFETY: process initialization is idempotent and thread-safe.
+        unsafe { init::process_init::<P>() };
+        arena::eager_commit_enabled::<P>()
+    }
+
+    /// Forces eager commit on or off, replacing the platform default.
+    #[inline]
+    pub fn set_eager_commit(enable: bool) {
+        options::OptionId::ArenaEagerCommit.set_enabled::<P>(enable);
+    }
+
+    /// Whether explicit huge / large OS pages are permitted.
+    #[inline]
+    #[must_use]
+    pub fn allow_large_os_pages() -> bool {
+        options::allow_large_os_pages::<P>()
+    }
+
+    /// Enables or disables explicit large OS pages.
+    #[inline]
+    pub fn set_allow_large_os_pages(enable: bool) {
+        options::OptionId::AllowLargeOsPages.set_enabled::<P>(enable);
+    }
+
+    /// Whether transparent huge pages (THP) may be requested on supporting OSes.
+    #[inline]
+    #[must_use]
+    pub fn allow_thp() -> bool {
+        options::thp_policy::<P>().is_enabled()
+    }
+
+    /// Enables or disables transparent huge pages.
+    #[inline]
+    pub fn set_allow_thp(enable: bool) {
+        options::OptionId::AllowThp.set_enabled::<P>(enable);
+        if enable {
+            arena::on_thp_enabled::<P>();
+        }
+    }
+
+    /// Whether allocator errors are printed to diagnostic output.
+    #[inline]
+    #[must_use]
+    pub fn show_errors() -> bool {
+        options::show_errors::<P>()
+    }
+
+    /// Enables or disables diagnostic error output.
+    #[inline]
+    pub fn set_show_errors(enable: bool) {
+        options::OptionId::ShowErrors.set_enabled::<P>(enable);
+    }
+
+    /// Whether allocator statistics are printed on process exit.
+    #[inline]
+    #[must_use]
+    pub fn show_stats_on_exit() -> bool {
+        options::show_stats::<P>()
+    }
+
+    /// Enables or disables process-exit statistics output.
+    #[inline]
+    pub fn set_show_stats_on_exit(enable: bool) {
+        options::OptionId::ShowStats.set_enabled::<P>(enable);
+    }
+
+    /// Pre-reserves `bytes` of OS arena memory up front.
+    #[inline]
+    pub fn reserve_os_memory(
+        bytes: usize,
+        commit: bool,
+        allow_large: bool,
+    ) -> Result<(), AllocError> {
+        arena::reserve_os_memory::<P>(bytes, commit, allow_large)
+    }
+}

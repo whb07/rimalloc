@@ -1,6 +1,6 @@
 #!/usr/bin/env bpftrace
 /*
- * Follow what rimalloc does inside running programs, through the probes in src/pal/probe.rs.
+ * Follow what rimalloc does inside running programs, through the probes in core/src/pal/probe.rs.
  *
  *     sudo bpftrace benchmarks/trace.bt FILE           every program that uses FILE, until Ctrl-C
  *     sudo bpftrace -p PID benchmarks/trace.bt FILE    one program that is running already

@@ -1,6 +1,8 @@
 //! Crate-private C/C++ interposition entrypoints (`interpose` and
 //! `cxx-overrides` features).
 
+#[cfg(feature = "bench-diagnostics")]
+pub(crate) mod bench_diagnostics;
 #[cfg(all(
     rimalloc_os_process,
     not(rimalloc_no_bootstrap),
@@ -29,9 +31,10 @@ mod posix;
 mod errno_alloc {
     use core::ffi::c_void;
 
-    use crate::allocator::alloc::AllocResult;
-    use crate::allocator::layout::AllocatedBlock;
-    use crate::pal::{ActivePal, Pal};
+    use crate::pal::ActivePal;
+    use rimalloc_core::__raw::alloc::AllocResult;
+    use rimalloc_core::__raw::layout::AllocatedBlock;
+    use rimalloc_core::Pal;
 
     /// Sets `errno = ENOMEM` and returns null on an allocation failure.
     /// Outlined cold so hot allocation exports never inline errno TLS lookups.
@@ -59,20 +62,20 @@ mod errno_alloc {
 
     #[inline(never)]
     unsafe fn malloc_generic_errno<P: Pal>(
-        theap: crate::allocator::thread_heap::ThreadHeapPtr,
+        theap: rimalloc_core::__raw::thread_heap::ThreadHeapPtr,
         padded: usize,
         zero: bool,
     ) -> *mut c_void {
         // SAFETY: forwarded from `AllocResult::malloc_generic`.
         ErrnoPtr::from_block(unsafe {
-            crate::allocator::page::malloc_generic_entry::<P>(Some(theap), padded, zero)
+            rimalloc_core::__raw::page::malloc_generic_entry::<P>(Some(theap), padded, zero)
         })
         .0
     }
 
     #[inline(never)]
     unsafe fn theap_alloc_errno<P: Pal>(
-        theap: crate::allocator::thread_heap::ThreadHeapPtr,
+        theap: rimalloc_core::__raw::thread_heap::ThreadHeapPtr,
         size: usize,
         zero: bool,
     ) -> *mut c_void {
@@ -93,7 +96,7 @@ mod errno_alloc {
 
         #[inline(always)]
         unsafe fn malloc_generic<P: Pal>(
-            theap: crate::allocator::thread_heap::ThreadHeapPtr,
+            theap: rimalloc_core::__raw::thread_heap::ThreadHeapPtr,
             padded: usize,
             zero: bool,
         ) -> Self {
@@ -103,7 +106,7 @@ mod errno_alloc {
 
         #[inline(always)]
         unsafe fn theap_alloc<P: Pal>(
-            theap: crate::allocator::thread_heap::ThreadHeapPtr,
+            theap: rimalloc_core::__raw::thread_heap::ThreadHeapPtr,
             size: usize,
             zero: bool,
         ) -> Self {
@@ -115,7 +118,10 @@ mod errno_alloc {
     #[inline(always)]
     pub(super) fn alloc_malloc_errno(size: usize) -> *mut c_void {
         // SAFETY: `alloc_with_usable` uses the calling thread's default heap.
-        unsafe { crate::allocator::alloc::alloc_with_usable::<ActivePal, ErrnoPtr>(size, false) }.0
+        unsafe {
+            rimalloc_core::__raw::alloc::alloc_with_usable::<ActivePal, ErrnoPtr>(size, false)
+        }
+        .0
     }
 
     #[cfg(any(
@@ -128,7 +134,7 @@ mod errno_alloc {
         #[cold]
         #[inline(never)]
         fn overflow(count: usize, size: usize) -> *mut c_void {
-            crate::allocator::alloc::report_calloc_mul_overflow::<ActivePal>(count, size);
+            rimalloc_core::__raw::alloc::report_calloc_mul_overflow::<ActivePal>(count, size);
             oom_null()
         }
 
@@ -140,7 +146,10 @@ mod errno_alloc {
             return overflow(count, size);
         };
         // SAFETY: `alloc_with_usable` uses the calling thread's default heap.
-        unsafe { crate::allocator::alloc::alloc_with_usable::<ActivePal, ErrnoPtr>(total, true) }.0
+        unsafe {
+            rimalloc_core::__raw::alloc::alloc_with_usable::<ActivePal, ErrnoPtr>(total, true)
+        }
+        .0
     }
 }
 
@@ -154,7 +163,7 @@ mod errno_alloc {
 #[cold]
 #[inline(never)]
 fn aligned_failure(alignment: usize) -> *mut core::ffi::c_void {
-    let err = if crate::allocator::scalar::Alignment::new(alignment).is_some() {
+    let err = if rimalloc_core::__raw::scalar::Alignment::new(alignment).is_some() {
         crate::pal::ENOMEM
     } else {
         crate::pal::EINVAL
@@ -179,8 +188,8 @@ pub(super) fn finish_aligned(
 #[cfg(all(test, rimalloc_os_process))]
 mod tests {
     use super::errno_alloc::{alloc_calloc_errno, alloc_malloc_errno, finish_alloc};
-    use crate::allocator::free::free;
     use crate::pal::ActivePal as P;
+    use rimalloc_core::__raw::free::free;
 
     #[test]
     fn errno_alloc_helpers_allocate_and_report_oom() {

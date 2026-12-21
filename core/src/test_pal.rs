@@ -1,0 +1,222 @@
+//! Pure-`std` test platform composed from shipped core parts (`ContextTls`,
+//! `ManualExit`, `SpinLock`) over `std::alloc::alloc_zeroed`.
+//!
+//! Used exclusively by `rimalloc-core`'s own `#[cfg(test)]` unit tests (zero
+//! `libc` dependency; runs identically on Linux, macOS, Windows, and Miri).
+
+use core::alloc::Layout;
+use core::cell::{Cell, RefCell};
+use core::ffi::CStr;
+use core::ptr::{self, NonNull};
+use std::boxed::Box;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+use std::vec::Vec;
+
+use crate::pal::contract::{
+    CommitOutcome, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError,
+    PageAccess, Pal, Services,
+};
+use crate::pal::parts::{
+    ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource, ThreadYield,
+};
+
+const PAGE_SIZE: usize = 4096;
+
+struct ThreadCtxGuard {
+    ctx: NonNull<ThreadContext>,
+}
+
+impl Drop for ThreadCtxGuard {
+    fn drop(&mut self) {
+        // `CURRENT_CTX` is a `const`-initialized `!needs_drop` TLS cell, so it
+        // remains valid while `thread_done` reads and clears thread slots.
+        unsafe { crate::allocator::init::thread_done::<TestPal>(ptr::null_mut()) };
+        CURRENT_CTX.with(|cell| cell.set(ptr::null_mut()));
+        // SAFETY: `self.ctx` was created by `Box::into_raw` below and is freed once.
+        unsafe { drop(Box::from_raw(self.ctx.as_ptr())) };
+    }
+}
+
+std::thread_local! {
+    static CURRENT_CTX: Cell<*mut ThreadContext> = const { Cell::new(ptr::null_mut()) };
+    static CTX_GUARD: RefCell<Option<ThreadCtxGuard>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct TestCtx;
+
+// SAFETY: allocates a fixed-address 64-byte-aligned `ThreadContext` per live
+// thread and tears down allocator state in `ThreadCtxGuard::drop` before
+// freeing the context.
+unsafe impl ThreadContextSource for TestCtx {
+    fn current() -> NonNull<ThreadContext> {
+        let ptr = CURRENT_CTX.with(Cell::get);
+        if let Some(nn) = NonNull::new(ptr) {
+            return nn;
+        }
+        let raw = Box::into_raw(Box::new(ThreadContext::new()));
+        // SAFETY: `Box::into_raw` is non-null.
+        let ctx = unsafe { NonNull::new_unchecked(raw) };
+        CURRENT_CTX.with(|cell| cell.set(raw));
+        let _ = CTX_GUARD.try_with(|slot| {
+            *slot.borrow_mut() = Some(ThreadCtxGuard { ctx });
+        });
+        ctx
+    }
+}
+
+pub(crate) struct StdYield;
+
+impl ThreadYield for StdYield {
+    #[inline]
+    fn yield_now() {
+        std::thread::yield_now();
+    }
+}
+
+static LIVE: Mutex<Vec<(usize, Layout)>> = Mutex::new(Vec::new());
+
+pub(crate) struct StdMemory;
+
+// SAFETY: `std::alloc::alloc_zeroed` allocations are exclusively owned,
+// page-aligned, zeroed, and tracked until `free` releases them.
+unsafe impl Memory for StdMemory {
+    const OS_ALLOC_AVAILABLE: bool = true;
+    const HAS_VIRTUAL_RESERVE: bool = false;
+    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const FOREIGN_POINTERS: bool = false;
+    const ADDRESS_BASE: bool = false;
+    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 64 * 1024 * 1024;
+    const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
+    // `thp_enable` and `thp_collapse` do nothing here: this runs the accounting
+    // that decides when to call them.
+    const TRANSPARENT_HUGE_PAGES: bool = true;
+
+    fn mem_config() -> MemConfig {
+        MemConfig::new(PAGE_SIZE, PAGE_SIZE, crate::allocator::config::MAX_VA_BITS)
+            .with_can_decommit(true)
+    }
+
+    unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+        let align = req.try_alignment.get().max(PAGE_SIZE);
+        let layout = Layout::from_size_align(req.size.get(), align).map_err(|_| OsError::ENOMEM)?;
+        // SAFETY: `req.size` is nonzero.
+        let ptr =
+            NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or(OsError::ENOMEM)?;
+        LIVE.lock().unwrap().push((ptr.as_ptr().addr(), layout));
+        Ok(OsAlloc {
+            ptr,
+            is_large: false,
+            is_zero: true,
+        })
+    }
+
+    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
+        let layout = {
+            let mut live = LIVE.lock().unwrap();
+            let index = live
+                .iter()
+                .position(|&(base, _)| base == addr.as_ptr().addr())
+                .expect("the allocator frees an allocation whole, from its base");
+            live.swap_remove(index).1
+        };
+        assert_eq!(
+            layout.size(),
+            size,
+            "the allocator frees an allocation whole"
+        );
+        // SAFETY: `addr` was returned by `alloc` for `layout` and removed from `LIVE`.
+        unsafe { std::alloc::dealloc(addr.as_ptr(), layout) };
+        Ok(())
+    }
+
+    unsafe fn commit(_start: NonNull<u8>, _size: usize) -> Result<CommitOutcome, OsError> {
+        Ok(CommitOutcome { is_zero: false })
+    }
+
+    unsafe fn decommit(_start: NonNull<u8>, _size: usize) -> Result<DecommitOutcome, OsError> {
+        Ok(DecommitOutcome {
+            needs_recommit: false,
+        })
+    }
+
+    unsafe fn reset(_start: NonNull<u8>, _size: usize) -> Result<(), OsError> {
+        Ok(())
+    }
+
+    unsafe fn protect(
+        _start: NonNull<u8>,
+        _size: usize,
+        _access: PageAccess,
+    ) -> Result<(), OsError> {
+        Ok(())
+    }
+}
+
+pub(crate) struct StdServices;
+
+// SAFETY: standard-library abort, monotonic clock, stderr, and env access
+// without allocating from `rimalloc-core` (tests use the system global allocator).
+unsafe impl Services for StdServices {
+    // Tests close and reopen the fork gate without forking.
+    const HAS_FORK: bool = true;
+
+    fn abort() -> ! {
+        std::process::abort()
+    }
+
+    fn clock_now_ms() -> Option<i64> {
+        static START: OnceLock<Instant> = OnceLock::new();
+        let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+        Some(elapsed.min(i64::MAX as u128) as i64)
+    }
+
+    fn random_buf(buf: &mut [u8]) -> bool {
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_usize(offset);
+            let bytes = hasher.finish().to_ne_bytes();
+            let take = (buf.len() - offset).min(bytes.len());
+            buf[offset..offset + take].copy_from_slice(&bytes[..take]);
+            offset += take;
+        }
+        true
+    }
+
+    fn write_stderr(msg: &[u8]) {
+        let _ = std::io::stderr().write_all(msg);
+    }
+
+    fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+        let Some((_, val)) = std::env::vars_os()
+            .find(|(key, _)| key.as_encoded_bytes().eq_ignore_ascii_case(name.to_bytes()))
+        else {
+            return Ok(None);
+        };
+        let bytes = val.as_encoded_bytes();
+        result
+            .get_mut(..bytes.len())
+            .ok_or(())?
+            .copy_from_slice(bytes);
+        Ok(Some(bytes.len()))
+    }
+}
+
+pub(crate) type TestThreads = ManualExit<TestCtx, StdYield>;
+
+pub(crate) struct TestPal;
+
+// SAFETY: composes shipped core parts (`ContextTls`, `ManualExit`, `SpinLock`)
+// with `StdMemory` and `StdServices` over the system allocator.
+unsafe impl Pal for TestPal {
+    type Tls = ContextTls<TestCtx>;
+    type Memory = StdMemory;
+    type Lock = SpinLock<TestThreads>;
+    type Threads = TestThreads;
+    type Services = StdServices;
+    const SIMD_ZERO: bool = false;
+}

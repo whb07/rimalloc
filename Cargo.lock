@@ -516,6 +516,7 @@ dependencies = [
  "libc",
  "loom",
  "rand",
+ "rimalloc-core",
  "static_assertions",
  "windows-sys",
 ]
@@ -525,6 +526,15 @@ name = "rimalloc-capi"
 version = "0.1.0"
 dependencies = [
  "rimalloc",
+]
+
+[[package]]
+name = "rimalloc-core"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "rand",
+ "static_assertions",
 ]
 
 [[package]]

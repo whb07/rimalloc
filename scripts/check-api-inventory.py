@@ -36,7 +36,8 @@ EXPECTED_EXPORTED_MACROS = {
     "set_platform",
 }
 
-ALLOWED_RUNTIME_DEPENDENCIES: set[str] = set()
+ALLOWED_RUNTIME_DEPENDENCIES = {"rimalloc-core"}
+ALLOWED_CORE_RUNTIME_DEPENDENCIES: set[str] = set()
 
 
 def require(condition: bool, message: str) -> None:
@@ -134,17 +135,32 @@ def expected_snapshot() -> str:
     return "\n".join(lines)
 
 
-def check_runtime_dependencies(cargo_toml: str) -> None:
+def check_runtime_dependencies(cargo_toml: str, core_cargo_toml: str) -> None:
     manifest = tomllib.loads(cargo_toml)
-    actual_deps = set(manifest.get("dependencies", {}))
+    deps = manifest.get("dependencies", {})
+    actual_deps = set(deps)
     require(
         actual_deps == ALLOWED_RUNTIME_DEPENDENCIES,
         "rimalloc runtime [dependencies] drifted: "
         f"actual={sorted(actual_deps)}, expected={sorted(ALLOWED_RUNTIME_DEPENDENCIES)}",
     )
+    core_dep = deps.get("rimalloc-core", {})
+    core_version = core_dep.get("version", "") if isinstance(core_dep, dict) else str(core_dep)
+    require(
+        core_version.startswith("="),
+        f"rimalloc must pin rimalloc-core with `=`, got {core_version!r}",
+    )
     require(
         "c-header-macros" not in cargo_toml,
         "Cargo.toml must not define legacy c-header-macros feature",
+    )
+
+    core_manifest = tomllib.loads(core_cargo_toml)
+    actual_core_deps = set(core_manifest.get("dependencies", {}))
+    require(
+        actual_core_deps == ALLOWED_CORE_RUNTIME_DEPENDENCIES,
+        "rimalloc-core must have zero runtime [dependencies]: "
+        f"actual={sorted(actual_core_deps)}",
     )
 
 
@@ -184,7 +200,8 @@ def main() -> int:
     require(not (ROOT / "src/ffi").exists(), "legacy src/ffi directory must not exist")
 
     cargo_toml = (ROOT / "Cargo.toml").read_text()
-    check_runtime_dependencies(cargo_toml)
+    core_cargo_toml = (ROOT / "core/Cargo.toml").read_text()
+    check_runtime_dependencies(cargo_toml, core_cargo_toml)
 
     require(SNAPSHOT.exists(), f"missing API snapshot {SNAPSHOT.relative_to(ROOT)}")
     require(

@@ -134,19 +134,6 @@ fn compile_static_shim(
     }
 }
 
-fn compile_track_shim(define: &str) {
-    let define_flag = format!("-D{define}");
-    compile_static_shim(
-        "track_shim",
-        "CC",
-        "cc",
-        "track shim",
-        "src/track_shim.c",
-        &["-fPIC", &define_flag],
-        false,
-    );
-}
-
 fn compile_cxx_new_shim(fast_new: bool) {
     let mut flags = vec!["-std=c++17", "-O3", "-fPIC"];
     if fast_new {
@@ -384,7 +371,6 @@ fn main() {
         && !asan;
 
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src/track_shim.c");
     println!("cargo:rerun-if-changed=src/macos_interpose.c");
     println!("cargo:rerun-if-changed=src/cxx_new_shim.cpp");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_C_ABI");
@@ -415,30 +401,13 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(rimalloc_export_cxx_aliases)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_pal, values(\"hooks\"))");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_os_process)");
-    println!("cargo:rustc-check-cfg=cfg(rimalloc_inspect)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_sanitizer_runtime)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno_get)");
-    println!("cargo:rustc-check-cfg=cfg(rimalloc_atomic_calls)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_no_bootstrap)");
-    println!("cargo:rustc-check-cfg=cfg(rimalloc_tso)");
-    println!("cargo:rustc-check-cfg=cfg(rimalloc_zero_asm)");
 
     if target_os == "none" && !hooks_backend {
         println!("cargo:rustc-cfg=rimalloc_pal=\"hooks\"");
-    }
-    // `rimalloc_tso`: every store has release ordering (x86's total store
-    // order), so a release store costs nothing over a plain one.
-    if matches!(target_arch.as_str(), "x86_64" | "x86") {
-        println!("cargo:rustc-cfg=rimalloc_tso");
-    }
-    // `rimalloc_atomic_calls`: an atomic read-modify-write is a call to a
-    // helper, not an instruction (aarch64 below v8.1, without LSE).
-    if target_arch == "aarch64" && !target_features.split(',').any(|feature| feature == "lse") {
-        println!("cargo:rustc-cfg=rimalloc_atomic_calls");
-    }
-    if zero_asm {
-        println!("cargo:rustc-cfg=rimalloc_zero_asm");
     }
     // `rimalloc_os_process`: the allocator runs in an ordinary OS process, so it has
     // process teardown, exit statistics and process information, and tests may
@@ -446,11 +415,6 @@ fn main() {
     // rejects a build where this disagrees with the flags the compiler was given.
     if !hooks && !miri {
         println!("cargo:rustc-cfg=rimalloc_os_process");
-    }
-    // `rimalloc_inspect`: carry the layout table with which `benchmarks/heapview.py` reads
-    // the allocator's state through `/proc`.
-    if !hooks && !miri && target_os == "linux" {
-        println!("cargo:rustc-cfg=rimalloc_inspect");
     }
 
     if export_cxx_aliases {
@@ -501,11 +465,5 @@ fn main() {
     // this one links the standard library, whichever crate asked for it.
     if feature_enabled("STD") {
         println!("cargo:std=1");
-    }
-
-    match (valgrind, asan) {
-        (true, _) => compile_track_shim("RIMALLOC_TRACK_VALGRIND=1"),
-        (false, true) => compile_track_shim("RIMALLOC_TRACK_ASAN=1"),
-        (false, false) => {}
     }
 }

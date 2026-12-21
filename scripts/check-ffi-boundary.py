@@ -12,11 +12,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 EXPORT_FILE_CLASSIFICATION = {
     "capi/src/lib.rs": "c-abi",
-    "src/allocator/bench_diagnostics/ffi.rs": "benchmark-diagnostics",
-    "src/pal/arch.rs": "runtime-boundary",
+    "core/src/pal/arch.rs": "runtime-boundary",
+    "core/src/pal/mod.rs": "runtime-boundary",
     "src/pal/backend/hooks.rs": "embedder-hooks",
-    "src/pal/mod.rs": "runtime-boundary",
     "src/pal/tls/elf.rs": "runtime-boundary",
+    "src/raw/bench_diagnostics.rs": "benchmark-diagnostics",
     "src/raw/cxx.rs": "malloc-cxx-override",
     "src/raw/libc_unix.rs": "malloc-cxx-override",
     "src/raw/macos_interpose.rs": "runtime-boundary",
@@ -76,9 +76,20 @@ def main() -> int:
     classified: dict[str, int] = {}
     occurrences: list[tuple[str, int, str, str]] = []
     reentry_offenders: list[str] = []
-    for path in sorted([*(ROOT / "src").rglob("*.rs"), *(ROOT / "capi/src").rglob("*.rs")]):
+    for path in sorted(
+        [
+            *(ROOT / "src").rglob("*.rs"),
+            *(ROOT / "core/src").rglob("*.rs"),
+            *(ROOT / "capi/src").rglob("*.rs"),
+        ]
+    ):
         rel = path.relative_to(ROOT).as_posix()
         text = path.read_text()
+        if rel.startswith("core/src/"):
+            require(
+                not EXPORT_PATTERNS[0].search(text),
+                f"rimalloc-core must contain zero #[no_mangle] symbols: {rel}",
+            )
         if not any(pattern.search(text) for pattern in EXPORT_PATTERNS):
             classification = None
         else:

@@ -171,9 +171,16 @@ def exported_cdylib_symbols(path: pathlib.Path, system: str) -> set[str]:
     raise SystemExit(f"unsupported host OS for symbol check: {system}")
 
 
-def check_rlib_no_unmangled_exports(system: str, extra_args: list[str], label: str) -> None:
-    run(["cargo", "build", "--lib", "--target-dir", str(TARGET_DIR), *extra_args])
-    rlib = TARGET_DIR / "debug" / "librimalloc.rlib"
+def check_rlib_no_unmangled_exports(
+    system: str,
+    extra_args: list[str],
+    label: str,
+    *,
+    pkg: str = "rimalloc",
+    rlib_name: str = "librimalloc.rlib",
+) -> None:
+    run(["cargo", "build", "-p", pkg, "--lib", "--target-dir", str(TARGET_DIR), *extra_args])
+    rlib = TARGET_DIR / "debug" / rlib_name
     assert rlib.is_file(), f"missing rlib: {rlib}"
 
     if system == "Darwin":
@@ -209,6 +216,20 @@ def check_rlib_no_unmangled_exports(system: str, extra_args: list[str], label: s
 
 
 def check_default_rlib(system: str) -> None:
+    check_rlib_no_unmangled_exports(
+        system,
+        ["--no-default-features"],
+        "core default",
+        pkg="rimalloc-core",
+        rlib_name="librimalloc_core.rlib",
+    )
+    check_rlib_no_unmangled_exports(
+        system,
+        ["--features", "secure,guarded"],
+        "core secure+guarded",
+        pkg="rimalloc-core",
+        rlib_name="librimalloc_core.rlib",
+    )
     check_rlib_no_unmangled_exports(system, ["--no-default-features"], "default")
     check_rlib_no_unmangled_exports(system, ["--features", "std,secure,guarded"], "std+secure+guarded")
 

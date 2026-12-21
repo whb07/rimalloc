@@ -13,7 +13,7 @@
     heapview.py --core FILE --check        look for damaged free lists; also with --pid
 
 Works on ordinary release builds: the library carries a table of its structure layouts
-(`src/allocator/inspect.rs`) and this reads the structures through /proc/PID/mem. The program
+(`core/src/allocator/inspect.rs`) and this reads the structures through /proc/PID/mem. The program
 is not slowed down, except that its mmap calls may have to wait for a sample, about 10 ms for every
 GB that is not in huge pages. It is only stopped with --freeze and --explain, and by --check to
 look again at pages that seem damaged.

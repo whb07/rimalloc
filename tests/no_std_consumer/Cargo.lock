@@ -5,6 +5,13 @@ version = 4
 [[package]]
 name = "rimalloc"
 version = "0.1.0"
+dependencies = [
+ "rimalloc-core",
+]
+
+[[package]]
+name = "rimalloc-core"
+version = "0.1.0"
 
 [[package]]
 name = "rimalloc_no_std_consumer"

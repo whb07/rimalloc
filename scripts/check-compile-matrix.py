@@ -76,9 +76,21 @@ def targets() -> list[str]:
     return sorted({target for target, _, _ in MATRIX})
 
 
-def cargo_check(target: str, features: tuple[str, ...]) -> tuple[bool, list[str]]:
+def cargo_check(
+    target: str, features: tuple[str, ...], *, pkg: str = "rimalloc"
+) -> tuple[bool, list[str]]:
     # `build`, not `check`: only code generation assembles the inline assembly.
-    command = ["cargo", "build", "--lib", "--quiet", "--message-format=json", "--target", target]
+    command = [
+        "cargo",
+        "build",
+        "-p",
+        pkg,
+        "--lib",
+        "--quiet",
+        "--message-format=json",
+        "--target",
+        target,
+    ]
     if features:
         command += ["--features", ",".join(features)]
     result = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -125,6 +137,33 @@ def main() -> int:
         print(f"{'ok  ' if verdict else 'FAIL'} {status:13} {label}{' -- ' + detail if detail else ''}")
         if not verdict:
             failures.append(label)
+
+    if failures:
+        print(f"compile matrix failed for {len(failures)} row(s)", file=sys.stderr)
+        return 1
+
+    # `rimalloc-core` compiles on every 64-bit little-endian target with 64-bit
+    # atomics (even OSes without a hosted backend, such as aarch64-apple-ios),
+    # and rejects 32-bit targets with a single compile_error!.
+    core_required = [*HOSTED_GATED, *HOSTED_PORTED, *FREESTANDING_GATED, "aarch64-apple-ios"]
+    core_rejected = [t for t in REJECTED_TARGETS if t != "aarch64-apple-ios"]
+    for target in core_required:
+        if only and target not in only:
+            continue
+        ok, errors = cargo_check(target, NO_FEATURES, pkg="rimalloc-core")
+        detail = "" if ok else f"{len(errors)} error(s): {errors[0]}"
+        print(f"{'ok  ' if ok else 'FAIL'} core-required {target}{' -- ' + detail if detail else ''}")
+        if not ok:
+            failures.append(f"rimalloc-core:{target}")
+    for target in core_rejected:
+        if only and target not in only:
+            continue
+        ok, errors = cargo_check(target, NO_FEATURES, pkg="rimalloc-core")
+        verdict = not ok and len(errors) == 1 and "rimalloc-core requires" in errors[0]
+        detail = "" if verdict else f"want exactly one compile_error!, got {len(errors)} error(s)"
+        print(f"{'ok  ' if verdict else 'FAIL'} core-rejected {target}{' -- ' + detail if detail else ''}")
+        if not verdict:
+            failures.append(f"rimalloc-core:{target}")
 
     if failures:
         print(f"compile matrix failed for {len(failures)} row(s)", file=sys.stderr)

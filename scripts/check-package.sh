@@ -3,41 +3,50 @@
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd_repo_root
 
-package_list="$(mktemp)"
-run cargo package --list --allow-dirty >"$package_list"
-cat "$package_list"
+check_package_list() {
+  local pkg="$1"
+  local package_list
+  package_list="$(mktemp)"
+  run cargo package -p "$pkg" --list --allow-dirty >"$package_list"
+  cat "$package_list"
 
-if grep -E '(^|/)__pycache__/|\.pyc$|\.pyo$' "$package_list" >/dev/null; then
-  echo "generated Python cache files must not be packaged" >&2
-  rm -f "$package_list"
-  exit 1
-fi
-
-if grep -E '^scripts/' "$package_list" >/dev/null; then
-  echo "repo-only scripts must not be packaged" >&2
-  rm -f "$package_list"
-  exit 1
-fi
-
-for required in Cargo.toml Cargo.lock build.rs README.md LICENSE; do
-  if ! grep -Fx "$required" "$package_list" >/dev/null; then
-    echo "required package input is missing: $required" >&2
+  if grep -E '(^|/)__pycache__/|\.pyc$|\.pyo$' "$package_list" >/dev/null; then
+    echo "generated Python cache files must not be packaged ($pkg)" >&2
     rm -f "$package_list"
     exit 1
   fi
-done
 
-rm -f "$package_list"
-run cargo package --allow-dirty
+  if grep -E '^scripts/' "$package_list" >/dev/null; then
+    echo "repo-only scripts must not be packaged ($pkg)" >&2
+    rm -f "$package_list"
+    exit 1
+  fi
+
+  for required in Cargo.toml build.rs; do
+    if ! grep -Fx "$required" "$package_list" >/dev/null; then
+      echo "required package input is missing ($pkg): $required" >&2
+      rm -f "$package_list"
+      exit 1
+    fi
+  done
+
+  rm -f "$package_list"
+}
+
+check_package_list rimalloc-core
+check_package_list rimalloc
+
+run cargo package -p rimalloc-core -p rimalloc --allow-dirty
 
 version="$(
   cargo metadata --no-deps --format-version 1 |
     python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rimalloc"))'
 )"
+core_crate_file="target/package/rimalloc-core-${version}.crate"
 crate_file="target/package/rimalloc-${version}.crate"
 
-if [[ ! -f "$crate_file" ]]; then
-  echo "expected package artifact $crate_file" >&2
+if [[ ! -f "$core_crate_file" || ! -f "$crate_file" ]]; then
+  echo "expected package artifacts $core_crate_file and $crate_file" >&2
   exit 1
 fi
 
@@ -45,7 +54,9 @@ consumer_dir="$(mktemp -d)"
 trap 'rm -rf "$consumer_dir"' EXIT
 
 mkdir -p "$consumer_dir/vendor"
+tar -xzf "$core_crate_file" -C "$consumer_dir/vendor"
 tar -xzf "$crate_file" -C "$consumer_dir/vendor"
+core_package_root="$consumer_dir/vendor/rimalloc-core-${version}"
 package_root="$consumer_dir/vendor/rimalloc-${version}"
 
 run_rust_consumer() {
@@ -63,6 +74,9 @@ edition = "2024"
 
 [dependencies]
 rimalloc = { path = "../vendor/rimalloc-${version}"${dependency} }
+
+[patch.crates-io]
+rimalloc-core = { path = "../vendor/rimalloc-core-${version}" }
 EOF
   printf '%s\n' "$source" >"$dir/src/main.rs"
   run cargo run --quiet --manifest-path "$dir/Cargo.toml"
@@ -83,6 +97,9 @@ edition = "2024"
 
 [dependencies]
 rimalloc = { path = "../vendor/rimalloc-${version}"${dependency} }
+
+[patch.crates-io]
+rimalloc-core = { path = "../vendor/rimalloc-core-${version}" }
 EOF
   printf '%s\n' "$source" >"$dir/src/lib.rs"
   run cargo check --quiet --manifest-path "$dir/Cargo.toml"
@@ -133,9 +150,15 @@ check_rust_library_consumer \
 
 run env RUSTDOCFLAGS="--cfg docsrs" cargo doc \
   --quiet \
-  --manifest-path "$package_root/Cargo.toml" \
-  --no-deps \
-  --features std
+  --manifest-path "$core_package_root/Cargo.toml" \
+  --no-deps
+
+# Check `rimalloc` docs offline via the consumer manifest that patches `rimalloc-core`.
+run env RUSTDOCFLAGS="--cfg docsrs" cargo doc \
+  --quiet \
+  --manifest-path "$consumer_dir/rimalloc_package_consumer_std/Cargo.toml" \
+  -p rimalloc \
+  --no-deps
 
 if [[ "$(uname -s)" == "Linux" ]]; then
   run python3 scripts/check-package-ffi-consumer.py

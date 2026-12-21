@@ -31,9 +31,9 @@ model_filter="allocator::block::concurrency_models"
 if [[ "${MIMALLOC_TEST_CONCURRENCY_MODEL_ZERO_MATCH:-0}" == "1" ]]; then
   model_filter="does::not::exist"
 fi
-run_models "concurrency model" "$model_filter" --
+run_models "concurrency model" "$model_filter" -- -p rimalloc-core
 
 # The real bitmap code, built on loom atomics (`--cfg loom`), in its own
 # target directory so the cfg never reuses the normal build.
 run_models "bitmap model" "internal::bitmap::loom_models" \
-  RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR=target/loom -- --features std
+  RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR=target/loom -- -p rimalloc-core

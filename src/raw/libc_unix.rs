@@ -19,10 +19,10 @@ mod c_fast_aliases {
     // operate directly on unencoded freelists and hardcoded struct offsets.
     // Fail at compile time if any configuration or layout assumption drifts.
     const _: () = {
-        use crate::allocator::config::{ENCODE_FREELIST, PADDING_ENABLED, STATS_ENABLED};
-        use crate::allocator::page::offsets as page;
-        use crate::allocator::thread_heap::ThreadHeap;
-        use crate::internal::DEBUG_MODE;
+        use rimalloc_core::__raw::config::{ENCODE_FREELIST, PADDING_ENABLED, STATS_ENABLED};
+        use rimalloc_core::__raw::internal::DEBUG_MODE;
+        use rimalloc_core::__raw::page::offsets as page;
+        use rimalloc_core::__raw::thread_heap::ThreadHeap;
         assert!(!DEBUG_MODE, "rimalloc_c_malloc_fast requires !DEBUG_MODE");
         assert!(
             !ENCODE_FREELIST,
@@ -50,11 +50,11 @@ mod c_fast_aliases {
 
     // Values the assembly (here and in `_Znwm`) spells as literals.
     const _: () = {
-        use crate::allocator::arena::ARENA_SLICE_SHIFT;
-        use crate::allocator::block::{Block, ThreadFreeWord};
-        use crate::allocator::config::{INTPTR_SIZE, PAGE_FLAG_MASK, SMALL_SIZE_MAX};
-        use crate::allocator::page_map::{PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot};
         use core::mem::size_of;
+        use rimalloc_core::__raw::arena::ARENA_SLICE_SHIFT;
+        use rimalloc_core::__raw::block::{Block, ThreadFreeWord};
+        use rimalloc_core::__raw::config::{INTPTR_SIZE, PAGE_FLAG_MASK, SMALL_SIZE_MAX};
+        use rimalloc_core::__raw::page_map::{PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot};
         // Page-map lookup in `free`: `shr 29`, `shr 16`, `and 0x1fff`, and
         // 8-byte top-level and submap entries.
         assert!(ARENA_SLICE_SHIFT == 16);
@@ -75,8 +75,8 @@ mod c_fast_aliases {
     #[cold]
     #[inline(never)]
     extern "C" fn calloc_overflow_slow() -> *mut c_void {
-        crate::allocator::options::error_message::<P>(
-            crate::allocator::scalar::DiagnosticError::Overflow,
+        rimalloc_core::__raw::options::error_message::<P>(
+            rimalloc_core::__raw::scalar::DiagnosticError::Overflow,
             format_args!("calloc allocation request overflow\n"),
         );
         crate::pal::set_errno(crate::pal::ENOMEM);
@@ -85,35 +85,35 @@ mod c_fast_aliases {
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn page_retire_c(page: *mut crate::allocator::page::Page) {
-        unsafe { crate::allocator::page::retire_page::<P>(page) };
+    unsafe extern "C" fn page_retire_c(page: *mut rimalloc_core::__raw::page::Page) {
+        unsafe { rimalloc_core::__raw::page::retire_page::<P>(page) };
     }
 
     #[cold]
     #[inline(never)]
     unsafe extern "C" fn try_collect_remote_free_list_c(
-        page: *mut crate::allocator::page::Page,
-        mt_free: *mut crate::allocator::block::Block,
+        page: *mut rimalloc_core::__raw::page::Page,
+        mt_free: *mut rimalloc_core::__raw::block::Block,
     ) {
-        unsafe { crate::allocator::free::try_collect_remote_free_list::<P>(page, mt_free) };
+        unsafe { rimalloc_core::__raw::free::try_collect_remote_free_list::<P>(page, mt_free) };
     }
 
     #[cold]
     #[inline(never)]
     unsafe extern "C" fn free_generic_local_c(
-        page: *mut crate::allocator::page::Page,
+        page: *mut rimalloc_core::__raw::page::Page,
         p: *mut c_void,
     ) {
-        unsafe { crate::allocator::free::free_generic_local::<P>(page, p) };
+        unsafe { rimalloc_core::__raw::free::free_generic_local::<P>(page, p) };
     }
 
     #[cold]
     #[inline(never)]
     unsafe extern "C" fn free_generic_remote_c(
-        page: *mut crate::allocator::page::Page,
+        page: *mut rimalloc_core::__raw::page::Page,
         p: *mut c_void,
     ) {
-        unsafe { crate::allocator::free::free_generic_remote::<P>(page, p) };
+        unsafe { rimalloc_core::__raw::free::free_generic_remote::<P>(page, p) };
     }
 
     /// The assembly's allocation miss target. It inlines the generic path's
@@ -121,13 +121,13 @@ mod c_fast_aliases {
     /// call layer even though `errno` must be set after it here.
     #[inline(never)]
     unsafe extern "C" fn malloc_generic_c_slow(
-        theap: *mut crate::allocator::thread_heap::ThreadHeap,
+        theap: *mut rimalloc_core::__raw::thread_heap::ThreadHeap,
         size: usize,
         zero: bool,
     ) -> *mut c_void {
         match unsafe {
-            crate::allocator::page::malloc_generic_entry::<P>(
-                crate::allocator::thread_heap::ThreadHeapPtr::new(theap),
+            rimalloc_core::__raw::page::malloc_generic_entry::<P>(
+                rimalloc_core::__raw::thread_heap::ThreadHeapPtr::new(theap),
                 size,
                 zero,
             )
@@ -298,7 +298,7 @@ mod c_fast_aliases {
         ".globl __libc_calloc",
         ".type __libc_calloc,@function",
         ".set __libc_calloc, calloc",
-        page_map = sym crate::allocator::page_map::PAGE_MAP,
+        page_map = sym rimalloc_core::__raw::page_map::PAGE_MAP,
         retire = sym page_retire_c,
         collect_mt = sym try_collect_remote_free_list_c,
         generic_local = sym free_generic_local_c,
@@ -330,13 +330,13 @@ mod unix_alloc {
     #[cold]
     #[inline(never)]
     pub(super) fn bootstrap_alloc_cold(
-        state: crate::allocator::init::InterposedAlloc,
+        state: rimalloc_core::__raw::init::InterposedAlloc,
         alloc: impl FnOnce() -> *mut c_void,
     ) -> Option<*mut c_void> {
         let p = alloc();
         if !p.is_null() {
             Some(p)
-        } else if state == crate::allocator::init::InterposedAlloc::BeforeAttach {
+        } else if state == rimalloc_core::__raw::init::InterposedAlloc::BeforeAttach {
             // The bootstrap table is full, which the loader's own few
             // allocations never do: the allocator can initialize by now.
             None
@@ -354,7 +354,7 @@ mod unix_alloc {
     #[cold]
     #[inline(never)]
     unsafe fn unix_malloc_bootstrap(
-        state: crate::allocator::init::InterposedAlloc,
+        state: rimalloc_core::__raw::init::InterposedAlloc,
         size: usize,
     ) -> *mut c_void {
         match bootstrap_alloc_cold(state, || unsafe { bootstrap::malloc(size) }) {
@@ -370,7 +370,7 @@ mod unix_alloc {
     pub(super) unsafe fn unix_malloc(size: usize) -> *mut c_void {
         #[cfg(not(rimalloc_no_bootstrap))]
         {
-            use crate::allocator::init::{InterposedAlloc, interposed_alloc};
+            use rimalloc_core::__raw::init::{InterposedAlloc, interposed_alloc};
             let state = interposed_alloc();
             if state != InterposedAlloc::Allocator {
                 return unsafe { unix_malloc_bootstrap(state, size) };
@@ -398,15 +398,15 @@ mod unix_alloc {
                 }
                 return newp;
             }
-            let newp = crate::allocator::alloc::realloc_with_usable::<crate::pal::ActivePal>(
+            let newp = rimalloc_core::__raw::alloc::realloc_with_usable::<crate::pal::ActivePal>(
                 p,
                 newsize,
-                crate::allocator::layout::Zeroed::No,
-                crate::allocator::layout::ShrinkPolicy::MayShrink,
+                rimalloc_core::__raw::layout::Zeroed::No,
+                rimalloc_core::__raw::layout::ShrinkPolicy::MayShrink,
             )
             .map_or(
                 core::ptr::null_mut(),
-                crate::allocator::layout::ReallocOutcome::as_c_void,
+                rimalloc_core::__raw::layout::ReallocOutcome::as_c_void,
             );
             finish_alloc(newp)
         }
@@ -423,7 +423,7 @@ mod unix_alloc {
             if bootstrap::any_live() {
                 return unix_free_bootstrap(p);
             }
-            crate::allocator::free::route_free_inline::<crate::pal::ActivePal>(p);
+            rimalloc_core::__raw::free::route_free_inline::<crate::pal::ActivePal>(p);
         }
     }
 
@@ -439,13 +439,13 @@ mod unix_alloc {
     #[inline(never)]
     unsafe fn unix_free_bootstrap(p: *mut c_void) {
         unsafe {
-            if crate::allocator::page_map::lookup_registered::<crate::pal::ActivePal, _>(p)
+            if rimalloc_core::__raw::page_map::lookup_registered::<crate::pal::ActivePal, _>(p)
                 .is_none()
                 && bootstrap::free(p)
             {
                 return;
             }
-            crate::allocator::free::free::<crate::pal::ActivePal>(p);
+            rimalloc_core::__raw::free::free::<crate::pal::ActivePal>(p);
         }
     }
 
@@ -489,7 +489,7 @@ mod libc_aliases {
         #[cold]
         #[inline(never)]
         unsafe fn unix_calloc_bootstrap(
-            state: crate::allocator::init::InterposedAlloc,
+            state: rimalloc_core::__raw::init::InterposedAlloc,
             count: usize,
             size: usize,
         ) -> *mut c_void {
@@ -504,7 +504,7 @@ mod libc_aliases {
         pub(super) unsafe fn unix_calloc(count: usize, size: usize) -> *mut c_void {
             #[cfg(not(rimalloc_no_bootstrap))]
             {
-                use crate::allocator::init::{InterposedAlloc, interposed_alloc};
+                use rimalloc_core::__raw::init::{InterposedAlloc, interposed_alloc};
                 let state = interposed_alloc();
                 if state != InterposedAlloc::Allocator {
                     return unsafe { unix_calloc_bootstrap(state, count, size) };
@@ -542,7 +542,7 @@ mod libc_aliases {
             if let Some(size) = crate::raw::bootstrap::usable_size(p) {
                 return size;
             }
-            crate::allocator::free::usable_size::<crate::pal::ActivePal>(p)
+            rimalloc_core::__raw::free::usable_size::<crate::pal::ActivePal>(p)
         }
     }
 
@@ -571,7 +571,7 @@ mod libc_aliases {
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "malloc_good_size")]
     pub unsafe extern "C" fn unix_malloc_good_size_export(size: usize) -> usize {
-        crate::allocator::page::bins::rounded_alloc_size::<crate::pal::ActivePal>(size)
+        rimalloc_core::__raw::page::bins::rounded_alloc_size::<crate::pal::ActivePal>(size)
     }
 
     /// # Safety
@@ -750,7 +750,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         unsafe {
-            crate::allocator::init::process_init::<crate::pal::ActivePal>();
+            rimalloc_core::__raw::init::process_init::<crate::pal::ActivePal>();
 
             let p = bootstrap::malloc(8);
             assert!(!p.is_null());

@@ -1,23 +1,28 @@
-//! Platform abstraction layer.
+//! Hosted platform backends implementing `rimalloc_core::Pal`.
 //!
-//! One backend module is chosen at compile time for the target; the rest of the
-//! crate talks to it only through the composed traits in [`contract`]. The
-//! allocator core sits above this module and never tests a target OS or
-//! architecture.
+//! One backend module is chosen at compile time for the target; the core
+//! allocator sits in `rimalloc-core` and dispatches statically to [`ActivePal`].
 
-pub(crate) mod contract;
-pub(crate) mod parts;
+pub(crate) use rimalloc_core as contract;
+#[cfg(any(
+    miri,
+    rimalloc_pal = "hooks",
+    target_os = "none",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+))]
+pub(crate) use rimalloc_core::parts;
 
 #[cfg(any(test, rimalloc_errno))]
 use core::ffi::c_int;
 
+#[cfg(all(rimalloc_os_process, any(windows, all(target_os = "linux", not(miri)))))]
+mod cpu_nodes;
+
 pub(crate) use backend::HostPal as ActivePal;
-#[cfg(rimalloc_os_process)]
-pub(crate) use contract::ProcessInfo;
-pub(crate) use contract::{
-    CommitMode, DecommitOutcome, LargePageRequest, LockWord, MemConfig, Memory, NumaNodeMask,
-    OsAllocRequest, OsError, PageAccess, Pal, RawLock, Services, ThreadSlot, Threads, Tls,
-};
+#[cfg(test)]
+pub(crate) use rimalloc_core::{Memory, Pal, ThreadSlot, Tls};
 
 /// Expands the items of the first arm whose predicate holds, like the unstable
 /// `core::cfg_select!`. Arms cannot overlap and the `_` arm catches the rest.
@@ -104,42 +109,10 @@ mod fmt_linux;
 #[path = "backend/windows.rs"]
 mod fmt_windows;
 
-mod arch;
-pub(crate) mod probe;
-
-#[cfg(all(debug_assertions, not(test)))]
-pub(crate) use arch::trap_abort;
 /// The native `x86_64` SysV zero kernel, for the Linux `calloc` assembly fast
 /// path in `src/raw/libc_unix.rs` (`rimalloc_c_malloc_fast` implies it).
 #[cfg(rimalloc_c_malloc_fast)]
-pub(crate) use arch::zero::memzero as memzero_asm;
-pub(crate) use arch::{memcpy_fast, memset_fast, memzero_fast, static_addr};
-
-/// Highest virtual address bits of a user-space pointer: x86-64 canonical
-/// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).
-pub(crate) const MAX_VABITS: usize = if cfg!(target_arch = "x86_64") { 47 } else { 48 };
-
-/// Defines a `static` with hidden visibility and a crate-private link name
-/// on ELF targets (Linux, FreeBSD) so `static_addr!` and the ELF TLS block
-/// bind directly to this image's copy without exporting a symbol. On other
-/// targets it expands to an ordinary Rust static.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-macro_rules! elf_hidden_static {
-    ($(#[$meta:meta])* $vis:vis static $name:ident: $ty:ty = $init:expr;) => {
-        $(#[$meta])*
-        #[unsafe(export_name = concat!("__rimalloc_", stringify!($name)))]
-        $vis static $name: $ty = $init;
-        core::arch::global_asm!(concat!(".hidden __rimalloc_", stringify!($name)));
-    };
-}
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-macro_rules! elf_hidden_static {
-    ($(#[$meta:meta])* $vis:vis static $name:ident: $ty:ty = $init:expr;) => {
-        $(#[$meta])*
-        $vis static $name: $ty = $init;
-    };
-}
-pub(crate) use elf_hidden_static;
+pub(crate) use rimalloc_core::__raw::arch::memzero_asm;
 
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use backend::{EINVAL, ENOMEM};
@@ -169,7 +142,7 @@ pub(crate) fn set_errno(err: c_int) {
 #[cfg(rimalloc_os_process)]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn process_attach() {
-    unsafe { crate::allocator::init::process_init::<ActivePal>() }
+    unsafe { rimalloc_core::__raw::init::process_init::<ActivePal>() }
 }
 
 /// # Safety
@@ -179,7 +152,7 @@ pub(crate) unsafe extern "C" fn process_attach() {
 #[cfg(rimalloc_os_process)]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn process_detach() {
-    unsafe { crate::allocator::init::process_done::<ActivePal>() }
+    unsafe { rimalloc_core::__raw::init::process_done::<ActivePal>() }
 }
 
 #[cfg(test)]

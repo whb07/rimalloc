@@ -9,7 +9,6 @@ use core::ffi::c_int;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
-use crate::allocator::arena::{ARENA_MIN_SIZE, ARENA_SLICE_ALIGN};
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, LockWord, MemConfig, OsAlloc, OsAllocRequest, OsError,
     PageAccess, RawLock as _,
@@ -18,6 +17,7 @@ use crate::pal::parts::{
     CONTEXT_EXIT_SLOT, ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource,
     ThreadYield,
 };
+use rimalloc_core::__raw::arena::{ARENA_MIN_SIZE, ARENA_SLICE_ALIGN};
 
 // The allocator reports its own errors with these numbers; there is no C
 // library `errno` to match.
@@ -428,7 +428,7 @@ pub mod api {
 
     /// The widest span [`Platform::VIRTUAL_ADDRESS_BITS`] may name on this
     /// architecture.
-    pub const MAX_VIRTUAL_ADDRESS_BITS: usize = crate::pal::MAX_VABITS;
+    pub const MAX_VIRTUAL_ADDRESS_BITS: usize = rimalloc_core::__raw::config::MAX_VA_BITS;
 
     /// Minimum supported value of [`Platform::MIN_ARENA_SIZE`] (2 MiB).
     pub const MIN_ARENA_SIZE_FLOOR: usize = 2 * 1024 * 1024;
@@ -683,7 +683,7 @@ pub mod api {
     pub fn init() {
         // SAFETY: process initialization runs once and is safe to request
         // from any thread.
-        unsafe { crate::allocator::init::process_init::<HostPal>() };
+        unsafe { rimalloc_core::__raw::init::process_init::<HostPal>() };
     }
 
     /// Attempts a lock-free, non-blocking allocation strictly from the calling
@@ -710,7 +710,7 @@ pub mod api {
     #[must_use]
     pub unsafe fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
         // SAFETY: caller upholds exclusive access to the calling context.
-        unsafe { crate::allocator::alloc::try_alloc_local_fast::<HostPal>(layout, false) }
+        unsafe { rimalloc_core::__raw::alloc::try_alloc_local_fast::<HostPal>(layout, false) }
     }
 
     /// Zero-initialized variant of [`try_alloc_atomic`].
@@ -722,7 +722,7 @@ pub mod api {
     #[must_use]
     pub unsafe fn try_alloc_zeroed_atomic(layout: Layout) -> Option<NonNull<u8>> {
         // SAFETY: caller upholds exclusive access to the calling context.
-        unsafe { crate::allocator::alloc::try_alloc_local_fast::<HostPal>(layout, true) }
+        unsafe { rimalloc_core::__raw::alloc::try_alloc_local_fast::<HostPal>(layout, true) }
     }
 
     /// Attempts a lock-free, non-blocking free of `ptr` without taking any
@@ -745,7 +745,7 @@ pub mod api {
     #[must_use]
     pub unsafe fn try_free_atomic(ptr: NonNull<u8>) -> bool {
         // SAFETY: caller upholds liveness of `ptr` and context exclusivity.
-        unsafe { crate::allocator::free::try_free_atomic::<HostPal>(ptr) }
+        unsafe { rimalloc_core::__raw::free::try_free_atomic::<HostPal>(ptr) }
     }
 
     /// Donates `len` bytes at `start` to the allocator, forever.
@@ -793,7 +793,7 @@ pub mod api {
         // Refuse a region that is too small before anything is put in it.
         let reserve = if fixed_region {
             // SAFETY: `init` set up the platform's memory configuration.
-            crate::allocator::page_map::reserve_bound::<HostPal>(end - begin)
+            rimalloc_core::__raw::page_map::reserve_bound::<HostPal>(end - begin)
         } else {
             0
         };
@@ -812,7 +812,7 @@ pub mod api {
         // SAFETY: the process is initialized, the caller owns the range, and
         // the lock keeps other threads from creating the page map.
         let mapped = unsafe {
-            crate::allocator::page_map::ensure_range::<HostPal>(start.as_ptr(), end - begin)
+            rimalloc_core::__raw::page_map::ensure_range::<HostPal>(start.as_ptr(), end - begin)
         };
         let arena_begin = carve_scope.map_or(begin, super::CarveScope::finish);
 
@@ -820,15 +820,15 @@ pub mod api {
         // tail too small to be an arena is left unused.
         mapped
             && aligned_arena_begin(arena_begin).is_some_and(|mut arena_begin| {
-                let max_arena = crate::allocator::arena::max_slice_count::<HostPal>()
-                    * crate::allocator::arena::ARENA_SLICE_SIZE;
+                let max_arena = rimalloc_core::__raw::arena::max_slice_count::<HostPal>()
+                    * rimalloc_core::__raw::arena::ARENA_SLICE_SIZE;
                 loop {
                     let len = (arena_end - arena_begin).min(max_arena);
                     // SAFETY: the caller donates this committed, exclusively owned
                     // range, which the page map now covers. It is pinned: the
                     // allocator never decommits or returns it.
                     if !unsafe {
-                        crate::allocator::arena::manage_os_memory::<HostPal>(
+                        rimalloc_core::__raw::arena::manage_os_memory::<HostPal>(
                             start.as_ptr().with_addr(arena_begin),
                             len,
                             is_zero,
@@ -856,10 +856,10 @@ pub mod api {
         let ctx = unsafe { HooksContext::current().as_ref() };
         let theap = ctx
             .word(CONTEXT_EXIT_SLOT)
-            .cast::<crate::allocator::thread_heap::ThreadHeap>();
+            .cast::<rimalloc_core::__raw::thread_heap::ThreadHeap>();
         if !theap.is_null() {
             // SAFETY: `theap` is the heap this thread armed, still live.
-            unsafe { crate::allocator::init::thread_done::<HostPal>(theap) };
+            unsafe { rimalloc_core::__raw::init::thread_done::<HostPal>(theap) };
         }
         ctx.clear();
     }

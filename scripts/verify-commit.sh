@@ -152,8 +152,14 @@ cross() { # the C ABI release build is the asm stage's
 
 release_features() {
   local features
+  for features in secure,guarded guarded; do
+    cargo test -q -p rimalloc-core --release --features "$features" --lib --tests --target-dir "$T/rel" || {
+      echo "FAIL core release $features"
+      return 1
+    }
+  done
   for features in std,secure,guarded std,guarded; do
-    cargo test -q --release --features "$features" --lib --tests --target-dir "$T/rel" || {
+    cargo test -q -p rimalloc --release --features "$features" --lib --tests --target-dir "$T/rel" || {
       echo "FAIL release $features"
       return 1
     }

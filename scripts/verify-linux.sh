@@ -72,8 +72,10 @@ docker run --rm --platform "linux/$arch" \
       echo "rc=$code"
       [[ $code == 0 ]] || { rc=1; tail -30 /tmp/step.log; }
     }
-    step cargo test --features std --lib --tests
-    step cargo test --release --features std,secure,guarded --lib --tests
+    step cargo test -p rimalloc-core --lib --tests
+    step cargo test -p rimalloc-core --release --features secure,guarded --lib --tests
+    step cargo test -p rimalloc --features std --lib --tests
+    step cargo test -p rimalloc --release --features std,secure,guarded --lib --tests
     step scripts/build-release-artifacts.py
     export RIMALLOC_REUSE_RELEASE_ARTIFACTS=1
     step scripts/check-release-dlopen.py

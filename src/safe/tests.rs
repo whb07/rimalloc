@@ -250,6 +250,82 @@ fn try_alloc_atomic_handles_zst_and_sub_align_layouts() {
 }
 
 #[test]
+fn try_free_atomic_frees_non_empty_local_and_fails_closed_on_last_block_or_abandoned() {
+    let alloc = Rimalloc;
+    let layout = Layout::from_size_align(64, 16).unwrap();
+
+    // Allocate two blocks from a fresh isolated heap so both land on the same
+    // local page with `used == 2`.
+    let heap = Heap::new().expect("heap");
+    let b1 = heap.allocate(layout).expect("b1").cast::<u8>();
+    let b2 = heap.allocate(layout).expect("b2").cast::<u8>();
+
+    // First atomic free: `used == 2 > 1` -> succeeds without emptying the page.
+    let first_ok = unsafe { alloc.try_free_atomic(b1) };
+    if cfg!(not(feature = "guarded")) {
+        assert!(first_ok, "non-empty local page should free atomically");
+    } else if !first_ok {
+        unsafe { heap.deallocate(b1, layout) };
+    }
+
+    // Second atomic free: `used == 1` -> must fail closed so the page is not retired.
+    assert!(
+        !unsafe { alloc.try_free_atomic(b2) },
+        "last block on a local page must not be freed atomically"
+    );
+    unsafe { heap.deallocate(b2, layout) };
+    drop(heap);
+
+    // Abandoned page: a block allocated on a worker thread that exits must
+    // cause `try_free_atomic` to return `false` (never claims an abandoned page).
+    let abandoned_addr = std::thread::spawn(move || {
+        let b = alloc.allocate(layout).expect("worker alloc");
+        b.as_ptr().cast::<u8>() as usize
+    })
+    .join()
+    .unwrap();
+    let abandoned_ptr = core::ptr::NonNull::new(abandoned_addr as *mut u8).unwrap();
+    assert!(
+        !unsafe { alloc.try_free_atomic(abandoned_ptr) },
+        "abandoned page must fail closed in try_free_atomic"
+    );
+    unsafe { alloc.deallocate(abandoned_ptr, layout) };
+
+    // Foreign owned page (live worker thread holds the page): succeeds via
+    // single-shot CAS in release without padding/tracking/guarded, or fails
+    // closed in debug/padded/tracked modes so deferred free cleans up safely.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let b = alloc.allocate(layout).expect("foreign owner alloc");
+        tx.send(b.as_ptr().cast::<u8>() as usize).unwrap();
+        let _ = done_rx.recv();
+    });
+    let foreign_ptr = core::ptr::NonNull::new(rx.recv().unwrap() as *mut u8).unwrap();
+    let foreign_ok = unsafe { alloc.try_free_atomic(foreign_ptr) };
+    if cfg!(all(
+        not(debug_assertions),
+        not(feature = "secure"),
+        not(feature = "guarded"),
+        not(feature = "track-valgrind"),
+        not(feature = "track-asan"),
+    )) {
+        assert!(
+            foreign_ok,
+            "owned foreign page should free via single-shot CAS in release"
+        );
+    } else {
+        assert!(
+            !foreign_ok,
+            "foreign atomic free must fail closed in debug/padded/guarded/tracked modes"
+        );
+        unsafe { alloc.deallocate(foreign_ptr, layout) };
+    }
+    let _ = done_tx.send(());
+    worker.join().unwrap();
+}
+
+#[test]
 fn grow_zeroed_clears_old_slack_and_preserves_prefix() {
     let alloc = Rimalloc;
     let l1 = Layout::from_size_align(20, 8).unwrap();

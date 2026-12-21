@@ -545,18 +545,6 @@ pub(crate) trait Services {
         _child: extern "C" fn(),
     ) {
     }
-
-    /// Masks local interrupts/preemption across short two-step atomic bitmap
-    /// handoffs where an interrupting handler on the same CPU could otherwise
-    /// spin-wait on the cleared bit. A no-op on hosted OSes.
-    #[inline(always)]
-    fn irq_enter() -> usize {
-        0
-    }
-
-    /// Restores the state returned by [`Services::irq_enter`].
-    #[inline(always)]
-    unsafe fn irq_exit(_state: usize) {}
 }
 
 /// The allocator's mutual-exclusion lock. Locks live in statics and inside

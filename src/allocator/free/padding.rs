@@ -132,6 +132,16 @@ impl LiveBlock<'_> {
         Ok(())
     }
 
+    /// Lock-free padding check returning `true` when padding checks are off or
+    /// the canary and fill bytes are intact, without emitting diagnostic output.
+    #[inline]
+    pub(super) fn verify_padding_ok(self) -> bool {
+        if !PADDING_ENABLED || !PADDING_CHECK {
+            return true;
+        }
+        self.verify_padding().is_ok()
+    }
+
     /// Report a corrupted canary or overwritten fill bytes in the block's
     /// padding, when padding checks are on.
     pub(super) fn check_padding(self) {

@@ -85,6 +85,28 @@ impl HeldPage<'_> {
         false
     }
 
+    /// Whether `block` appears on one of this page's free lists, without
+    /// emitting diagnostic output (for lock-free `try_free_atomic`).
+    fn is_probable_double_free(self, block: LiveBlock<'_>) -> bool {
+        if !ENCODE_FREELIST || (!SECURE_MODE && !DEBUG_MODE) {
+            return false;
+        }
+        let block = block.block();
+        // SAFETY: the block lies in a page's block area, so its first word is
+        // readable whether or not it is really still allocated.
+        if let Some(next) = unsafe { block.next(self.ptr()) } {
+            let next_raw = next.as_ptr();
+            if !next_raw.addr().is_multiple_of(INTPTR_SIZE)
+                || !self.area().is_some_and(|area| area.contains(next_raw))
+            {
+                return false;
+            }
+        }
+        self.free_list_contains(self.free().head(), block)
+            || self.free_list_contains(self.local_free().head(), block)
+            || self.free_list_contains(self.thread_free_head(), block)
+    }
+
     /// Whether `block`, which its owner says it is freeing, is in fact already
     /// free. Checked only when free lists are encoded: a block whose first word
     /// decodes to a pointer into this page is looked up in the page's lists.
@@ -154,6 +176,13 @@ impl LiveBlock<'_> {
         if !self.is_guarded() {
             self.check_padding();
         }
+        self.account_and_track_free_unchecked_padding();
+    }
+
+    /// Run free-stat accounting and sanitizer tracking on a block whose
+    /// padding has already been checked (or is guarded).
+    #[inline(always)]
+    fn account_and_track_free_unchecked_padding(self) {
         self.page().record_free_stat();
         if TRACK_ENABLED {
             let usable = self.usable_size().get();
@@ -167,6 +196,30 @@ impl LiveBlock<'_> {
     }
 }
 
+fn record_free_stat_sizes(bsize: UsableSize, page_block_size: crate::allocator::scalar::BlockSize) {
+    if !STATS_ENABLED {
+        return;
+    }
+
+    // SAFETY: the slot holds the calling thread's default thread heap or
+    // the empty sentinel, both readable; an initialized one is this
+    // thread's, and only this thread touches its statistics.
+    let theap = unsafe { default_theap() };
+    if !unsafe { theap.as_ref().is_initialized() } {
+        return;
+    }
+
+    // SAFETY: as above.
+    let stats = unsafe { theap.as_ref().stats() };
+    if bsize.get() <= LARGE_MAX_OBJ_SIZE {
+        stats.malloc_normal.decrease(bsize.get());
+        let bin = bin_from_usable(bsize);
+        stats.malloc_bins[bin.as_usize()].decrease(1);
+    } else {
+        stats.malloc_huge.decrease(page_block_size.get());
+    }
+}
+
 impl PageRef<'_> {
     /// Take one freed block of this page out of the calling thread's
     /// statistics.
@@ -174,26 +227,7 @@ impl PageRef<'_> {
         if !STATS_ENABLED {
             return;
         }
-
-        // SAFETY: the slot holds the calling thread's default thread heap or
-        // the empty sentinel, both readable; an initialized one is this
-        // thread's, and only this thread touches its statistics.
-        let theap = unsafe { default_theap() };
-        if !unsafe { theap.as_ref().is_initialized() } {
-            return;
-        }
-
-        // SAFETY: as above.
-        let stats = unsafe { theap.as_ref().stats() };
-        let bsize = self.usable_block_size();
-        if bsize.get() <= LARGE_MAX_OBJ_SIZE {
-            stats.malloc_normal.decrease(bsize.get());
-            let bin = bin_from_usable(bsize);
-            stats.malloc_bins[bin.as_usize()].decrease(1);
-        } else {
-            let page_block_size = self.block_size().get();
-            stats.malloc_huge.decrease(page_block_size);
-        }
+        record_free_stat_sizes(self.usable_block_size(), self.block_size());
     }
 }
 
@@ -667,6 +701,110 @@ impl ValidatedFree<'_> {
                 unsafe { abandoned_page.remote_free_page().free_block(block) };
             }
         }
+    }
+}
+
+/// Lock-free, non-blocking free attempt that never takes an allocator lock,
+/// never invokes platform memory callbacks, never retires a page, and never
+/// claims an abandoned page.
+///
+/// Succeeds (`true`) only for:
+/// - a `LocalFast` page whose `used > 1` (non-guarded, valid padding/no
+///   double-free), or
+/// - a foreign page whose `xthread_free` already has `OWNED_BIT == 1` via a
+///   single strong CAS (skipped when `DEBUG_MODE || PADDING_ENABLED ||
+///   TRACK_ENABLED` so a failed CAS never leaves partial accounting, tracking,
+///   or debug fill).
+///
+/// Returns `false` if the block could not be freed atomically; the caller must
+/// still pass `ptr` to [`free`] later, and word 0 of the block may have been
+/// modified by an uncommitted foreign push attempt.
+///
+/// # Safety
+/// `ptr` must point to a live non-ZST allocation returned by this allocator
+/// that is not concurrently freed or reallocated. The calling context must
+/// hold exclusive access to its own thread/CPU heap (no concurrent re-entry
+/// onto the same thread context).
+#[inline]
+pub(crate) unsafe fn try_free_atomic(ptr: core::ptr::NonNull<u8>) -> bool {
+    let p = ptr.as_ptr().cast::<c_void>();
+    // SAFETY: Acquire lookup tolerates any address with zero locks or OS calls.
+    let Some(page_ptr) = (unsafe { page_map::lookup_registered(p) }) else {
+        return false;
+    };
+    // SAFETY: caller proves `ptr` is a live allocation in `page_ptr`.
+    let page_ref = unsafe { page_ptr.as_live() };
+    // Never touch guarded pages (`unguard` calls `os::unprotect`).
+    if GUARDED_MODE && page_ref.has_interior_pointers() {
+        return false;
+    }
+    if !p.addr().is_multiple_of(INTPTR_SIZE) && !page_ref.has_interior_pointers() {
+        return false;
+    }
+    // SAFETY: `p` is non-null and lies in `page_ptr`.
+    let user = unsafe { UserPtr::new_unchecked(ptr.as_ptr()) };
+    let live_ptr = unsafe { LivePtr::new_unchecked(page_ptr, user) };
+    let block = if page_ref.has_interior_pointers() || SECURE_MODE {
+        live_ptr.block_start()
+    } else {
+        // SAFETY: `p` is the block start of a live allocation in `page_ptr`.
+        unsafe { page_ref.start().block_at(p.addr()) }
+    };
+    // SAFETY: `block` is a live block of `page_ref`; bail out if guarded.
+    if unsafe { block.is_guarded(user) } {
+        return false;
+    }
+
+    // SAFETY: `page_ptr` is live and `pal::thread_id()` returns the current context's ID.
+    let route = unsafe { page_ptr.snapshot_free_route(pal::thread_id()) };
+    match route {
+        FreeRouteSnapshot::LocalFast(local_page) => {
+            let held = local_page.held();
+            if held.used().get() <= 1 {
+                return false;
+            }
+            // SAFETY: `block` is a live non-guarded block of `held`.
+            let live = unsafe { LiveBlock::new_unchecked(held.live(), block, false) };
+            if !live.verify_padding_ok() || held.is_probable_double_free(live) {
+                return false;
+            }
+            live.account_and_track_free_unchecked_padding();
+            if !TRACK_ENABLED && DEBUG_MODE {
+                let block_size = held.block_size().get();
+                // SAFETY: the block belongs to this owner and is being freed.
+                unsafe {
+                    pal::memset_fast(block.as_ptr().cast::<u8>(), DEBUG_FREED_BYTE, block_size);
+                }
+            }
+            // SAFETY: `block` is a validated block of `local_page`, and
+            // `used > 1` guarantees pushing it cannot empty the page.
+            let (used, _local) =
+                unsafe { local_page.push_free_block(FreeBlock::new_unchecked(block)) };
+            alloc_debug_assert!(used.get() > 0);
+            true
+        }
+        FreeRouteSnapshot::ForeignPlain(foreign_page)
+        | FreeRouteSnapshot::ForeignSlow(foreign_page) => {
+            if DEBUG_MODE || PADDING_ENABLED || TRACK_ENABLED {
+                return false;
+            }
+            // Capture sizes before the CAS: once published, the owner may free the page.
+            let stat_sizes = if STATS_ENABLED {
+                Some((page_ref.usable_block_size(), page_ref.block_size()))
+            } else {
+                None
+            };
+            // SAFETY: `block` is a live block of `foreign_page`; single strong
+            // CAS only publishes when `OWNED_BIT == 1` (never claims).
+            let pushed = unsafe { foreign_page.try_push_remote_free_owned_once(block) };
+            if pushed && let Some((usable, block_size)) = stat_sizes {
+                record_free_stat_sizes(usable, block_size);
+            }
+            pushed
+        }
+        FreeRouteSnapshot::LocalSlow(_)
+        | FreeRouteSnapshot::Abandoned(_)
+        | FreeRouteSnapshot::AbandonedMapped(_) => false,
     }
 }
 

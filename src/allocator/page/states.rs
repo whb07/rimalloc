@@ -10,6 +10,7 @@ use crate::allocator::page::access::{HeldPage, PageRef};
 use crate::allocator::page::model::PagePtr;
 use crate::allocator::scalar::UsedBlockCount;
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
+use crate::internal::alloc_debug_assert;
 use core::marker::PhantomData;
 
 /// Common statically dispatched capability for page owners that can collect
@@ -687,6 +688,45 @@ impl ForeignPage {
         } else {
             published.leave_published();
             RemoteFreeTransition::Published
+        }
+    }
+
+    /// Attempt a single non-claiming push onto an already-owned foreign page's
+    /// atomic `xthread_free` stack (`OWNED_BIT == 1`). Returns `true` if
+    /// published, or `false` if the page is unowned/abandoned or the exchange
+    /// contended.
+    ///
+    /// On `false`, `block`'s first word may have been overwritten if the page
+    /// was initially observed owned and the strong CAS lost a race.
+    ///
+    /// # Safety
+    /// `self` must remain a live foreign page and `block` must belong to it
+    /// with exclusive write permission on its link word until CAS publication
+    /// succeeds.
+    #[inline]
+    pub(crate) unsafe fn try_push_remote_free_owned_once(self, block: BlockPtr) -> bool {
+        let page_ptr = self.page_ref();
+        let keys = page_ptr.keys();
+        let atomic_tf = unsafe { page_ptr.ptr().thread_free_cell() };
+        let expected = atomic_tf.load_relaxed();
+        if !expected.is_owned() {
+            return false;
+        }
+        #[cfg(rimalloc_model_trace)]
+        let (page_addr, block_index) = (
+            page_ptr.ptr().as_ptr().addr(),
+            crate::allocator::model_trace::block_index(page_ptr.ptr(), block.as_ptr().cast()),
+        );
+        unsafe { set_block_next_with_keys(page_ptr.ptr(), block, expected.head(), keys) };
+        // SAFETY: the page is live until this push publishes the block.
+        match unsafe { AtomicThreadFree::try_push_strong(atomic_tf, expected, block) } {
+            RemotePushResult::Published { previous, head } => {
+                alloc_debug_assert!(previous.is_owned());
+                head.leave_published();
+                model_event!(Push, page_addr, block_index, false);
+                true
+            }
+            RemotePushResult::Retry { .. } => false,
         }
     }
 }

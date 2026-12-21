@@ -4,10 +4,10 @@
 //! Boots at EL1 with zero OS, enables FP/SIMD and a minimal Stage-1 identity-
 //! mapped MMU (Normal Inner-Shareable WB-WA RAM so ARMv8 exclusive atomics
 //! `ldxr`/`stxr` are architecturally valid on real silicon), zeros `.bss`,
-//! donates a 4 MiB RAM region to `rimalloc`, uses real hardware `DAIF` IRQ
-//! masking in `Platform::lock_enter`/`lock_exit`, exercises `alloc::{Box, Vec,
+//! donates a 4 MiB RAM region to `rimalloc`, exercises `alloc::{Box, Vec,
 //! String, BTreeMap}`, over-aligned and large-object allocations, and lock-free
-//! `try_alloc_atomic`, then exits QEMU cleanly via ARM64 semihosting.
+//! `try_alloc_atomic` / `try_free_atomic`, then exits QEMU cleanly via ARM64
+//! semihosting.
 
 #![no_std]
 #![no_main]
@@ -22,7 +22,6 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rimalloc::{Rimalloc, Stats, hooks};
 
@@ -31,9 +30,6 @@ static GLOBAL: Rimalloc = Rimalloc;
 
 /// QEMU `virt` PL011 UART0 base address.
 const UART0_DR: *mut u8 = 0x0900_0000 as *mut u8;
-
-static LOCK_ENTERS: AtomicUsize = AtomicUsize::new(0);
-static LOCK_EXITS: AtomicUsize = AtomicUsize::new(0);
 
 fn uart_write(bytes: &[u8]) {
     for &b in bytes {
@@ -79,35 +75,19 @@ fn read_sctlr_el1() -> usize {
 
 struct VirtKernel;
 
-// SAFETY: single-core bare-metal kernel with one static ThreadContext; hardware
-// `DAIF` IRQ masking protects allocator locks; the donated 4 MiB heap lives
+// SAFETY: single-core bare-metal kernel with one static ThreadContext; no
+// interrupting handler calls the allocator; the donated 4 MiB heap lives
 // inside `[ADDRESS_BASE, ADDRESS_BASE + 2^VIRTUAL_ADDRESS_BITS)`.
 unsafe impl hooks::Platform for VirtKernel {
     fn thread_context() -> NonNull<hooks::ThreadContext> {
-        // SAFETY: this bare-metal kernel runs on one core with IRQs masked
-        // during allocator locks and no re-entrant IRQ handler allocations.
+        // SAFETY: this bare-metal kernel runs on one core with no re-entrant
+        // IRQ handler allocations.
         unsafe { hooks::SingleThreaded::thread_context() }
     }
 
     const MIN_ARENA_SIZE: usize = 2 << 20;
     const ADDRESS_BASE: usize = 0x4000_0000;
     const VIRTUAL_ADDRESS_BITS: usize = 25; // 32 MiB span covering 0x4000_0000..0x4200_0000
-
-    fn lock_enter() -> usize {
-        let saved = read_daif();
-        // SAFETY: masking IRQ (bit 1 of DAIFSet = #2) at EL1. Omit `nomem` so
-        // the compiler acts as a full memory barrier around IRQ masking.
-        unsafe { asm!("msr daifset, #2", options(nostack, preserves_flags)) };
-        LOCK_ENTERS.fetch_add(1, Ordering::Relaxed);
-        saved
-    }
-
-    unsafe fn lock_exit(state: usize) {
-        LOCK_EXITS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: restoring the exact DAIF value captured by `lock_enter`.
-        // Omit `nomem` so critical-section accesses cannot sink past unmasking.
-        unsafe { asm!("msr daif, {}", in(reg) state, options(nostack, preserves_flags)) };
-    }
 
     fn diagnostic(msg: &[u8]) {
         uart_write(b"[rimalloc] ");
@@ -242,14 +222,7 @@ extern "C" fn kmain() -> ! {
         hooks::add_region(NonNull::new_unchecked(heap_start), heap_len, false)
     };
     assert!(donated, "failed to donate 4 MiB kernel heap");
-
-    // Verify hardware DAIF lock hooks ran and restored IRQ state cleanly.
-    assert!(LOCK_ENTERS.load(Ordering::Relaxed) > 0);
-    assert_eq!(
-        LOCK_ENTERS.load(Ordering::Relaxed),
-        LOCK_EXITS.load(Ordering::Relaxed)
-    );
-    assert_eq!(read_daif() & (1 << 7), 0, "IRQ bit must be restored clear");
+    assert_eq!(read_daif() & (1 << 7), 0, "IRQ bit must remain unmasked");
 
     // 1. Box, Vec, String, and BTreeMap via #[global_allocator].
     let boxed = Box::new(0xDEAD_BEEF_CAFE_BABEu64);
@@ -294,31 +267,24 @@ extern "C" fn kmain() -> ! {
         .all(|&b| b == 0));
     unsafe { GLOBAL.dealloc(large_ptr, large_layout) };
 
-    // 3. Lock-free `try_alloc_atomic` / `try_alloc_zeroed_atomic`.
+    // 3. Lock-free `try_alloc_atomic` / `try_alloc_zeroed_atomic` / `try_free_atomic`.
     let small = Layout::from_size_align(64, 16).unwrap();
-    let warm = unsafe { GLOBAL.alloc(small) };
-    assert!(!warm.is_null());
-    unsafe { GLOBAL.dealloc(warm, small) };
+    let anchor = unsafe { GLOBAL.alloc(small) };
+    assert!(!anchor.is_null());
 
-    let enters_before = LOCK_ENTERS.load(Ordering::Relaxed);
     let atomic_p = unsafe { hooks::try_alloc_atomic(small) }.expect("try_alloc_atomic hit");
     assert_eq!(atomic_p.as_ptr() as usize % 16, 0);
     let atomic_z =
         unsafe { hooks::try_alloc_zeroed_atomic(small) }.expect("try_alloc_zeroed_atomic hit");
     let zbytes = unsafe { core::slice::from_raw_parts(atomic_z.as_ptr(), 64) };
     assert!(zbytes.iter().all(|&b| b == 0));
-    assert_eq!(
-        LOCK_ENTERS.load(Ordering::Relaxed),
-        enters_before,
-        "try_alloc_atomic must take zero locks"
-    );
-    unsafe {
-        GLOBAL.dealloc(atomic_p.as_ptr(), small);
-        GLOBAL.dealloc(atomic_z.as_ptr(), small);
-    }
+    assert!(unsafe { hooks::try_free_atomic(atomic_p) });
+    assert!(unsafe { hooks::try_free_atomic(atomic_z) });
+    // Final live block on the page fails closed so retirement stays off the atomic path.
+    assert!(!unsafe { hooks::try_free_atomic(NonNull::new_unchecked(anchor)) });
+    unsafe { GLOBAL.dealloc(anchor, small) };
 
-    // 4. `Stats::capture()` takes the subprocess heap-list lock under hardware
-    // `DAIF` save/restore: verify IRQs remain unmasked afterward.
+    // 4. `Stats::capture()` runs without masking interrupts.
     let snap = Stats::capture();
     assert!(snap.reserved_bytes > 0);
     assert!(snap.committed_bytes >= snap.reserved_bytes);
@@ -326,11 +292,6 @@ extern "C" fn kmain() -> ! {
     assert!(snap.pages_active >= 1);
     assert!(snap.active_threads >= 1);
 
-    // Final invariant check: all locks balanced and IRQs unmasked.
-    assert_eq!(
-        LOCK_ENTERS.load(Ordering::Relaxed),
-        LOCK_EXITS.load(Ordering::Relaxed)
-    );
     assert_eq!(read_daif() & (1 << 7), 0);
 
     uart_writeln("OK: rimalloc bare-metal aarch64 kernel test passed");

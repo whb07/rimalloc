@@ -1,6 +1,5 @@
 //! No operating system: the embedder supplies a per-thread context, thread
-//! exit notice, optional IRQ/preemption lock hooks, and memory, and gets the
-//! same allocator.
+//! exit notice, and memory, and gets the same allocator.
 
 #[path = "../tls/context.rs"]
 mod tls;
@@ -25,39 +24,25 @@ pub(crate) const ENOMEM: c_int = 12;
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) const EINVAL: c_int = 22;
 
-/// IRQ- and preemption-aware test-and-test-and-set spinlock for freestanding
-/// targets. Calls [`Platform::lock_enter`] before attempting acquisition and
-/// releases the saved state via [`Platform::lock_exit`] both when spinning on
-/// contention (so timer/scheduler IRQs are not starved) and on unlock.
+/// Test-and-test-and-set spinlock for freestanding targets.
+///
+/// Runs without masking interrupts; contexts that cannot yield back to an
+/// interrupted holder must use the lock-free `try_*_atomic` entry points.
 mod lock {
-    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU32, Ordering};
 
     use crate::pal::contract::RawLock;
 
+    #[repr(transparent)]
     #[derive(Debug)]
-    pub(crate) struct Lock {
-        locked: AtomicU32,
-        saved_state: AtomicUsize,
-    }
+    pub(crate) struct Lock(AtomicU32);
 
     impl Lock {
         #[inline]
         fn try_acquire(&self) -> bool {
-            let state = super::lock_enter();
-            if self
-                .locked
+            self.0
                 .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
-            {
-                self.saved_state.store(state, Ordering::Relaxed);
-                true
-            } else {
-                // Release IRQ/preemption mask before returning or spinning again
-                // so interrupts and the lock holder can make progress.
-                // SAFETY: `state` came directly from `lock_enter` above.
-                unsafe { super::lock_exit(state) };
-                false
-            }
         }
 
         #[inline]
@@ -77,21 +62,15 @@ mod lock {
         }
     }
 
-    // SAFETY: `locked == 1` grants exclusive ownership of the lock and its
-    // `saved_state` slot until `unlock` stores `0` with Release ordering.
+    // SAFETY: `self.0 == 1` grants exclusive ownership of the lock until
+    // `unlock` stores `0` with Release ordering.
     unsafe impl RawLock for Lock {
-        const INIT: Self = Self {
-            locked: AtomicU32::new(0),
-            saved_state: AtomicUsize::new(0),
-        };
+        const INIT: Self = Self(AtomicU32::new(0));
 
         #[inline]
         fn lock(&self) {
             loop {
-                // Read-only TTAS spin before masking IRQs or issuing an RMW CAS
-                // so contended waiters do not bounce the lock cache line or
-                // repeatedly toggle local interrupts.
-                while self.locked.load(Ordering::Relaxed) != 0 {
+                while self.0.load(Ordering::Relaxed) != 0 {
                     super::relax();
                 }
                 if self.try_acquire() {
@@ -102,16 +81,12 @@ mod lock {
 
         #[inline]
         fn try_lock(&self) -> bool {
-            self.locked.load(Ordering::Relaxed) == 0 && self.try_acquire()
+            self.0.load(Ordering::Relaxed) == 0 && self.try_acquire()
         }
 
         #[inline]
         unsafe fn unlock(&self) {
-            let state = self.saved_state.load(Ordering::Relaxed);
-            self.locked.store(0, Ordering::Release);
-            // SAFETY: `state` was saved by the matching `lock_enter` on this
-            // CPU/thread when the lock was acquired.
-            unsafe { super::lock_exit(state) };
+            self.0.store(0, Ordering::Release);
         }
     }
 }
@@ -139,8 +114,6 @@ mod platform {
             ptr: NonNull<u8>,
             size: usize,
         ) -> Option<bool>;
-        pub(in crate::pal) fn __rimalloc_hooks_v1_lock_enter() -> usize;
-        pub(in crate::pal) fn __rimalloc_hooks_v1_lock_exit(state: usize);
         pub(in crate::pal) fn __rimalloc_hooks_v1_relax();
         pub(in crate::pal) fn __rimalloc_hooks_v1_clock_ms() -> Option<u64>;
         pub(in crate::pal) fn __rimalloc_hooks_v1_entropy(buf: &mut [u8]) -> bool;
@@ -153,24 +126,6 @@ mod platform {
 fn config() -> &'static api::PlatformConfig {
     // SAFETY: `set_platform!` defines this immutable static.
     unsafe { &platform::__rimalloc_hooks_v1_config }
-}
-
-/// Enters an allocator lock critical section (e.g., save and mask local IRQs).
-#[inline(always)]
-fn lock_enter() -> usize {
-    // SAFETY: `set_platform!` defines this symbol from `Platform::lock_enter`.
-    let state = unsafe { platform::__rimalloc_hooks_v1_lock_enter() };
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
-    state
-}
-
-/// Exits an allocator lock critical section with the token from `lock_enter`.
-#[inline(always)]
-unsafe fn lock_exit(state: usize) {
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
-    // SAFETY: `set_platform!` defines this symbol from `Platform::lock_exit`;
-    // the caller supplies the exact token returned by `lock_enter`.
-    unsafe { platform::__rimalloc_hooks_v1_lock_exit(state) };
 }
 
 /// What a spinlock waiter does between attempts.
@@ -216,9 +171,7 @@ static OS_ALLOC_LOCK: Lock = Lock::INIT;
 
 /// True if the embedder implements `Platform::os_alloc`. Found by asking it
 /// for one page, once; without a page allocator the allocator serves only
-/// from donated regions. Guarded by `OS_ALLOC_LOCK` (`lock_enter`/`lock_exit`)
-/// so an interrupt on the same CPU can never preempt the one-time probe and
-/// spin-deadlock.
+/// from donated regions.
 fn has_os_alloc() -> bool {
     match OsAllocProbe::load(Ordering::Acquire) {
         OsAllocProbe::Present => return true,
@@ -474,17 +427,6 @@ impl contract::Services for Os {
         unsafe { platform::__rimalloc_hooks_v1_clock_ms() }.map(|ms| ms.min(i64::MAX as u64) as i64)
     }
 
-    #[inline(always)]
-    fn irq_enter() -> usize {
-        lock_enter()
-    }
-
-    #[inline(always)]
-    unsafe fn irq_exit(state: usize) {
-        // SAFETY: forwarded from `Services::irq_exit` contract.
-        unsafe { lock_exit(state) };
-    }
-
     fn random_buf(buf: &mut [u8]) -> bool {
         if buf.is_empty() {
             return true;
@@ -556,13 +498,12 @@ pub mod api {
     ///    ownership, which is memory-unsafe, not just a leak.
     /// 4. The allocator is not re-entrant on the same [`ThreadContext`]: no
     ///    allocator operation (`allocate`, `deallocate`, `grow`, `shrink`,
-    ///    `collect`, or `try_alloc_atomic`) may interrupt another in-progress
-    ///    allocator call on that **same** [`ThreadContext`]. If interrupt
-    ///    handlers invoke the allocator, give IRQ context its own dedicated
-    ///    per-CPU [`ThreadContext`] (distinct from interrupted task contexts)
-    ///    and override [`lock_enter`](Platform::lock_enter) and
-    ///    [`lock_exit`](Platform::lock_exit) to mask local interrupts across
-    ///    internal allocator locks and bitmap claim windows.
+    ///    `collect`, `try_alloc_atomic`, or `try_free_atomic`) may interrupt
+    ///    another in-progress allocator call on that **same** [`ThreadContext`].
+    ///    A context that can interrupt a task and cannot yield back to it
+    ///    (hard IRQ, softirq, NMI) may call only [`try_alloc_atomic`],
+    ///    [`try_alloc_zeroed_atomic`], and [`try_free_atomic`], on a dedicated
+    ///    [`ThreadContext`] that no interrupted call is using.
     /// 5. Every range returned by [`os_alloc`](Platform::os_alloc) or passed
     ///    to [`add_region`] is committed, writable, owned exclusively by the
     ///    allocator until it is passed to [`os_free`](Platform::os_free) (or,
@@ -668,33 +609,8 @@ pub mod api {
         /// map.
         const VIRTUAL_ADDRESS_BITS: usize = MAX_VIRTUAL_ADDRESS_BITS;
 
-        /// Called immediately before acquiring an internal allocator spinlock
-        /// or entering a short IRQ-critical bitmap handoff. Kernels override
-        /// this to save and mask local interrupts/preemption (e.g., saving
-        /// `DAIF` on AArch64 or `RFLAGS` on x86-64 and disabling IRQs) and
-        /// return the saved state token. Inline assembly masking interrupts
-        /// should not omit memory ordering (`options(nomem)`), though `rimalloc`
-        /// also brackets calls with compiler fences defensively.
-        fn lock_enter() -> usize {
-            0
-        }
-
-        /// Restores the interrupt/preemption state returned by the matching
-        /// [`lock_enter`](Platform::lock_enter) after releasing an allocator
-        /// spinlock or IRQ-critical guard (always in LIFO order when nested).
-        ///
-        /// # Safety
-        ///
-        /// Called only by the allocator on the same CPU/thread with the exact
-        /// token returned by [`lock_enter`](Platform::lock_enter).
-        unsafe fn lock_exit(_state: usize) {}
-
         /// Called by a thread waiting for an allocator lock; see obligation
         /// 7.
-        ///
-        /// The contended lock's own [`lock_enter`](Platform::lock_enter) guard
-        /// is always released before calling `relax()`, though an outer lock's
-        /// `lock_enter` mask may still be active during nested-lock contention.
         fn relax() {
             core::hint::spin_loop();
         }
@@ -855,6 +771,29 @@ pub mod api {
         unsafe { crate::allocator::alloc::try_alloc_local_fast(layout, true) }
     }
 
+    /// Attempts a lock-free, non-blocking free of `ptr` without taking any
+    /// allocator lock or calling platform memory hooks.
+    ///
+    /// Returns `true` if the block was freed immediately. Returns `false` if
+    /// freeing would empty or retire a local page, require claiming an
+    /// abandoned page, touch a guarded or full-queue page, or contended on a
+    /// foreign page push; on `false`, the block is **not** freed and the caller
+    /// must still release `ptr` through a normal deallocation later, though
+    /// its first word may have been modified by an uncommitted foreign push.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to a live non-ZST allocation returned by this
+    /// allocator that is not concurrently freed or reallocated. The caller
+    /// must hold exclusive access to its [`ThreadContext`] (no concurrent
+    /// re-entry onto the same context).
+    #[inline]
+    #[must_use]
+    pub unsafe fn try_free_atomic(ptr: NonNull<u8>) -> bool {
+        // SAFETY: caller upholds liveness of `ptr` and context exclusivity.
+        unsafe { crate::allocator::free::try_free_atomic(ptr) }
+    }
+
     /// Donates `len` bytes at `start` to the allocator, forever.
     ///
     /// Returns false, leaving the region untouched, if it is outside the
@@ -889,8 +828,7 @@ pub mod api {
 
         let min_arena = config().min_arena_size;
         // Probe `os_alloc` mode before acquiring `REGION_LOCK` so probing never
-        // invokes `Platform::os_alloc` or spins in `relax()` while holding the
-        // region lock and its IRQ mask.
+        // invokes `Platform::os_alloc` while holding the region lock.
         let fixed_region = !has_os_alloc();
         let _guard = REGION_LOCK.guard();
         let arena_end = end & !(ARENA_SLICE_ALIGN - 1);
@@ -1025,18 +963,6 @@ macro_rules! set_platform {
                 // SAFETY: only the allocator calls this symbol on a previously
                 // decommitted sub-range.
                 unsafe { <$platform as $crate::hooks::Platform>::os_commit(ptr, size) }
-            }
-
-            #[unsafe(no_mangle)]
-            fn __rimalloc_hooks_v1_lock_enter() -> ::core::primitive::usize {
-                <$platform as $crate::hooks::Platform>::lock_enter()
-            }
-
-            #[unsafe(no_mangle)]
-            fn __rimalloc_hooks_v1_lock_exit(state: ::core::primitive::usize) {
-                // SAFETY: only the allocator calls this symbol with the token
-                // returned by the matching `lock_enter`.
-                unsafe { <$platform as $crate::hooks::Platform>::lock_exit(state) }
             }
 
             #[unsafe(no_mangle)]

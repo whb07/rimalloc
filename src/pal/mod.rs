@@ -146,27 +146,6 @@ pub(crate) use backend::Lock;
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use backend::{EINVAL, ENOMEM};
 
-/// RAII guard for short local IRQ-critical bitmap handoffs; a no-op on every
-/// hosted OS backend.
-///
-/// `!Send + !Sync` so a guard cannot be dropped on a different thread/CPU.
-pub(crate) struct IrqGuard(usize, core::marker::PhantomData<*const ()>);
-
-impl IrqGuard {
-    #[inline(always)]
-    pub(crate) fn enter() -> Self {
-        Self(<Os as Services>::irq_enter(), core::marker::PhantomData)
-    }
-}
-
-impl Drop for IrqGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was returned by `irq_enter` on this thread/CPU.
-        unsafe { <Os as Services>::irq_exit(self.0) };
-    }
-}
-
 /// See [`Tls::INIT_AS_NULL`].
 pub(crate) const TLS_INIT_AS_NULL: bool = <backend::Tls as Tls>::INIT_AS_NULL;
 /// See [`Tls::LAZY_COLD_SLOTS`].

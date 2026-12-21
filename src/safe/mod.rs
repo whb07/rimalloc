@@ -417,6 +417,30 @@ impl Rimalloc {
         unsafe { alloc::try_alloc_local_fast(layout, true) }
     }
 
+    /// Lock-free, non-blocking free attempt that never takes an allocator lock
+    /// or calls the OS/platform memory layer.
+    ///
+    /// Returns `true` when `ptr` was freed immediately (either onto a non-empty
+    /// local page that will not retire, or via a single non-claiming CAS onto
+    /// an already-owned foreign page). Returns `false` otherwise; on `false`,
+    /// the block is **not** freed and the caller must still pass `ptr` to
+    /// [`deallocate`](Self::deallocate) later, though its first word may have
+    /// been modified by an uncommitted foreign push attempt.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to a live non-zero-sized allocation returned by
+    /// [`Rimalloc`] or a live [`Heap`] that is not concurrently freed or
+    /// reallocated. The caller must hold exclusive access to the calling
+    /// thread/CPU's allocator context — this call must not interrupt any
+    /// in-progress allocator operation on that same thread/context.
+    #[inline]
+    #[must_use]
+    pub unsafe fn try_free_atomic(&self, ptr: NonNull<u8>) -> bool {
+        // SAFETY: caller upholds liveness of `ptr` and current-context exclusivity.
+        unsafe { free::try_free_atomic(ptr) }
+    }
+
     /// Returns the usable byte capacity of a live non-zero-sized allocation
     /// returned by this allocator or a live [`Heap`].
     ///

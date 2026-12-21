@@ -267,6 +267,36 @@ impl AtomicThreadFree {
         }
     }
 
+    /// Single-shot strong compare-exchange variant of [`Self::try_push`] used
+    /// by lock-free `try_free_atomic` so LL/SC targets do not fail spuriously.
+    ///
+    /// # Safety
+    /// `this` must point to a live thread-free word until the exchange
+    /// succeeds.
+    #[inline(always)]
+    pub(crate) unsafe fn try_push_strong(
+        this: *const Self,
+        expected: ThreadFreeWord,
+        block: BlockPtr,
+    ) -> RemotePushResult {
+        let new_tf = ThreadFreeWord::from_parts(Some(block), ThreadFreeOwner::Owned);
+        // SAFETY: the word is live until the exchange succeeds.
+        match unsafe { &(*this).0 }.compare_exchange(
+            expected.raw(),
+            new_tf.raw(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => RemotePushResult::Published {
+                previous: expected,
+                head: PublishedRemoteHead(block),
+            },
+            Err(observed) => RemotePushResult::Retry {
+                observed: ThreadFreeWord::from_raw(observed),
+            },
+        }
+    }
+
     /// Clear the owned bit if `expected` still matches the live thread-free
     /// word, preserving the expected remote-list head (`Site.unown`: `Release`
     /// publishes the owner's plain page-field mutations to the next thread that

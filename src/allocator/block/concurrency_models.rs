@@ -1634,3 +1634,128 @@ fn thp_threshold_crossing_fences_only_on_crossing_and_never_misses_arm() {
         );
     });
 }
+
+/// Models `ForeignPage::try_push_remote_free_owned_once`: a single-shot strong
+/// CAS that publishes only when `OWNED_BIT` is already set, never claiming an
+/// unowned abandoned page.
+fn try_push_owned_once_word(cell: &LoomAtomicUsize, next: &LoomAtomicUsize, head: usize) -> bool {
+    let expected = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Relaxed));
+    if !expected.is_owned() {
+        return false;
+    }
+    next.store(head_bits(expected.raw_addr()), LoomOrdering::Relaxed);
+    let new = ThreadFreeWord::from_raw_addr(head | ThreadFreeWord::OWNED_BIT);
+    cell.compare_exchange(
+        expected.raw_addr(),
+        new.raw_addr(),
+        LoomOrdering::AcqRel,
+        LoomOrdering::Relaxed,
+    )
+    .is_ok()
+}
+
+/// Covers `try_free_atomic`'s foreign single-shot owned-only CAS racing an
+/// abandoning owner (`release_ownership_word`) and a concurrent claimer
+/// (`claim_word`):
+/// - `try_free_atomic` never flips `OWNED_BIT` from 0 to 1 (never claims).
+/// - If `try_free_atomic` returns `true`, the block is visible to the owner or
+///   winning claimer and never lost.
+/// - If `try_free_atomic` returns `false`, the block is NOT on the list so a
+///   deferred normal free will publish it exactly once without duplication.
+#[test]
+fn try_free_atomic_racing_abandon_and_claim_never_claims_or_loses_block() {
+    loom::model(|| {
+        let cell = LoomArc::new(LoomAtomicUsize::new(ThreadFreeWord::OWNED_BIT));
+        let next_a = LoomArc::new(LoomAtomicUsize::new(0));
+        let next_b = LoomArc::new(LoomAtomicUsize::new(0));
+        let owner_released = LoomArc::new(LoomAtomicBool::new(false));
+
+        let owner = {
+            let cell = LoomArc::clone(&cell);
+            let owner_released = LoomArc::clone(&owner_released);
+            thread::spawn(move || {
+                // Attempt to abandon (clear OWNED_BIT); if a concurrent push
+                // happened first, collect what was pushed and release again.
+                loop {
+                    let cur = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Relaxed));
+                    let new = cur.with_owner(ThreadFreeOwner::Unowned).raw_addr();
+                    if cell
+                        .compare_exchange_weak(
+                            cur.raw_addr(),
+                            new,
+                            LoomOrdering::Release,
+                            LoomOrdering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        owner_released.store(true, LoomOrdering::Release);
+                        return;
+                    }
+                }
+            })
+        };
+
+        let atomic_freer = {
+            let cell = LoomArc::clone(&cell);
+            let next_a = LoomArc::clone(&next_a);
+            thread::spawn(move || try_push_owned_once_word(&cell, &next_a, HEAD_A))
+        };
+
+        let claimer = {
+            let cell = LoomArc::clone(&cell);
+            let next_b = LoomArc::clone(&next_b);
+            thread::spawn(move || {
+                let claimed = claim_word(&cell);
+                if claimed {
+                    // Normal remote push of HEAD_B is not needed; claimer simply collects.
+                    let head = collect_word(&cell);
+                    (true, head, next_b.load(LoomOrdering::Relaxed))
+                } else {
+                    (false, 0, 0)
+                }
+            })
+        };
+
+        owner.join().expect("owner thread failed");
+        let pushed_atomic = atomic_freer.join().expect("atomic freer failed");
+        let (claimed, claimed_head, _) = claimer.join().expect("claimer failed");
+
+        assert!(owner_released.load(LoomOrdering::Acquire));
+
+        // Collect whatever remains if the claimer ran before owner released.
+        let mut seen = [false; 2];
+        if claimed {
+            // Claimer holds OWNED_BIT; `atomic_freer` may have published HEAD_A
+            // either before `claimer`'s first collect or while `claimer` still
+            // holds OWNED_BIT afterward. Both lists belong to `claimer`.
+            assert!(
+                ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire)).is_owned(),
+                "claimer must retain ownership after claiming"
+            );
+            mark_reachable(claimed_head, &next_a, &next_b, &mut seen);
+            let after_claim_head = collect_word(&cell);
+            mark_reachable(after_claim_head, &next_a, &next_b, &mut seen);
+        } else {
+            // Owner released after claimer failed, so OWNED_BIT must be clear:
+            // `try_free_atomic` must NEVER have flipped OWNED_BIT 0 -> 1.
+            let final_word = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire));
+            assert!(
+                !final_word.is_owned(),
+                "try_free_atomic illegally claimed an unowned abandoned page"
+            );
+            mark_reachable(
+                head_bits(final_word.raw_addr()),
+                &next_a,
+                &next_b,
+                &mut seen,
+            );
+        }
+
+        assert_eq!(
+            seen[0], pushed_atomic,
+            "HEAD_A presence on list ({}) must match try_free_atomic return ({pushed_atomic})",
+            seen[0]
+        );
+        assert!(!seen[1]);
+    });
+}

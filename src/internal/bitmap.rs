@@ -910,7 +910,6 @@ impl BitmapRef<'_> {
             for eidx in CycleBits::new(cmap_entry, tseq % 8, hi + 1) {
                 let chunk_idx = (i * BFIELD_BITS) + eidx;
                 alloc_debug_assert!(chunk_idx < self.chunk_count());
-                let _irq_guard = crate::pal::IrqGuard::enter();
                 if let Some(cidx) = self.chunks[chunk_idx].try_find_and_clear_one() {
                     let bit_idx = (chunk_idx * BCHUNK_BITS) + cidx;
                     alloc_debug_assert!(bit_idx < self.max_bits());

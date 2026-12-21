@@ -163,8 +163,7 @@ Each transition was compared against the C and the Rust code.
   bitmap's chunkmap. A concurrent `mi_bitmap_chunkmap_try_clear` can then hide
   a mapped page from allocation searches. That affects memory reuse, not
   safety. rimalloc restores both (`BitmapRef::try_find_and_claim` in
-  `src/internal/bitmap.rs:881-886`, plus `IrqGuard` on bare-metal `hooks`
-  targets). The model's `find` ignores the chunkmap.
+  `src/internal/bitmap.rs`). The model's `find` ignores the chunkmap.
 - Otherwise no divergence from the modelled protocol was found.
 
 ## Heaps (`Model/Heap.lean`, `rimalloc` v2)

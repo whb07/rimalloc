@@ -17,8 +17,7 @@
         clippy::unwrap_used
     )
 )]
-#![deny(rustdoc::broken_intra_doc_links)]
-#![warn(missing_docs, missing_debug_implementations, rustdoc::bare_urls)]
+#![warn(missing_docs, missing_debug_implementations)]
 
 #[cfg(test)]
 extern crate std;
@@ -89,7 +88,7 @@ pub mod __raw {
         pub use crate::allocator::alloc::GuardedSampler;
         pub use crate::allocator::alloc::{
             AllocResult, alloc_with_usable, calloc, malloc, realloc, realloc_with_usable, recalloc,
-            report_calloc_mul_overflow, try_alloc_local_fast, try_expand_in_place, zalloc,
+            report_calloc_mul_overflow, try_expand_in_place, zalloc,
         };
         pub use crate::api::{alloc_routed, realloc_in};
 
@@ -102,23 +101,17 @@ pub mod __raw {
         }
     }
 
+    #[cfg(all(rimalloc_zero_asm, target_arch = "x86_64"))]
     pub mod arch {
-        #[cfg(all(rimalloc_zero_asm, target_arch = "x86_64"))]
         pub use crate::pal::memzero_asm;
-        pub use crate::pal::{memcpy_fast, memset_fast, memzero_fast};
     }
 
     pub mod arena {
-        pub use crate::allocator::arena::{
-            ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, ARENA_SLICE_SHIFT, ARENA_SLICE_SIZE,
-            manage_os_memory, max_slice_count, reserve_os_memory,
-        };
+        pub use crate::allocator::arena::ARENA_SLICE_SHIFT;
     }
 
     pub mod atomic {
-        pub use crate::internal::atomic::{
-            AllocLock, AllocMutex, SyncCell, fork_prepare, fork_reopen,
-        };
+        pub use crate::internal::atomic::{SyncCell, fork_prepare, fork_reopen};
     }
 
     #[cfg(feature = "bench-diagnostics")]
@@ -144,14 +137,12 @@ pub mod __raw {
         pub use crate::allocator::free::{
             allocation_is_owned, allocation_size, free, free_aligned, free_generic_local,
             free_generic_remote, free_if_owned, free_size, free_size_aligned, route_free_inline,
-            try_collect_remote_free_list, try_free_atomic, usable_size,
+            try_collect_remote_free_list, usable_size,
         };
     }
 
     pub mod heap {
-        pub use crate::allocator::heap::{
-            HeapMeta, HeapPtr, HeapRef, Subproc, check_owned, create, destroy,
-        };
+        pub use crate::allocator::heap::{HeapMeta, HeapPtr, HeapRef, check_owned, create, destroy};
     }
 
     pub mod init {
@@ -163,7 +154,7 @@ pub mod __raw {
     }
 
     pub mod internal {
-        pub use crate::internal::{DEBUG_MODE, GUARDED_MODE, SECURE_MODE, TRACK_ENABLED};
+        pub use crate::internal::{DEBUG_MODE, SECURE_MODE};
     }
 
     pub mod layout {
@@ -189,9 +180,8 @@ pub mod __raw {
 
     pub mod os {
         pub use crate::allocator::os::{
-            OsAllocation, alloc_aligned, alloc_aligned_at_offset, can_decommit,
-            can_use_large_page, commit, free, has_overcommit, init, page_size, protect, reset,
-            secure_guard_page_size, set_secure_guard_at, unprotect, zalloc,
+            alloc_aligned, alloc_aligned_at_offset, can_decommit, can_use_large_page, commit, free,
+            has_overcommit, page_size, secure_guard_page_size, set_secure_guard_at, zalloc,
         };
     }
 
@@ -199,15 +189,13 @@ pub mod __raw {
         pub mod bins {
             pub use crate::allocator::page::bins::rounded_alloc_size;
         }
-        pub use crate::allocator::page::{
-            BatchValidationError, Page, PagePtr, malloc_generic_entry, offsets, retire_page,
-        };
+        pub use crate::allocator::page::{Page, malloc_generic_entry, offsets, retire_page};
     }
 
     pub mod page_map {
         pub use crate::allocator::page_map::{
-            PAGE_MAP, PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot, committed_bytes, ensure_range,
-            is_in_heap_region, lookup, lookup_registered, reserve_bound,
+            PAGE_MAP, PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot, committed_bytes, is_in_heap_region,
+            lookup, lookup_registered,
         };
     }
 
@@ -233,10 +221,6 @@ pub mod __raw {
 
     pub mod thread_local {
         pub use crate::allocator::thread_local::THREAD_LOCALS_EMPTY;
-    }
-
-    pub mod tracking {
-        pub use crate::allocator::tracking::mem_defined;
     }
 }
 

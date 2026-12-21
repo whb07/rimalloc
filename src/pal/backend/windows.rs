@@ -18,22 +18,22 @@ mod tls;
 mod tls;
 
 #[cfg(not(miri))]
-use core::ffi::c_char;
-use core::ffi::{CStr, c_int, c_void};
+use core::ffi::{CStr, c_char};
+use core::ffi::{c_int, c_void};
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
+use crate::pal::cpu_nodes::CpuNodeCache;
+use rimalloc_core::__raw::config::MIB;
 #[cfg(not(miri))]
-use crate::pal::contract::ProcessInfo;
-use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, MemConfig, NumaNodeMask, OsAlloc, OsAllocRequest,
+use rimalloc_core::ProcessInfo;
+#[cfg(miri)]
+use rimalloc_core::parts::SpinLock;
+use rimalloc_core::{
+    CommitMode, CommitOutcome, DecommitOutcome, MemConfig, NumaNodeMask, OsAlloc, OsAllocRequest,
     OsError, PageAccess,
 };
-use crate::pal::cpu_nodes::CpuNodeCache;
-#[cfg(miri)]
-use crate::pal::parts::SpinLock;
-use rimalloc_core::__raw::config::MIB;
 
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
@@ -64,7 +64,7 @@ pub(crate) struct HostPal;
 
 // SAFETY: composes Windows TEB TLS, Win32 VirtualAlloc memory, SRWLOCK
 // (SpinLock under Miri), Win32 thread detach, and Win32 services.
-unsafe impl contract::Pal for HostPal {
+unsafe impl rimalloc_core::Pal for HostPal {
     type Tls = tls::Tls;
     type Memory = Os;
     #[cfg(not(miri))]
@@ -125,7 +125,7 @@ pub(crate) struct Os;
 
 // SAFETY: Win32 `VirtualAlloc` returns exclusively owned, aligned, zeroed
 // memory; `free`/`decommit`/`reset`/`protect` preserve `LastError`.
-unsafe impl contract::Memory for Os {
+unsafe impl rimalloc_core::Memory for Os {
     const OS_ALLOC_AVAILABLE: bool = true;
     const HAS_VIRTUAL_RESERVE: bool = true;
     const SUPPORTS_ALIGNED_HINT: bool = true;
@@ -169,8 +169,8 @@ unsafe impl contract::Memory for Os {
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
         let size = req.size.get();
         let flags = match req.commit {
-            contract::CommitMode::Commit => sys::MEM_RESERVE | sys::MEM_COMMIT,
-            contract::CommitMode::ReserveOnly => sys::MEM_RESERVE,
+            CommitMode::Commit => sys::MEM_RESERVE | sys::MEM_COMMIT,
+            CommitMode::ReserveOnly => sys::MEM_RESERVE,
         };
         let alloc_at = |addr: *mut c_void, numa_node: Option<u8>| -> Option<NonNull<u8>> {
             let p = match numa_node {
@@ -313,14 +313,11 @@ unsafe impl contract::Memory for Os {
 
 // SAFETY: Windows loader `DLL_THREAD_DETACH` tears threads down before TLS
 // reclamation; `SwitchToThread` never allocates or unwinds.
-unsafe impl contract::Threads for Os {
+unsafe impl rimalloc_core::Threads for Os {
     // The loader's thread-detach callback below tears a thread down; there is
     // no per-thread hook to arm.
 
     unsafe fn exit_hook_install(_on_exit: unsafe extern "C" fn(*mut c_void)) {}
-
-    #[cfg(not(miri))]
-    unsafe fn exit_hook_remove() {}
 
     unsafe fn exit_hook_arm(_token: Option<NonNull<c_void>>) {}
 
@@ -329,21 +326,15 @@ unsafe impl contract::Threads for Os {
         let _ = unsafe { sys::SwitchToThread() };
     }
 
+    #[cfg(not(miri))]
     fn is_in_threadpool() -> bool {
-        #[cfg(miri)]
-        {
-            false
-        }
-        #[cfg(not(miri))]
-        {
-            // SAFETY: the TEB is live for the calling thread.
-            !unsafe { sys::teb_thread_pool_data() }.is_null()
-        }
+        // SAFETY: the TEB is live for the calling thread.
+        !unsafe { sys::teb_thread_pool_data() }.is_null()
     }
 }
 
 // SAFETY: Win32 services never allocate from this allocator or unwind.
-unsafe impl contract::Services for Os {
+unsafe impl rimalloc_core::Services for Os {
     fn abort() -> ! {
         // SAFETY: ends the calling process.
         unsafe {
@@ -354,49 +345,37 @@ unsafe impl contract::Services for Os {
         }
     }
 
+    #[cfg(not(miri))]
     fn clock_now_ms() -> Option<i64> {
-        #[cfg(miri)]
-        {
-            None
-        }
-        #[cfg(not(miri))]
-        {
-            use core::sync::atomic::AtomicI64;
-            static FREQUENCY: AtomicI64 = AtomicI64::new(0);
-            // SAFETY: both calls write the one `i64` they are given.
-            unsafe {
-                let mut frequency = FREQUENCY.load(Ordering::Relaxed);
-                if frequency == 0 {
-                    if sys::QueryPerformanceFrequency(&raw mut frequency) == 0 || frequency <= 0 {
-                        return None;
-                    }
-                    FREQUENCY.store(frequency, Ordering::Relaxed);
-                }
-                let mut count = 0;
-                if sys::QueryPerformanceCounter(&raw mut count) == 0 {
+        use core::sync::atomic::AtomicI64;
+        static FREQUENCY: AtomicI64 = AtomicI64::new(0);
+        // SAFETY: both calls write the one `i64` they are given.
+        unsafe {
+            let mut frequency = FREQUENCY.load(Ordering::Relaxed);
+            if frequency == 0 {
+                if sys::QueryPerformanceFrequency(&raw mut frequency) == 0 || frequency <= 0 {
                     return None;
                 }
-                Some((count / frequency) * 1000 + (count % frequency) * 1000 / frequency)
+                FREQUENCY.store(frequency, Ordering::Relaxed);
             }
+            let mut count = 0;
+            if sys::QueryPerformanceCounter(&raw mut count) == 0 {
+                return None;
+            }
+            Some((count / frequency) * 1000 + (count % frequency) * 1000 / frequency)
         }
     }
 
+    #[cfg(not(miri))]
     fn random_buf(buf: &mut [u8]) -> bool {
         if buf.is_empty() {
             return true;
         }
-        #[cfg(miri)]
-        {
-            false
-        }
-        #[cfg(not(miri))]
-        {
-            // `ProcessPrng` is imported directly from `bcryptprimitives.dll`, so
-            // the PE loader initializes it before `.CRT$XLB` / `DllMain` run and
-            // calling it never takes the loader lock dynamically.
-            // SAFETY: `buf` is writable for `buf.len()` bytes.
-            unsafe { sys::ProcessPrng(buf.as_mut_ptr(), buf.len()) != 0 }
-        }
+        // `ProcessPrng` is imported directly from `bcryptprimitives.dll`, so
+        // the PE loader initializes it before `.CRT$XLB` / `DllMain` run and
+        // calling it never takes the loader lock dynamically.
+        // SAFETY: `buf` is writable for `buf.len()` bytes.
+        unsafe { sys::ProcessPrng(buf.as_mut_ptr(), buf.len()) != 0 }
     }
 
     fn write_stderr(bytes: &[u8]) {
@@ -430,40 +409,29 @@ unsafe impl contract::Services for Os {
         }
     }
 
+    #[cfg(not(miri))]
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
-        #[cfg(miri)]
-        {
-            let _ = (name, result);
-            Ok(None)
+        let size = u32::try_from(result.len()).unwrap_or(u32::MAX);
+        if size == 0 {
+            return Ok(None);
         }
-        #[cfg(not(miri))]
-        {
-            let size = u32::try_from(result.len()).unwrap_or(u32::MAX);
-            if size == 0 {
-                return Ok(None);
-            }
-            let _last_error = PreserveLastError::enter();
-            // SAFETY: `SetLastError` and `GetLastError` have no preconditions;
-            // `name` is nul-terminated and `result` is writable for `size` bytes.
-            unsafe { sys::SetLastError(0) };
-            let len = unsafe {
-                sys::GetEnvironmentVariableA(
-                    name.as_ptr(),
-                    result.as_mut_ptr().cast::<c_char>(),
-                    size,
-                )
-            };
-            let err = unsafe { sys::GetLastError() };
-            if len == 0 {
-                // Only `err == 0` indicates an explicitly empty variable; any
-                // Win32 error (including `ERROR_ENVVAR_NOT_FOUND`) is treated
-                // as missing rather than a truthy empty string.
-                if err == 0 { Ok(Some(0)) } else { Ok(None) }
-            } else if len < size {
-                Ok(Some(len as usize))
-            } else {
-                Err(())
-            }
+        let _last_error = PreserveLastError::enter();
+        // SAFETY: `SetLastError` and `GetLastError` have no preconditions;
+        // `name` is nul-terminated and `result` is writable for `size` bytes.
+        unsafe { sys::SetLastError(0) };
+        let len = unsafe {
+            sys::GetEnvironmentVariableA(name.as_ptr(), result.as_mut_ptr().cast::<c_char>(), size)
+        };
+        let err = unsafe { sys::GetLastError() };
+        if len == 0 {
+            // Only `err == 0` indicates an explicitly empty variable; any
+            // Win32 error (including `ERROR_ENVVAR_NOT_FOUND`) is treated
+            // as missing rather than a truthy empty string.
+            if err == 0 { Ok(Some(0)) } else { Ok(None) }
+        } else if len < size {
+            Ok(Some(len as usize))
+        } else {
+            Err(())
         }
     }
 

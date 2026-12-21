@@ -2,7 +2,7 @@
 //! priority to the owner instead of spinning under QoS scheduling.
 
 use super::sys;
-use crate::pal::contract::{LockWord, RawLock};
+use rimalloc_core::{LockWord, RawLock};
 
 /// Stateless `os_unfair_lock` operating on the leading 32 bits of [`LockWord`].
 pub(crate) struct Lock;
@@ -12,13 +12,13 @@ pub(crate) struct Lock;
 unsafe impl RawLock for Lock {
     #[inline]
     fn lock(word: &LockWord) {
-        // SAFETY: `UnfairLock` accesses `word` exclusively as a 32-bit `os_unfair_lock`.
+        // SAFETY: `Lock` accesses `word` exclusively as a 32-bit `os_unfair_lock`.
         unsafe { sys::os_unfair_lock_lock(word.as_atomic_u32().as_ptr()) };
     }
 
     #[inline]
     fn try_lock(word: &LockWord) -> bool {
-        // SAFETY: `UnfairLock` accesses `word` exclusively as a 32-bit `os_unfair_lock`.
+        // SAFETY: `Lock` accesses `word` exclusively as a 32-bit `os_unfair_lock`.
         unsafe { sys::os_unfair_lock_trylock(word.as_atomic_u32().as_ptr()) }
     }
 

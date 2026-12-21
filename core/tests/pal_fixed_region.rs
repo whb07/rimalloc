@@ -7,10 +7,8 @@ use core::alloc::Layout;
 use core::ptr::NonNull;
 use std::thread;
 
-use rimalloc_core::parts::{
-    ContextTls, FixedRegion, ManualExit, SpinLock, ThreadContext, ThreadContextSource,
-};
-use rimalloc_core::{Allocator, Pal};
+use rimalloc_core::Allocator;
+use rimalloc_core::parts::FixedRegion;
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
@@ -18,25 +16,7 @@ mod embedder;
 const ADDRESS_BASE: usize = 0x1000_0000_0000;
 const REGION: usize = 64 << 20;
 
-struct BoardCtx;
-
-// SAFETY: each thread gets its own zeroed `ThreadContext` and tears it down on exit.
-unsafe impl ThreadContextSource for BoardCtx {
-    fn current() -> NonNull<ThreadContext> {
-        embedder::thread_context(|| unsafe { ALLOC.thread_exit() })
-    }
-}
-
-struct BoardPal;
-
-// SAFETY: composes shipped parts; donated regions lie inside `[ADDRESS_BASE, +1 GiB)`.
-unsafe impl Pal for BoardPal {
-    type Tls = ContextTls<BoardCtx>;
-    type Memory = FixedRegion<ADDRESS_BASE, 30, { 2 << 20 }>;
-    type Lock = SpinLock<ManualExit<BoardCtx, embedder::StdYield>>;
-    type Threads = ManualExit<BoardCtx, embedder::StdYield>;
-    type Services = embedder::PosixServices;
-}
+type BoardPal = embedder::PosixPal<FixedRegion<ADDRESS_BASE, 30, { 2 << 20 }>>;
 
 static ALLOC: Allocator<BoardPal> = Allocator::new();
 
@@ -70,7 +50,7 @@ fn a_donated_region_is_the_whole_heap() {
     let region = map_region(REGION);
 
     // A range outside the address span is refused and leaves nothing behind.
-    let (outside, _) = embedder::os_alloc(REGION, 64 << 10).expect("outside region");
+    let outside = embedder::os_alloc(REGION, 64 << 10).expect("outside region");
     // SAFETY: the mapping is fresh and exclusively owned.
     assert!(!unsafe { ALLOC.add_region(outside, REGION, true) });
     embedder::os_free(outside, REGION);
@@ -97,10 +77,11 @@ fn a_donated_region_is_the_whole_heap() {
         }
     }
 
+    let region_addr = region.as_ptr() as usize;
     let workers: Vec<_> = (0..4_u8)
         .map(|id| {
             thread::spawn(move || {
-                let region = NonNull::new(region_addr() as *mut u8).expect("region");
+                let region = NonNull::new(region_addr as *mut u8).expect("region");
                 for round in 0..64 {
                     let size = 32 + (usize::from(id) * 131 + round * 17) % 4096;
                     let layout = Layout::from_size_align(size, 8).unwrap();
@@ -116,10 +97,6 @@ fn a_donated_region_is_the_whole_heap() {
             })
         })
         .collect();
-    REGION_ADDR.store(
-        region.as_ptr() as usize,
-        std::sync::atomic::Ordering::Release,
-    );
     for worker in workers {
         worker.join().expect("worker thread");
     }
@@ -157,17 +134,5 @@ fn a_donated_region_is_the_whole_heap() {
             .allocate(block_layout)
             .expect("freed memory was not reusable");
         ALLOC.deallocate(again.cast(), block_layout);
-    }
-}
-
-static REGION_ADDR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn region_addr() -> usize {
-    loop {
-        let addr = REGION_ADDR.load(std::sync::atomic::Ordering::Acquire);
-        if addr != 0 {
-            return addr;
-        }
-        thread::yield_now();
     }
 }

@@ -13,70 +13,38 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
-#[cfg(any(test, rimalloc_errno))]
-use core::ffi::c_int;
 use core::ffi::{CStr, c_void};
 use core::ptr::NonNull;
-#[cfg(not(miri))]
-use core::sync::atomic::AtomicU32;
 
 #[cfg(not(miri))]
-use crate::pal::contract::ProcessInfo;
-use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
-};
+use rimalloc_core::ProcessInfo;
 #[cfg(miri)]
-use crate::pal::parts::SpinLock;
+use rimalloc_core::parts::SpinLock;
 #[cfg(not(miri))]
-use crate::pal::parts::{WaitLock, WaitWord};
+use rimalloc_core::parts::WaitLock;
+use rimalloc_core::{
+    CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
+};
 
+#[cfg(any(test, rimalloc_errno_get))]
+pub(crate) use posix::last_errno as get_errno;
+#[cfg(any(test, rimalloc_errno))]
+pub(crate) use posix::set_errno;
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 
-#[cfg(any(test, rimalloc_errno_get))]
-#[inline(always)]
-pub(crate) fn get_errno() -> c_int {
-    posix::last_errno()
-}
-
-#[cfg(any(test, rimalloc_errno))]
-#[inline(always)]
-pub(crate) fn set_errno(err: c_int) {
-    posix::set_errno(err);
-}
-
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
-
-#[cfg(not(miri))]
-pub(crate) struct SysWait;
-
-// SAFETY: `_umtx_op` sleeps while `*word == expected` and wakes one waiter,
-// preserving `errno` without allocating or unwinding.
-#[cfg(not(miri))]
-unsafe impl WaitWord for SysWait {
-    #[inline]
-    fn wait(word: &AtomicU32, expected: u32) {
-        // SAFETY: `word` lives inside a live `LockWord`.
-        unsafe { sys::futex_wait(word.as_ptr(), expected) };
-    }
-
-    #[inline]
-    fn wake_one(word: &AtomicU32) {
-        // SAFETY: `word` lives inside a live `LockWord`.
-        unsafe { sys::futex_wake(word.as_ptr(), 1) };
-    }
-}
 
 pub(crate) struct HostPal;
 
 // SAFETY: composes FreeBSD ELF TLS, POSIX memory, `_umtx_op` WaitLock, POSIX
 // threads, and FreeBSD services.
-unsafe impl contract::Pal for HostPal {
+unsafe impl rimalloc_core::Pal for HostPal {
     type Tls = tls::Tls;
     type Memory = Os;
     #[cfg(not(miri))]
-    type Lock = WaitLock<SysWait>;
+    type Lock = WaitLock<posix::SysWait>;
     #[cfg(miri)]
     type Lock = SpinLock<Os>;
     type Threads = Os;
@@ -88,7 +56,7 @@ pub(crate) struct Os;
 
 // SAFETY: anonymous `mmap` returns exclusively owned, page-aligned, zeroed
 // memory; `free`/`decommit`/`reset`/`protect` preserve `errno` and never unwind.
-unsafe impl contract::Memory for Os {
+unsafe impl rimalloc_core::Memory for Os {
     const OS_ALLOC_AVAILABLE: bool = true;
     const HAS_VIRTUAL_RESERVE: bool = true;
     const SUPPORTS_ALIGNED_HINT: bool = true;
@@ -140,7 +108,7 @@ unsafe impl contract::Memory for Os {
 }
 
 // SAFETY: FreeBSD libc services never allocate from this allocator or unwind.
-unsafe impl contract::Services for Os {
+unsafe impl rimalloc_core::Services for Os {
     fn abort() -> ! {
         // SAFETY: `abort` has no preconditions.
         unsafe { sys::abort() }
@@ -163,12 +131,6 @@ unsafe impl contract::Services for Os {
     }
 
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
-        // SAFETY: `issetugid` takes no arguments, never allocates, and never
-        // modifies `errno`.
-        #[cfg(not(miri))]
-        if unsafe { sys::issetugid() != 0 } {
-            return Ok(None);
-        }
         posix::getenv(name, result)
     }
 

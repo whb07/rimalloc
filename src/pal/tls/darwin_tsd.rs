@@ -16,7 +16,7 @@ mod lazy_key;
 
 use lazy_key::LazyKey;
 
-use crate::pal::contract::{self, ThreadSlot};
+use rimalloc_core::ThreadSlot;
 
 const TSD_SLOT_PTHREAD_SELF: usize = 0;
 const TSD_SLOT_THEAP_DEFAULT: usize = 108;
@@ -99,7 +99,7 @@ pub(crate) struct Tls;
 
 // SAFETY: Darwin TSD slots 108/109 and lazy pthread keys move raw words without
 // re-entering the allocator; `pthread_t` in TSD slot 0 is unique and aligned.
-unsafe impl contract::Tls for Tls {
+unsafe impl rimalloc_core::Tls for Tls {
     const INIT_AS_NULL: bool = true;
     const LAZY_COLD_SLOTS: bool = true;
 

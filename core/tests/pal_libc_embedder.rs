@@ -17,26 +17,15 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use rimalloc_core::parts::{ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource};
 use rimalloc_core::{
     Allocator, CAllocError, CommitOutcome, Config, DecommitOutcome, Heap, MemConfig, Memory,
-    OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, Services,
+    OsAlloc, OsAllocRequest, OsError, PageAccess, Services,
 };
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
 
 static SECURE_EXEC: AtomicBool = AtomicBool::new(false);
-
-struct LibcCtx;
-
-// SAFETY: each thread gets its own zeroed `ThreadContext` and runs
-// `ALLOC.thread_exit()` from its pthread destructor before freeing it.
-unsafe impl ThreadContextSource for LibcCtx {
-    fn current() -> NonNull<ThreadContext> {
-        embedder::thread_context(|| unsafe { ALLOC.thread_exit() })
-    }
-}
 
 struct LibcServices;
 
@@ -116,16 +105,7 @@ unsafe impl Memory for CountingLibcMemory {
     }
 }
 
-struct LibcPal;
-
-// SAFETY: composes shipped parts upholding all `Pal` obligations.
-unsafe impl Pal for LibcPal {
-    type Tls = ContextTls<LibcCtx>;
-    type Memory = CountingLibcMemory;
-    type Lock = SpinLock<ManualExit<LibcCtx, embedder::StdYield>>;
-    type Threads = ManualExit<LibcCtx, embedder::StdYield>;
-    type Services = LibcServices;
-}
+type LibcPal = embedder::PosixPal<CountingLibcMemory, LibcServices>;
 
 static ALLOC: Allocator<LibcPal> = Allocator::new();
 

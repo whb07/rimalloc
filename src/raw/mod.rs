@@ -4,12 +4,9 @@
 #[cfg(feature = "bench-diagnostics")]
 pub(crate) mod bench_diagnostics;
 #[cfg(all(
-    rimalloc_os_process,
+    not(miri),
     not(rimalloc_no_bootstrap),
-    any(
-        test,
-        all(rimalloc_export_libc_aliases, not(rimalloc_sanitizer_runtime))
-    )
+    any(test, rimalloc_export_libc_aliases)
 ))]
 mod bootstrap;
 #[cfg(rimalloc_export_cxx_aliases)]
@@ -24,9 +21,9 @@ mod msvc;
 mod posix;
 
 #[cfg(any(
-    all(rimalloc_export_libc_aliases, not(rimalloc_sanitizer_runtime)),
+    rimalloc_export_libc_aliases,
     rimalloc_export_msvc_aliases,
-    all(test, rimalloc_os_process)
+    all(test, not(miri))
 ))]
 mod errno_alloc {
     use core::ffi::c_void;
@@ -124,11 +121,7 @@ mod errno_alloc {
         .0
     }
 
-    #[cfg(any(
-        not(rimalloc_c_malloc_fast),
-        rimalloc_export_msvc_aliases,
-        all(test, rimalloc_os_process)
-    ))]
+    #[cfg(any(not(rimalloc_c_malloc_fast), all(test, not(miri))))]
     #[inline(always)]
     pub(super) fn alloc_calloc_errno(count: usize, size: usize) -> *mut c_void {
         #[cold]
@@ -185,7 +178,7 @@ pub(super) fn finish_aligned(
     p
 }
 
-#[cfg(all(test, rimalloc_os_process))]
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::errno_alloc::{alloc_calloc_errno, alloc_malloc_errno, finish_alloc};
     use crate::pal::ActivePal as P;

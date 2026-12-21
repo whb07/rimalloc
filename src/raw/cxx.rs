@@ -70,7 +70,6 @@ mod cxx_fast_new {
     core::arch::global_asm!(".globl _Znam", ".type _Znam,@function", ".set _Znam, _Znwm",);
 }
 
-#[cfg(not(windows))]
 mod cxx_delete_aliases {
     use crate::pal::ActivePal as P;
     use core::ffi::c_void;

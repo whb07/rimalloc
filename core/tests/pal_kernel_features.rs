@@ -5,13 +5,10 @@
 #![cfg(all(unix, not(miri)))]
 
 use core::alloc::Layout;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use rimalloc_core::parts::{
-    ContextTls, FixedRegion, ManualExit, SpinLock, ThreadContext, ThreadContextSource, ThreadYield,
-};
-use rimalloc_core::{Allocator, Heap, Pal, Stats};
+use rimalloc_core::parts::{FixedRegion, ThreadYield};
+use rimalloc_core::{Allocator, Heap, Stats};
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
@@ -28,25 +25,11 @@ impl ThreadYield for CountingYield {
     }
 }
 
-struct KernelCtx;
-
-// SAFETY: each thread gets its own zeroed `ThreadContext` and tears it down on exit.
-unsafe impl ThreadContextSource for KernelCtx {
-    fn current() -> NonNull<ThreadContext> {
-        embedder::thread_context(|| unsafe { ALLOC.thread_exit() })
-    }
-}
-
-struct KernelPal;
-
-// SAFETY: composes shipped parts with a 256 MiB address span and 2 MiB arena floor.
-unsafe impl Pal for KernelPal {
-    type Tls = ContextTls<KernelCtx>;
-    type Memory = FixedRegion<ADDRESS_BASE, 28, { 2 << 20 }>;
-    type Lock = SpinLock<ManualExit<KernelCtx, CountingYield>>;
-    type Threads = ManualExit<KernelCtx, CountingYield>;
-    type Services = embedder::PosixServices;
-}
+type KernelPal = embedder::PosixPal<
+    FixedRegion<ADDRESS_BASE, 28, { 2 << 20 }>,
+    embedder::PosixServices,
+    CountingYield,
+>;
 
 static ALLOC: Allocator<KernelPal> = Allocator::new();
 

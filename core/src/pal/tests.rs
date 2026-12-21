@@ -217,15 +217,15 @@ fn ready_made_pal_parts_satisfy_contract() {
     use core::ffi::c_void;
     use core::num::NonZeroUsize;
     use core::ptr::NonNull;
-    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU32, Ordering};
 
     use super::contract::{
         CommitMode, LargePageRequest, LockWord, Memory as _, OsAllocRequest, OsError, PageAccess,
         RawLock as _, ThreadSlot, Threads as _, Tls as _,
     };
     use super::parts::{
-        CONTEXT_EXIT_SLOT, ContextTls, FixedRegion, ManualExit, SingleThreaded, SpinLock,
-        ThreadContext, ThreadContextSource, WaitLock, WaitWord,
+        ContextTls, FixedRegion, ManualExit, SingleThreaded, SpinLock, ThreadContext,
+        ThreadContextSource, WaitLock, WaitWord,
     };
 
     // 1. ContextTls + ManualExit + SingleThreaded
@@ -236,7 +236,7 @@ fn ready_made_pal_parts_satisfy_contract() {
         }
     }
     type TestTls = ContextTls<SingleCtx>;
-    type TestThreads = ManualExit<SingleCtx>;
+    type TestThreads = ManualExit;
     const {
         assert!(TestTls::INIT_AS_NULL);
     }
@@ -247,11 +247,7 @@ fn ready_made_pal_parts_satisfy_contract() {
     assert_eq!(TestTls::get::<{ ThreadSlot::THEAP_DEFAULT }>(), marker);
     let token = NonNull::new(ptr::without_provenance_mut::<c_void>(0xABCD_EF00)).unwrap();
     unsafe { TestThreads::exit_hook_arm(Some(token)) };
-    assert_eq!(
-        unsafe { SingleCtx::current().as_ref() }.word(CONTEXT_EXIT_SLOT),
-        token.as_ptr().cast::<u8>()
-    );
-    unsafe { SingleCtx::current().as_ref() }.clear();
+    TestTls::set::<{ ThreadSlot::THEAP_DEFAULT }>(ptr::null_mut());
     assert!(TestTls::get::<{ ThreadSlot::THEAP_DEFAULT }>().is_null());
 
     // 2. SpinLock over LockWord
@@ -265,19 +261,14 @@ fn ready_made_pal_parts_satisfy_contract() {
     assert!(!spin_word.as_mut_ptr().is_null());
 
     // 3. WaitLock over LockWord + WaitWord (contended wait/wake path)
-    static WAITS: AtomicUsize = AtomicUsize::new(0);
-    static WAKES: AtomicUsize = AtomicUsize::new(0);
     struct YieldWait;
     unsafe impl WaitWord for YieldWait {
         fn wait(word: &AtomicU32, expected: u32) {
-            WAITS.fetch_add(1, Ordering::Relaxed);
             if word.load(Ordering::Acquire) == expected {
                 std::thread::yield_now();
             }
         }
-        fn wake_one(_word: &AtomicU32) {
-            WAKES.fetch_add(1, Ordering::Relaxed);
-        }
+        fn wake_one(_word: &AtomicU32) {}
     }
     type TestWait = WaitLock<YieldWait>;
     let wait_word = LockWord::new();

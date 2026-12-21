@@ -20,8 +20,6 @@ CORE_ROOT_ITEMS = {
     "Stats",
 }
 
-FREESTANDING_ROOT_ITEMS: set[str] = set()
-
 DOC_HIDDEN_ROOT_MODULES = {
     "__artifact",
     "__bench",
@@ -29,8 +27,6 @@ DOC_HIDDEN_ROOT_MODULES = {
     # Only in `--cfg rimalloc_model_trace` builds (formal/ trace replay).
     "__model_trace",
 }
-
-EXPECTED_EXPORTED_MACROS: set[str] = set()
 
 ALLOWED_RUNTIME_DEPENDENCIES = {"rimalloc-core"}
 ALLOWED_CORE_RUNTIME_DEPENDENCIES: set[str] = set()
@@ -173,10 +169,9 @@ def main() -> int:
     lib_rs = (ROOT / "src/lib.rs").read_text()
     visible, hidden = parse_root_public_items(lib_rs)
 
-    expected_visible = CORE_ROOT_ITEMS | FREESTANDING_ROOT_ITEMS
     require(
-        visible == expected_visible,
-        f"crate root public items drifted: actual={sorted(visible)}, expected={sorted(expected_visible)}",
+        visible == CORE_ROOT_ITEMS,
+        f"crate root public items drifted: actual={sorted(visible)}, expected={sorted(CORE_ROOT_ITEMS)}",
     )
     require(
         hidden == DOC_HIDDEN_ROOT_MODULES,
@@ -185,8 +180,8 @@ def main() -> int:
 
     actual_macros = parse_macro_exports()
     require(
-        actual_macros == EXPECTED_EXPORTED_MACROS,
-        f"macro_export drift: actual={sorted(actual_macros)}, expected={sorted(EXPECTED_EXPORTED_MACROS)}",
+        not actual_macros,
+        f"macro_export drift: expected none, actual={sorted(actual_macros)}",
     )
 
     require(not (ROOT / "src/ffi").exists(), "legacy src/ffi directory must not exist")
@@ -201,15 +196,10 @@ def main() -> int:
         "docs/api-snapshots/tier-s-u.txt drifted; run scripts/check-api-inventory.py --write-tier-su-snapshot",
     )
 
-    deps_summary = (
-        ", ".join(sorted(ALLOWED_RUNTIME_DEPENDENCIES))
-        if ALLOWED_RUNTIME_DEPENDENCIES
-        else "none"
-    )
+    deps_summary = ", ".join(sorted(ALLOWED_RUNTIME_DEPENDENCIES))
     print(
         f"ok: minimalist Rust API verified ({len(CORE_ROOT_ITEMS)} core types, "
-        f"{len(FREESTANDING_ROOT_ITEMS)} embedder module, {len(EXPECTED_EXPORTED_MACROS)} macro, "
-        f"runtime dependencies: {deps_summary})"
+        f"0 macros, runtime dependencies: {deps_summary})"
     )
     return 0
 

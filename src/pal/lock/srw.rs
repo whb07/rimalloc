@@ -1,7 +1,7 @@
 //! A Windows slim reader/writer lock, held exclusively, stored inside [`LockWord`].
 
 use super::sys;
-use crate::pal::contract::{LockWord, RawLock};
+use rimalloc_core::{LockWord, RawLock};
 
 const _: () = {
     assert!(core::mem::size_of::<sys::SRWLOCK>() <= core::mem::size_of::<LockWord>());

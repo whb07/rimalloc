@@ -1,6 +1,5 @@
 //! POSIX aligned-allocation helpers for C/libc interposition.
 
-#[cfg(any(test, rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 use super::finish_aligned;
 use crate::pal::{ActivePal as P, EINVAL, ENOMEM};
 use core::ffi::{c_int, c_void};
@@ -42,7 +41,6 @@ pub(super) unsafe fn posix_memalign(p: *mut *mut c_void, alignment: usize, size:
 ///
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
-#[cfg(any(test, rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 pub(super) unsafe fn memalign(alignment: usize, size: usize) -> *mut c_void {
     let p = finish_aligned(unsafe { alloc_aligned::<P>(size, alignment) }, alignment);
     if !p.is_null() {

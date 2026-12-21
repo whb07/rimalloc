@@ -18,17 +18,12 @@ use super::contract::{
 };
 
 // ---------------------------------------------------------------------------
-// Context-backed TLS & manual thread exit (`ContextTls<C>`, `ManualExit<C, Y>`)
+// Context-backed TLS & manual thread exit (`ContextTls<C>`, `ManualExit<Y>`)
 // ---------------------------------------------------------------------------
 
 const CONTEXT_WORDS: usize = 8;
 
-/// Slot inside [`ThreadContext`] storing the armed exit token for manual thread
-/// teardown (`ManualExit`).
-#[doc(hidden)]
-pub const CONTEXT_EXIT_SLOT: usize = ThreadSlot::COUNT;
-
-const _: () = assert!(CONTEXT_EXIT_SLOT < CONTEXT_WORDS);
+const _: () = assert!(ThreadSlot::COUNT <= CONTEXT_WORDS);
 
 /// Cache-line-aligned per-thread allocator state for embedders without OS TLS.
 ///
@@ -56,24 +51,14 @@ impl ThreadContext {
         }
     }
 
-    #[doc(hidden)]
     #[inline(always)]
-    pub fn word(&self, index: usize) -> *mut u8 {
+    fn word(&self, index: usize) -> *mut u8 {
         self.words[index].get()
     }
 
-    #[doc(hidden)]
     #[inline(always)]
-    pub fn set_word(&self, index: usize, value: *mut u8) {
+    fn set_word(&self, index: usize, value: *mut u8) {
         self.words[index].set(value);
-    }
-
-    #[doc(hidden)]
-    #[inline(always)]
-    pub fn clear(&self) {
-        for cell in &self.words {
-            cell.set(ptr::null_mut());
-        }
     }
 }
 
@@ -106,8 +91,7 @@ impl SingleThreaded {
     }
 }
 
-/// Supplies the calling thread's [`ThreadContext`] to [`ContextTls`] and
-/// [`ManualExit`].
+/// Supplies the calling thread's [`ThreadContext`] to [`ContextTls`].
 ///
 /// # Safety
 /// `current()` must return a pointer to a live, fixed-address [`ThreadContext`]
@@ -168,26 +152,24 @@ impl ThreadYield for SpinYield {
     }
 }
 
-/// Ready-made [`Threads`] part for embedders that invoke `thread_exit`
-/// explicitly on thread teardown.
-pub struct ManualExit<C, Y = SpinYield>(PhantomData<(C, Y)>);
+/// Ready-made [`Threads`] part for embedders that invoke
+/// [`Allocator::thread_exit`](crate::Allocator::thread_exit) explicitly on
+/// thread teardown.
+pub struct ManualExit<Y = SpinYield>(PhantomData<Y>);
 
-impl<C, Y> fmt::Debug for ManualExit<C, Y> {
+impl<Y> fmt::Debug for ManualExit<Y> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ManualExit").finish()
     }
 }
 
-// SAFETY: stores the armed teardown token in `ThreadContext` without
-// allocating or unwinding; embedder upholds calling `thread_exit` on teardown.
-unsafe impl<C: ThreadContextSource, Y: ThreadYield> Threads for ManualExit<C, Y> {
+// SAFETY: `exit_hook_install` and `exit_hook_arm` are no-ops that neither
+// allocate nor unwind; `Allocator::thread_exit` resolves the thread heap from
+// TLS directly when the embedder calls it on teardown.
+unsafe impl<Y: ThreadYield> Threads for ManualExit<Y> {
     unsafe fn exit_hook_install(_on_exit: unsafe extern "C" fn(*mut c_void)) {}
 
-    unsafe fn exit_hook_arm(token: Option<NonNull<c_void>>) {
-        let ptr = token.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<u8>());
-        // SAFETY: `C::current()` returns the calling thread's live context.
-        unsafe { C::current().as_ref() }.set_word(CONTEXT_EXIT_SLOT, ptr);
-    }
+    unsafe fn exit_hook_arm(_token: Option<NonNull<c_void>>) {}
 
     #[inline(always)]
     fn yield_now() {

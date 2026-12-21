@@ -17,7 +17,7 @@ pub(crate) use arch::static_addr;
 pub(crate) use arch::trap_abort;
 #[cfg(all(rimalloc_zero_asm, target_arch = "x86_64"))]
 pub use arch::zero::memzero as memzero_asm;
-pub use arch::{memcpy_fast, memset_fast, memzero_fast};
+pub(crate) use arch::{memcpy_fast, memset_fast, memzero_fast};
 
 /// Highest virtual address bits of a user-space pointer: x86-64 canonical
 /// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).

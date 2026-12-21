@@ -6,7 +6,7 @@ use core::num::NonZeroUsize;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::pal::contract::{self, ThreadSlot};
+use rimalloc_core::ThreadSlot;
 
 std::thread_local! {
     static SLOTS: [Cell<*mut u8>; ThreadSlot::COUNT] =
@@ -18,7 +18,7 @@ pub(crate) struct Tls;
 
 // SAFETY: Miri `thread_local!` storage moves raw words without re-entering the
 // allocator; generated IDs start at 8 and step by 4 (unique, > 1, low 2 bits 0).
-unsafe impl contract::Tls for Tls {
+unsafe impl rimalloc_core::Tls for Tls {
     const INIT_AS_NULL: bool = true;
 
     #[inline]

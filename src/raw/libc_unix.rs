@@ -10,7 +10,7 @@
 // regressing Redis while preserving the larson win from the stubs. Anchor the
 // block to a cache line so unrelated code-size changes cannot shift `free` and
 // `malloc` off that layout (`free` at line offset 32, `malloc` at offset 0).
-#[cfg(all(not(windows), rimalloc_c_malloc_fast))]
+#[cfg(rimalloc_c_malloc_fast)]
 mod c_fast_aliases {
     use crate::pal::ActivePal as P;
     use core::ffi::c_void;
@@ -305,17 +305,14 @@ mod c_fast_aliases {
         generic_mt = sym free_generic_remote_c,
         malloc_generic = sym malloc_generic_c_slow,
         calloc_overflow = sym calloc_overflow_slow,
-        memzero = sym crate::pal::memzero_asm,
+        memzero = sym rimalloc_core::__raw::arch::memzero_asm,
     );
 }
 
 #[cfg(all(
     target_family = "unix",
-    rimalloc_os_process,
-    any(
-        all(test, not(rimalloc_c_malloc_fast)),
-        all(rimalloc_export_libc_aliases, not(rimalloc_sanitizer_runtime))
-    )
+    not(miri),
+    any(all(test, not(rimalloc_c_malloc_fast)), rimalloc_export_libc_aliases)
 ))]
 mod unix_alloc {
     use core::ffi::c_void;
@@ -461,12 +458,7 @@ mod unix_alloc {
     }
 }
 
-#[cfg(all(
-    target_family = "unix",
-    rimalloc_os_process,
-    rimalloc_export_libc_aliases,
-    not(rimalloc_sanitizer_runtime)
-))]
+#[cfg(all(not(miri), rimalloc_export_libc_aliases))]
 mod libc_aliases {
     use core::ffi::{c_int, c_void};
 
@@ -733,12 +725,7 @@ mod libc_aliases {
     }
 }
 
-#[cfg(all(
-    test,
-    target_family = "unix",
-    rimalloc_os_process,
-    not(rimalloc_no_bootstrap)
-))]
+#[cfg(all(test, target_family = "unix", not(miri), not(rimalloc_no_bootstrap)))]
 mod tests {
     use crate::raw::bootstrap;
 

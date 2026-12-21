@@ -30,7 +30,7 @@ SECTIONS {
         __stack_top = .;
     }
 
-    /* 4 MiB static heap region aligned to 64 KiB for rimalloc::hooks::add_region */
+    /* 4 MiB static heap region aligned to 64 KiB for Allocator::add_region */
     .heap (NOLOAD) : ALIGN(65536) {
         __heap_start = .;
         . += 0x400000;

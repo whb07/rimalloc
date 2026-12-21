@@ -5,35 +5,15 @@
 #![cfg(all(unix, not(miri)))]
 
 use core::alloc::Layout;
-use core::ptr::NonNull;
 use std::sync::mpsc;
 use std::thread;
 
-use rimalloc_core::parts::{ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource};
-use rimalloc_core::{Allocator, Pal, Stats};
+use rimalloc_core::{Allocator, Stats};
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
 
-struct HostCtx;
-
-// SAFETY: each thread gets its own zeroed `ThreadContext` and tears it down on exit.
-unsafe impl ThreadContextSource for HostCtx {
-    fn current() -> NonNull<ThreadContext> {
-        embedder::thread_context(|| unsafe { ALLOC.thread_exit() })
-    }
-}
-
-struct HostPal;
-
-// SAFETY: composes shipped parts over POSIX `mmap` and pthread destructors.
-unsafe impl Pal for HostPal {
-    type Tls = ContextTls<HostCtx>;
-    type Memory = embedder::PosixMemory;
-    type Lock = SpinLock<ManualExit<HostCtx, embedder::StdYield>>;
-    type Threads = ManualExit<HostCtx, embedder::StdYield>;
-    type Services = embedder::PosixServices;
-}
+type HostPal = embedder::PosixPal;
 
 static ALLOC: Allocator<HostPal> = Allocator::new();
 

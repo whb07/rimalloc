@@ -7,33 +7,13 @@
 use core::alloc::Layout;
 use core::ptr::NonNull;
 
-use rimalloc_core::parts::{
-    ContextTls, FixedRegion, ManualExit, SpinLock, ThreadContext, ThreadContextSource,
-};
-use rimalloc_core::{Allocator, Pal};
+use rimalloc_core::Allocator;
+use rimalloc_core::parts::FixedRegion;
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
 
-struct BoardCtx;
-
-// SAFETY: each thread gets its own zeroed `ThreadContext` and tears it down on exit.
-unsafe impl ThreadContextSource for BoardCtx {
-    fn current() -> NonNull<ThreadContext> {
-        embedder::thread_context(|| unsafe { ALLOC.thread_exit() })
-    }
-}
-
-struct BoardPal;
-
-// SAFETY: composes shipped parts; donated regions are exclusively owned.
-unsafe impl Pal for BoardPal {
-    type Tls = ContextTls<BoardCtx>;
-    type Memory = FixedRegion;
-    type Lock = SpinLock<ManualExit<BoardCtx, embedder::StdYield>>;
-    type Threads = ManualExit<BoardCtx, embedder::StdYield>;
-    type Services = embedder::QuietServices;
-}
+type BoardPal = embedder::PosixPal<FixedRegion, embedder::QuietServices>;
 
 static ALLOC: Allocator<BoardPal> = Allocator::new();
 
@@ -41,7 +21,7 @@ const MIB: usize = 1 << 20;
 const BLOCK: usize = MIB;
 
 fn dirty_region(len: usize, fill: u8) -> NonNull<u8> {
-    let (region, _) = embedder::os_alloc(len, 64 << 10).expect("host memory");
+    let region = embedder::os_alloc(len, 64 << 10).expect("host memory");
     // SAFETY: the mapping is fresh, `len` bytes, and exclusively owned.
     unsafe { region.as_ptr().write_bytes(fill, len) };
     region
@@ -71,10 +51,10 @@ fn release(blocks: Vec<NonNull<u8>>, tag: u8) {
     for p in blocks {
         // SAFETY: each block is live, `BLOCK` bytes, and freed once.
         unsafe {
-            let intact = core::slice::from_raw_parts(p.as_ptr(), BLOCK)
-                .iter()
-                .all(|byte| *byte == tag);
-            assert!(intact, "a block was overwritten");
+            assert!(
+                embedder::bytes_all_eq(core::slice::from_raw_parts(p.as_ptr(), BLOCK), tag),
+                "a block was overwritten"
+            );
             ALLOC.deallocate(p, layout);
         }
     }
@@ -114,9 +94,7 @@ fn initialization_refusal_dirty_memory_and_odd_addresses() {
     // SAFETY: the block is read within its size and freed once.
     unsafe {
         assert!(
-            core::slice::from_raw_parts(p, 64 << 10)
-                .iter()
-                .all(|byte| *byte == 0),
+            embedder::bytes_all_eq(core::slice::from_raw_parts(p, 64 << 10), 0),
             "a zeroed allocation holds old bytes"
         );
         ALLOC.deallocate(slice.cast(), zlayout);

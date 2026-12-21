@@ -1,23 +1,15 @@
-#[cfg(all(unix, rimalloc_os_process))]
 use core::num::NonZeroUsize;
-#[cfg(all(unix, rimalloc_os_process))]
 use core::ptr::NonNull;
 
-#[cfg(all(unix, rimalloc_os_process))]
 use rimalloc_core::__raw::os::{alloc_aligned, free, has_overcommit, page_size};
-#[cfg(all(unix, rimalloc_os_process))]
 use rimalloc_core::__raw::ptr::OsMemPtr;
-#[cfg(all(unix, rimalloc_os_process))]
 use rimalloc_core::__raw::scalar::NumaNode;
-#[cfg(all(unix, rimalloc_os_process))]
 use rimalloc_core::{
     CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, ProcessInfo, Services as _,
 };
 
-#[cfg(all(unix, rimalloc_os_process))]
 use crate::pal::ActivePal as P;
 
-#[cfg(all(unix, rimalloc_os_process))]
 #[test]
 fn page_faults_include_memory_touched_for_the_first_time() {
     let page_faults = || <P as Pal>::Services::process_info(ProcessInfo::default()).page_faults;
@@ -28,74 +20,59 @@ fn page_faults_include_memory_touched_for_the_first_time() {
     drop(touched);
 }
 
-#[cfg(all(unix, rimalloc_os_process))]
 #[test]
 fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
-    const CHILD_ENV: &str = "RIMALLOC_TEST_OS_TRIM_STATS_CHILD";
-    if std::env::var_os(CHILD_ENV).is_none() {
-        // Process-wide OS stats are shared across parallel `--lib` tests;
-        // isolate in a dedicated child process so we can assert exact balance.
-        let exe = std::env::current_exe().expect("current test binary");
-        let status = std::process::Command::new(exe)
-            .env(CHILD_ENV, "1")
-            .args([
-                "--exact",
-                "host_tests::os::committed_aligned_os_trim_balances_reserved_and_committed_stats",
-                "--nocapture",
-            ])
-            .status()
-            .expect("spawn os trim stats child");
-        assert!(status.success(), "os trim stats child failed: {status}");
-        return;
-    }
-    unsafe {
-        rimalloc_core::__raw::init::process_init::<P>();
-        let page = page_size::<P>();
-        let size = page;
-        let alignment = page.checked_mul(256).unwrap();
-        assert!(alignment.is_power_of_two());
+    super::run_in_child(
+        "RIMALLOC_TEST_OS_TRIM_STATS_CHILD",
+        "host_tests::os::committed_aligned_os_trim_balances_reserved_and_committed_stats",
+        || unsafe {
+            rimalloc_core::__raw::init::process_init::<P>();
+            let page = page_size::<P>();
+            let size = page;
+            let alignment = page.checked_mul(256).unwrap();
+            assert!(alignment.is_power_of_two());
 
-        let alloc_and_check = || {
-            let alloc = alloc_aligned::<P>(size, alignment, true, false, NumaNode::Any)
-                .expect("aligned OS allocation");
-            let p = alloc.as_ptr();
-            let memid = alloc.memid;
-            let os = memid.as_os().expect("expected OS memid");
-            assert_eq!(os.base.map(OsMemPtr::as_ptr), Some(p));
-            assert_eq!(os.size.get(), size);
-            assert_eq!((p as usize) % alignment, 0);
-            (p, memid)
-        };
+            let alloc_and_check = || {
+                let alloc = alloc_aligned::<P>(size, alignment, true, false, NumaNode::Any)
+                    .expect("aligned OS allocation");
+                let p = alloc.as_ptr();
+                let memid = alloc.memid;
+                let os = memid.as_os().expect("expected OS memid");
+                assert_eq!(os.base.map(OsMemPtr::as_ptr), Some(p));
+                assert_eq!(os.size.get(), size);
+                assert_eq!((p as usize) % alignment, 0);
+                (p, memid)
+            };
 
-        let free_os = |(p, memid)| {
-            free::<P>(p, size, memid);
-        };
+            let free_os = |(p, memid)| {
+                free::<P>(p, size, memid);
+            };
 
-        // Warm process-global OS configuration before measuring.
-        free_os(alloc_and_check());
+            // Warm process-global OS configuration before measuring.
+            free_os(alloc_and_check());
 
-        let baseline = rimalloc_core::__raw::stats::summary::<P>();
+            let baseline = rimalloc_core::__raw::stats::summary::<P>();
 
-        // Repeating 16 rounds would leak 16 * 256 * page_size if over-aligned
-        // prefix/suffix trimming forgot to deduct trimmed bytes from stats.
-        for _ in 0..16 {
-            let p = alloc_and_check();
-            free_os(p);
-        }
+            // Repeating 16 rounds would leak 16 * 256 * page_size if over-aligned
+            // prefix/suffix trimming forgot to deduct trimmed bytes from stats.
+            for _ in 0..16 {
+                let p = alloc_and_check();
+                free_os(p);
+            }
 
-        let after = rimalloc_core::__raw::stats::summary::<P>();
-        assert_eq!(
-            after.reserved_current, baseline.reserved_current,
-            "reserved bytes drifted across aligned OS trim rounds",
-        );
-        assert_eq!(
-            after.committed_current, baseline.committed_current,
-            "committed bytes drifted across aligned OS trim rounds",
-        );
-    }
+            let after = rimalloc_core::__raw::stats::summary::<P>();
+            assert_eq!(
+                after.reserved_current, baseline.reserved_current,
+                "reserved bytes drifted across aligned OS trim rounds",
+            );
+            assert_eq!(
+                after.committed_current, baseline.committed_current,
+                "committed bytes drifted across aligned OS trim rounds",
+            );
+        },
+    );
 }
 
-#[cfg(all(unix, rimalloc_os_process))]
 #[test]
 fn unix_prim_decommit_and_recommit_round_trip() {
     unsafe {
@@ -132,7 +109,7 @@ fn unix_prim_decommit_and_recommit_round_trip() {
 /// Property regression: in `--features secure`, `set_secure_guard_at`
 /// must make unpinned OS-backed guard pages inaccessible (not silently no-op)
 /// and must leave pinned ranges untouched.
-#[cfg(all(feature = "secure", unix, rimalloc_os_process))]
+#[cfg(feature = "secure")]
 #[test]
 fn prop_secure_guard_page_set_and_reset_fallback() {
     use rand::rngs::StdRng;
@@ -207,7 +184,7 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
     }
 }
 
-#[cfg(all(target_os = "linux", rimalloc_os_process, not(miri)))]
+#[cfg(target_os = "linux")]
 #[test]
 fn arena_numa_bind_decides_whether_a_node_mapping_gets_a_placement_policy() {
     use libc::{MPOL_DEFAULT, MPOL_LOCAL, MPOL_PREFERRED};

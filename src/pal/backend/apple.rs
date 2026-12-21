@@ -18,35 +18,26 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
+use core::ffi::CStr;
 #[cfg(not(miri))]
-use core::ffi::c_void;
-use core::ffi::{CStr, c_int};
+use core::ffi::{c_int, c_void};
 #[cfg(not(miri))]
 use core::ptr::NonNull;
 
-use crate::pal::contract;
+#[cfg(miri)]
+use rimalloc_core::parts::SpinLock;
 #[cfg(not(miri))]
-use crate::pal::contract::{
+use rimalloc_core::{
     CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
     ProcessInfo,
 };
-#[cfg(miri)]
-use crate::pal::parts::SpinLock;
-
-#[cfg(any(test, rimalloc_errno))]
-pub(crate) use sys::{EINVAL, ENOMEM};
 
 #[cfg(any(test, rimalloc_errno_get))]
-#[inline(always)]
-pub(crate) fn get_errno() -> c_int {
-    posix::last_errno()
-}
-
+pub(crate) use posix::last_errno as get_errno;
 #[cfg(any(test, rimalloc_errno))]
-#[inline(always)]
-pub(crate) fn set_errno(err: c_int) {
-    posix::set_errno(err);
-}
+pub(crate) use posix::set_errno;
+#[cfg(any(test, rimalloc_errno))]
+pub(crate) use sys::{EINVAL, ENOMEM};
 
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
@@ -55,7 +46,7 @@ pub(crate) struct HostPal;
 
 // SAFETY: composes Darwin TSD TLS, POSIX/Miri memory, os_unfair_lock (SpinLock
 // under Miri), POSIX threads, and libSystem services.
-unsafe impl contract::Pal for HostPal {
+unsafe impl rimalloc_core::Pal for HostPal {
     type Tls = tls::Tls;
     type Memory = Os;
     #[cfg(not(miri))]
@@ -85,7 +76,7 @@ pub(crate) struct Os;
 #[cfg(not(miri))]
 // SAFETY: anonymous `mmap` returns exclusively owned, page-aligned, zeroed
 // memory; `free`/`decommit`/`reset`/`protect` preserve `errno` and never unwind.
-unsafe impl contract::Memory for Os {
+unsafe impl rimalloc_core::Memory for Os {
     const OS_ALLOC_AVAILABLE: bool = true;
     const HAS_VIRTUAL_RESERVE: bool = true;
     const SUPPORTS_ALIGNED_HINT: bool = true;
@@ -151,7 +142,7 @@ unsafe impl contract::Memory for Os {
 }
 
 // SAFETY: Darwin libSystem services never allocate from this allocator or unwind.
-unsafe impl contract::Services for Os {
+unsafe impl rimalloc_core::Services for Os {
     const RANDOM_BUF_DURING_HEAP_INIT: bool = false;
 
     fn abort() -> ! {
@@ -178,12 +169,6 @@ unsafe impl contract::Services for Os {
     }
 
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
-        // SAFETY: `issetugid` takes no arguments, never allocates, and never
-        // modifies `errno`.
-        #[cfg(not(miri))]
-        if unsafe { sys::issetugid() != 0 } {
-            return Ok(None);
-        }
         posix::getenv(name, result)
     }
 

@@ -69,7 +69,7 @@
 //! API:
 //!
 //! ```rust,compile_fail
-//! use rimalloc::{allocator, internal, pal, raw, safe};
+//! use rimalloc::{pal, raw, safe};
 //! ```
 
 #![cfg_attr(rimalloc_sanitizer_runtime, feature(sanitize))]
@@ -84,14 +84,7 @@
         clippy::unwrap_used
     )
 )]
-#![deny(rustdoc::broken_intra_doc_links)]
-#![warn(missing_docs, missing_debug_implementations, rustdoc::bare_urls)]
-
-// `build.rs` defines `rimalloc_os_process` from the flags Cargo reports. Flags that
-// reach only the compiler (`RUSTDOCFLAGS` without `RUSTFLAGS`) would leave the
-// two out of step and silently select a mixed configuration.
-#[cfg(any(all(rimalloc_os_process, miri), not(any(rimalloc_os_process, miri))))]
-compile_error!("cfg `rimalloc_os_process` disagrees with `miri`");
+#![warn(missing_docs, missing_debug_implementations)]
 
 #[cfg(any(feature = "std", miri))]
 extern crate std;

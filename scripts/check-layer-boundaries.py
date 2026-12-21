@@ -316,16 +316,12 @@ OPTIONS_MODULE = "core/src/allocator/options"
 # Core allocator / internal production code must remain generic over `P: Pal`
 # and never bind a concrete platform (`HostPal`, `ActivePal`, `backend::`).
 CORE_PAL_CONCRETE = re.compile(r"\b(?:HostPal|ActivePal)\b|\bbackend::")
-CORE_PAL_EXEMPT: set[str] = set()
 
 
 def check_core_pal_genericity(src_files: list[tuple[str, str]]) -> None:
     offenders = []
     for rel, prod_text in src_files:
-        if (
-            not rel.startswith(("core/src/allocator/", "core/src/internal/"))
-            or rel in CORE_PAL_EXEMPT
-        ):
+        if not rel.startswith(("core/src/allocator/", "core/src/internal/")):
             continue
         code = strip_strings_and_comments(prod_text)
         hits = sorted(set(CORE_PAL_CONCRETE.findall(code)))

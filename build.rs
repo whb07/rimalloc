@@ -319,14 +319,6 @@ fn main() {
     let export_libc_aliases = unix_alias_target && interpose;
     let export_cxx_aliases = unix_alias_target && cxx_overrides;
     let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
-    // The native zero-fill kernels in `core/src/pal/arch.rs`: x86-64 System V with
-    // SSE2 and every aarch64 target, outside Miri and sanitizer runtimes.
-    let zero_asm = !miri
-        && !sanitizer_runtime
-        && (target_arch == "aarch64"
-            || (target_arch == "x86_64"
-                && target_os != "windows"
-                && target_features.split(',').any(|feature| feature == "sse2")));
     let export_msvc_aliases = target_os == "windows"
         && target_features
             .split(',')
@@ -334,20 +326,19 @@ fn main() {
         && !sanitizer_runtime
         && interpose;
     let bench_diagnostics = feature_enabled("BENCH_DIAGNOSTICS");
-    let valgrind = feature_enabled("TRACK_VALGRIND");
-    let asan = feature_enabled("TRACK_ASAN");
     let default_fast_override = target_os == "linux"
         && profile == "release"
         && target_arch == "x86_64"
-        && zero_asm
+        && !miri
+        && target_features.split(',').any(|feature| feature == "sse2")
         && interpose
         && env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none()
         && !sanitizer_runtime
         && !bench_diagnostics
         && !feature_enabled("SECURE")
         && !feature_enabled("GUARDED")
-        && !valgrind
-        && !asan;
+        && !feature_enabled("TRACK_VALGRIND")
+        && !feature_enabled("TRACK_ASAN");
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/macos_interpose.c");
@@ -369,27 +360,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_c_malloc_fast)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_model_trace)");
-    println!("cargo:rustc-check-cfg=cfg(loom)");
-    println!(
-        "cargo:rustc-check-cfg=cfg(rimalloc_model_trace_mutant, values(\"abandoned-local-free\", \"lost-free-count\", \"skip-reconcile\", \"skip-direct-sync\"))"
-    );
     println!("cargo:rustc-check-cfg=cfg(rimalloc_osx_interpose)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_export_libc_aliases)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_export_msvc_aliases)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_export_cxx_aliases)");
-    println!("cargo:rustc-check-cfg=cfg(rimalloc_os_process)");
-    println!("cargo:rustc-check-cfg=cfg(rimalloc_sanitizer_runtime)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno_get)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_no_bootstrap)");
-
-    // `rimalloc_os_process`: the allocator runs in an ordinary OS process, so it has
-    // process teardown, exit statistics and process information, and tests may
-    // spawn children. Not so under Miri. `src/lib.rs` rejects a build where this
-    // disagrees with the flags the compiler was given.
-    if !miri {
-        println!("cargo:rustc-cfg=rimalloc_os_process");
-    }
 
     if export_cxx_aliases {
         println!("cargo:rustc-cfg=rimalloc_export_cxx_aliases");
@@ -407,9 +384,7 @@ fn main() {
     // allocator, as C does; the x86-64 assembly entries already work so.
     // Android keeps it: its thread-local storage is a pthread key, created
     // during initialization.
-    if default_fast_override
-        || (export_libc_aliases && matches!(target_os.as_str(), "linux" | "freebsd"))
-    {
+    if export_libc_aliases && matches!(target_os.as_str(), "linux" | "freebsd") {
         println!("cargo:rustc-cfg=rimalloc_no_bootstrap");
     }
     if apple && c_abi {

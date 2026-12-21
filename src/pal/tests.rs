@@ -1,20 +1,23 @@
-//! Checks the selected backend against the contract in `contract.rs`.
+//! Checks the selected backend against the `rimalloc_core::Pal` contract.
 
-#[cfg(all(target_os = "macos", rimalloc_os_process))]
+#[cfg(all(target_os = "macos", not(miri)))]
 mod apple;
-#[cfg(all(target_os = "macos", rimalloc_os_process))]
+#[cfg(all(target_os = "macos", not(miri)))]
 mod sys_apple;
-#[cfg(all(target_os = "freebsd", rimalloc_os_process))]
+#[cfg(all(target_os = "freebsd", not(miri)))]
 mod sys_freebsd;
-#[cfg(all(any(target_os = "linux", target_os = "android"), rimalloc_os_process))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
 pub(crate) mod sys_linux;
-#[cfg(all(windows, rimalloc_os_process))]
+#[cfg(all(windows, not(miri)))]
 mod sys_windows;
 
 use core::ptr;
 
-use super::{ActivePal as P, Pal, ThreadSlot, Tls as _};
+use super::ActivePal as P;
 use rimalloc_core::__raw::config::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
+#[cfg(all(unix, not(miri)))]
+use rimalloc_core::{Memory as _, Services as _};
+use rimalloc_core::{Pal, ThreadSlot, Tls as _};
 
 type ActiveTls = <P as Pal>::Tls;
 
@@ -155,7 +158,7 @@ fn a_slot_is_private_to_its_thread() {
 
 /// An explicit `thread_done` must disarm the exit hook, or the destructor
 /// would run on a heap that has already been released.
-#[cfg(all(unix, rimalloc_os_process))]
+#[cfg(all(unix, not(miri)))]
 #[test]
 fn explicit_thread_done_disarms_the_exit_hook() {
     use rimalloc_core::__raw::init::{thread_done, thread_init};
@@ -184,14 +187,14 @@ fn explicit_thread_done_disarms_the_exit_hook() {
     );
 }
 
-#[cfg(rimalloc_os_process)]
+#[cfg(not(miri))]
 #[test]
 fn process_hooks_are_registered_with_the_loader() {
     // The attach hook is what ends preloading.
     assert!(!rimalloc_core::__raw::init::is_preloading());
 }
 
-#[cfg(all(unix, rimalloc_os_process))]
+#[cfg(all(unix, not(miri)))]
 #[test]
 fn write_stderr_preserves_errno_even_when_write_fails() {
     // Isolate FD 2 manipulation in a subprocess so parallel unit tests in the
@@ -202,7 +205,6 @@ fn write_stderr_preserves_errno_even_when_write_fails() {
         unsafe {
             assert_eq!(libc::close(2), 0);
             *super::backend::sys::errno_location() = 42;
-            use rimalloc_core::Services as _;
             <P as Pal>::Services::write_stderr(b"errno-check");
             let after = *super::backend::sys::errno_location();
             *super::backend::sys::errno_location() = 0;
@@ -224,14 +226,13 @@ fn write_stderr_preserves_errno_even_when_write_fails() {
     assert!(status.success(), "child process failed: {status}");
 }
 
-#[cfg(all(unix, rimalloc_os_process))]
+#[cfg(all(unix, not(miri)))]
 #[test]
 fn decommit_failure_returns_err() {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     // Unaligned address (1 byte into a page) makes `madvise` fail with EINVAL
     // without touching any valid mapping.
     let invalid = core::ptr::NonNull::new(ptr::without_provenance_mut::<u8>(page + 1)).unwrap();
-    use super::Memory as _;
     // SAFETY: testing error path of `Memory::decommit` on an invalid unaligned address.
     let res = unsafe { <P as Pal>::Memory::decommit(invalid, page) };
     assert!(res.is_err(), "unaligned decommit must fail");
@@ -242,7 +243,7 @@ fn decommit_failure_returns_err() {
 /// process: changing the environment in this multi-threaded test binary would
 /// race other tests reading it.
 #[cfg(all(
-    rimalloc_os_process,
+    not(miri),
     any(target_os = "linux", target_os = "macos", target_os = "freebsd")
 ))]
 #[test]
@@ -265,7 +266,6 @@ fn getenv_reports_too_long_present_and_missing() {
         assert!(status.success(), "getenv child failed: {status}");
         return;
     }
-    use rimalloc_core::Services as _;
     let mut small = [0u8; 65];
     assert_eq!(
         <P as Pal>::Services::getenv(c"rimalloc_test_long_env", &mut small),

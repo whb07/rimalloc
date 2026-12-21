@@ -31,8 +31,8 @@ struct ReusePal;
 unsafe impl Pal for ReusePal {
     type Tls = ContextTls<SharedCtx>;
     type Memory = embedder::PosixMemory;
-    type Lock = SpinLock<ManualExit<SharedCtx, embedder::StdYield>>;
-    type Threads = ManualExit<SharedCtx, embedder::StdYield>;
+    type Lock = SpinLock<ManualExit<embedder::StdYield>>;
+    type Threads = ManualExit<embedder::StdYield>;
     type Services = embedder::PosixServices;
 }
 

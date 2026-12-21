@@ -6,10 +6,9 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rimalloc_core::parts::{ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource};
 use rimalloc_core::{
     Allocator, CommitOutcome, Config, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest,
-    OsError, PageAccess, Pal,
+    OsError, PageAccess,
 };
 
 #[path = "support/pal_embedder.rs"]
@@ -21,15 +20,6 @@ mod embedder;
 static TIGHT_VM_64K_ONLY: AtomicBool = AtomicBool::new(false);
 static OVERRESERVE_REJECTS: AtomicUsize = AtomicUsize::new(0);
 static EXACT_64K_GRANTS: AtomicUsize = AtomicUsize::new(0);
-
-struct LowVmCtx;
-
-// SAFETY: one zeroed `ThreadContext` per thread with pthread teardown.
-unsafe impl ThreadContextSource for LowVmCtx {
-    fn current() -> NonNull<ThreadContext> {
-        embedder::thread_context(|| unsafe { ALLOC.thread_exit() })
-    }
-}
 
 struct LowVmMemory;
 
@@ -56,13 +46,12 @@ unsafe impl Memory for LowVmMemory {
                 OVERRESERVE_REJECTS.fetch_add(1, Ordering::Relaxed);
                 return Err(OsError::ENOMEM);
             }
-            let (ptr, is_zero) =
-                embedder::os_alloc(req.size.get(), SLICE).ok_or(OsError::ENOMEM)?;
+            let ptr = embedder::os_alloc(req.size.get(), SLICE).ok_or(OsError::ENOMEM)?;
             EXACT_64K_GRANTS.fetch_add(1, Ordering::Relaxed);
             return Ok(OsAlloc {
                 ptr,
                 is_large: false,
-                is_zero,
+                is_zero: true,
             });
         }
         // SAFETY: forwarded to `PosixMemory`.
@@ -95,16 +84,7 @@ unsafe impl Memory for LowVmMemory {
     }
 }
 
-struct LowVmPal;
-
-// SAFETY: composes shipped parts upholding all `Pal` obligations.
-unsafe impl Pal for LowVmPal {
-    type Tls = ContextTls<LowVmCtx>;
-    type Memory = LowVmMemory;
-    type Lock = SpinLock<ManualExit<LowVmCtx, embedder::StdYield>>;
-    type Threads = ManualExit<LowVmCtx, embedder::StdYield>;
-    type Services = embedder::PosixServices;
-}
+type LowVmPal = embedder::PosixPal<LowVmMemory>;
 
 static ALLOC: Allocator<LowVmPal> = Allocator::new();
 

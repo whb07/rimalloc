@@ -62,8 +62,8 @@ struct VirtPal;
 unsafe impl Pal for VirtPal {
     type Tls = ContextTls<VirtCtx>;
     type Memory = FixedRegion<0x4000_0000, 25, { 2 << 20 }>;
-    type Lock = SpinLock<ManualExit<VirtCtx>>;
-    type Threads = ManualExit<VirtCtx>;
+    type Lock = SpinLock<ManualExit>;
+    type Threads = ManualExit;
     type Services = VirtServices;
 }
 
@@ -97,14 +97,6 @@ fn semihosting_exit(code: usize) -> ! {
             options(noreturn)
         );
     }
-}
-
-#[inline(always)]
-fn read_daif() -> usize {
-    let daif: usize;
-    // SAFETY: reading DAIF at EL1 is side-effect-free.
-    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
-    daif
 }
 
 #[inline(always)]
@@ -159,9 +151,6 @@ _start:
     add x0, x0, :lo12:__exception_vectors
     msr vbar_el1, x0
     isb
-
-    // Clear DAIF IRQ mask so we can verify real hardware IRQ save/restore.
-    msr daifclr, #2
 
     // Set up kernel stack.
     ldr x0, =__stack_top
@@ -218,10 +207,8 @@ extern "C" fn el1_fault_abort() -> ! {
 extern "C" fn kmain() -> ! {
     uart_writeln("rimalloc bare-metal aarch64 kernel starting...");
 
-    // Verify Stage-1 MMU is active (Normal memory for exclusive atomics) and
-    // IRQ bit (bit 7 in DAIF) starts clear.
+    // Verify Stage-1 MMU is active (Normal memory for exclusive atomics).
     assert_eq!(read_sctlr_el1() & 1, 1, "Stage-1 EL1 MMU must be enabled");
-    assert_eq!(read_daif() & (1 << 7), 0, "IRQ bit should start clear");
 
     // Pre-fill the 4 MiB static RAM region with non-zero poison (`0xA5`) before
     // donating it with `is_zero = false` so `alloc_zeroed` and
@@ -235,7 +222,6 @@ extern "C" fn kmain() -> ! {
         GLOBAL.add_region(NonNull::new_unchecked(heap_start), heap_len, false)
     };
     assert!(donated, "failed to donate 4 MiB kernel heap");
-    assert_eq!(read_daif() & (1 << 7), 0, "IRQ bit must remain unmasked");
 
     // 1. Box, Vec, String, and BTreeMap via #[global_allocator].
     let boxed = Box::new(0xDEAD_BEEF_CAFE_BABEu64);
@@ -297,15 +283,13 @@ extern "C" fn kmain() -> ! {
     assert!(!unsafe { GLOBAL.try_free_atomic(NonNull::new_unchecked(anchor)) });
     unsafe { GLOBAL.dealloc(anchor, small) };
 
-    // 4. `Stats::capture::<VirtPal>()` runs without masking interrupts.
+    // 4. `Stats::capture::<VirtPal>()` reports the donated arena and active thread.
     let snap = Stats::capture::<VirtPal>();
     assert!(snap.reserved_bytes > 0);
     assert!(snap.committed_bytes >= snap.reserved_bytes);
     assert!(snap.arena_count >= 1);
     assert!(snap.pages_active >= 1);
     assert!(snap.active_threads >= 1);
-
-    assert_eq!(read_daif() & (1 << 7), 0);
 
     uart_writeln("OK: rimalloc bare-metal aarch64 kernel test passed");
     semihosting_exit(0)

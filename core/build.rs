@@ -146,8 +146,6 @@ fn main() {
     println!(
         "cargo:rustc-check-cfg=cfg(rimalloc_model_trace_mutant, values(\"abandoned-local-free\", \"lost-free-count\", \"skip-reconcile\", \"skip-direct-sync\"))"
     );
-    println!("cargo:rustc-check-cfg=cfg(rimalloc_sanitizer_runtime)");
-    println!("cargo:rustc-check-cfg=cfg(loom)");
 
     // `rimalloc_tso`: every store has release ordering (x86's total store
     // order), so a release store costs nothing over a plain one.

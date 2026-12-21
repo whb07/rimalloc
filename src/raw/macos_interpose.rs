@@ -145,7 +145,6 @@ pub extern "C" fn __rimalloc_macos_fork_reopen() {
     rimalloc_core::__raw::atomic::fork_reopen();
 }
 
-#[cfg(target_vendor = "apple")]
 core::arch::global_asm!(
     ".private_extern ___rimalloc_macos_malloc",
     ".private_extern ___rimalloc_macos_zalloc",

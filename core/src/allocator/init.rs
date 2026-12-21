@@ -106,15 +106,14 @@ static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta::new_main(static_a
 )));
 
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
-static BOUND_PAL_READY: AtomicBool = AtomicBool::new(false);
 static BOUND_PAL: SyncCell<Option<TypeId>> = SyncCell::new(None);
 
 /// Enforces `Pal` obligation 11: at most one `Pal` type is used in a process.
 #[inline]
 pub(crate) fn check_bound_pal<P: Pal>() {
-    if BOUND_PAL_READY.load(Ordering::Acquire) {
+    if PROCESS_INITIALIZED.load(Ordering::Acquire) {
         // SAFETY: `BOUND_PAL` is written once inside `PROCESS_INIT` before
-        // `BOUND_PAL_READY` is published with `Release`, and never mutated after.
+        // `PROCESS_INITIALIZED` is published with `Release`, and never mutated after.
         if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
             P::Services::abort();
         }
@@ -123,11 +122,11 @@ pub(crate) fn check_bound_pal<P: Pal>() {
 
 fn bind_pal<P: Pal>() {
     // SAFETY: called strictly once inside `PROCESS_INIT.call_once::<P>` before
-    // `BOUND_PAL_READY` is stored with `Release`.
+    // `PROCESS_INITIALIZED` is stored with `Release`.
     unsafe {
         *BOUND_PAL.as_ptr() = Some(TypeId::of::<P>());
     }
-    BOUND_PAL_READY.store(true, Ordering::Release);
+    PROCESS_INITIALIZED.store(true, Ordering::Release);
 }
 
 #[inline]
@@ -179,7 +178,6 @@ unsafe fn process_init_inner<P: Pal>() {
     PROCESS_INIT.call_once::<P>(|| {
         unsafe {
             bind_pal::<P>();
-            PROCESS_INITIALIZED.store(true, Ordering::Release);
             subproc::main_init::<P>();
             stats::init::<P>();
             os::init::<P>();
@@ -341,18 +339,7 @@ pub unsafe fn process_done<P: Pal>() {
     }
 }
 
-/// Quiesces allocator fork-sensitive critical sections before `fork(2)`.
-#[inline]
-pub(crate) fn fork_prepare<P: Pal>() {
-    crate::internal::atomic::fork_prepare::<P>();
-}
-
-/// Reopens allocator fork-sensitive critical sections after `fork(2)` (in both
-/// parent and child).
-#[inline]
-pub(crate) fn fork_reopen() {
-    crate::internal::atomic::fork_reopen();
-}
+pub(crate) use crate::internal::atomic::{fork_prepare, fork_reopen};
 
 #[cfg(test)]
 pub(crate) mod tests {

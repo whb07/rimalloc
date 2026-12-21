@@ -12,7 +12,7 @@ mod lazy_key;
 
 use lazy_key::LazyKey;
 
-use crate::pal::contract::{self, ThreadSlot};
+use rimalloc_core::ThreadSlot;
 
 static KEYS: [LazyKey; ThreadSlot::COUNT] = [const { LazyKey::new() }; ThreadSlot::COUNT];
 
@@ -20,7 +20,7 @@ pub(crate) struct Tls;
 
 // SAFETY: bionic keeps pthread key values in the TCB without allocating on
 // get/set; `tpidr_el0` is unique per live thread and pointer-aligned.
-unsafe impl contract::Tls for Tls {
+unsafe impl rimalloc_core::Tls for Tls {
     const INIT_AS_NULL: bool = true;
     const LAZY_COLD_SLOTS: bool = true;
 

@@ -123,7 +123,7 @@ unsafe impl Memory for StdAllocMemory {
 #[test]
 fn ready_made_parts_pass_conformance_checks() {
     check_tls::<ContextTls<ThreadLocalCtx>>().expect("ContextTls conformance");
-    check_lock::<SpinLock<ManualExit<ThreadLocalCtx, StdYield>>>().expect("SpinLock conformance");
+    check_lock::<SpinLock<ManualExit<StdYield>>>().expect("SpinLock conformance");
     check_lock::<WaitLock<CondvarWait>>().expect("WaitLock conformance");
     check_memory::<FixedRegion>().expect("FixedRegion default conformance");
     check_memory::<FixedRegion<0x4000_0000, 25, { 2 << 20 }>>()

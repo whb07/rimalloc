@@ -112,59 +112,59 @@ def cargo_check(
     return result.returncode == 0, errors
 
 
+def run_row(
+    pkg: str,
+    target: str,
+    features: tuple[str, ...],
+    status: str,
+    rejection_marker: str,
+) -> tuple[bool, str]:
+    label = (
+        f"{target} [{','.join(features) or 'no features'}]"
+        if pkg == "rimalloc"
+        else f"{pkg}:{target}"
+    )
+    ok, errors = cargo_check(target, features, pkg=pkg)
+    if status == REQUIRED:
+        verdict = ok
+        detail = "" if ok else f"{len(errors)} error(s): {errors[0]}"
+    elif status == EXPECTED_FAIL:
+        verdict = not ok
+        detail = "" if not ok else "now builds; promote this row to required"
+    else:
+        verdict = not ok and len(errors) == 1 and rejection_marker in errors[0]
+        detail = "" if verdict else f"want exactly one compile_error!, got {len(errors)} error(s)"
+        if not verdict and errors:
+            detail += f": {errors[0]}"
+    kind = status if pkg == "rimalloc" else f"core-{status}"
+    print(f"{'ok  ' if verdict else 'FAIL'} {kind:13} {label}{' -- ' + detail if detail else ''}")
+    return verdict, label
+
+
 def main() -> int:
     if sys.argv[1:] == ["--list-targets"]:
         print("\n".join(targets()))
         return 0
 
     only = set(sys.argv[1:])
-    failures = []
-    for target, features, status in MATRIX:
-        if only and target not in only:
-            continue
-        label = f"{target} [{','.join(features) or 'no features'}]"
-        ok, errors = cargo_check(target, features)
-        if status == REQUIRED:
-            verdict = ok
-            detail = "" if ok else f"{len(errors)} error(s): {errors[0]}"
-        elif status == EXPECTED_FAIL:
-            verdict = not ok
-            detail = "" if not ok else "now builds; promote this row to required"
-        else:
-            verdict = not ok and len(errors) == 1 and REJECTION_MARKER in errors[0]
-            detail = "" if verdict else f"want exactly one compile_error!, got {len(errors)} error(s)"
-            if not verdict and errors:
-                detail += f": {errors[0]}"
-        print(f"{'ok  ' if verdict else 'FAIL'} {status:13} {label}{' -- ' + detail if detail else ''}")
-        if not verdict:
-            failures.append(label)
-
-    if failures:
-        print(f"compile matrix failed for {len(failures)} row(s)", file=sys.stderr)
-        return 1
-
     # `rimalloc-core` compiles on every 64-bit little-endian target with 64-bit
     # atomics (even OSes without a hosted backend, such as aarch64-apple-ios),
     # and rejects 32-bit targets with a single compile_error!.
     core_required = [*HOSTED_GATED, *HOSTED_PORTED, *FREESTANDING_GATED, "aarch64-apple-ios"]
     core_rejected = [t for t in REJECTED_TARGETS if t != "aarch64-apple-ios"]
-    for target in core_required:
+    rows = [
+        *[("rimalloc", t, f, s, REJECTION_MARKER) for t, f, s in MATRIX],
+        *[("rimalloc-core", t, NO_FEATURES, REQUIRED, "") for t in core_required],
+        *[("rimalloc-core", t, NO_FEATURES, REJECTED, "rimalloc-core requires") for t in core_rejected],
+    ]
+
+    failures = []
+    for pkg, target, features, status, marker in rows:
         if only and target not in only:
             continue
-        ok, errors = cargo_check(target, NO_FEATURES, pkg="rimalloc-core")
-        detail = "" if ok else f"{len(errors)} error(s): {errors[0]}"
-        print(f"{'ok  ' if ok else 'FAIL'} core-required {target}{' -- ' + detail if detail else ''}")
-        if not ok:
-            failures.append(f"rimalloc-core:{target}")
-    for target in core_rejected:
-        if only and target not in only:
-            continue
-        ok, errors = cargo_check(target, NO_FEATURES, pkg="rimalloc-core")
-        verdict = not ok and len(errors) == 1 and "rimalloc-core requires" in errors[0]
-        detail = "" if verdict else f"want exactly one compile_error!, got {len(errors)} error(s)"
-        print(f"{'ok  ' if verdict else 'FAIL'} core-rejected {target}{' -- ' + detail if detail else ''}")
+        verdict, label = run_row(pkg, target, features, status, marker)
         if not verdict:
-            failures.append(f"rimalloc-core:{target}")
+            failures.append(label)
 
     if failures:
         print(f"compile matrix failed for {len(failures)} row(s)", file=sys.stderr)

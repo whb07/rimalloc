@@ -63,12 +63,16 @@ impl HeldPage<'_> {
         unsafe { EncodedBlockIter::<P>::new(self.ptr(), list) }.any(|block| block == elem)
     }
 
-    /// Whether `block` is on one of this page's free lists, with a report if so.
-    fn scan_lists_for_double_free<P: Pal>(self, block: BlockPtr) -> bool {
-        if self.free_list_contains::<P>(self.free().head(), block)
+    /// Whether `block` is on one of this page's free lists.
+    fn is_in_any_free_list<P: Pal>(self, block: BlockPtr) -> bool {
+        self.free_list_contains::<P>(self.free().head(), block)
             || self.free_list_contains::<P>(self.local_free().head(), block)
             || self.free_list_contains::<P>(self.thread_free_head(), block)
-        {
+    }
+
+    /// Whether `block` is on one of this page's free lists, with a report if so.
+    fn scan_lists_for_double_free<P: Pal>(self, block: BlockPtr) -> bool {
+        if self.is_in_any_free_list::<P>(block) {
             let block_size = self.block_size().get();
             error_message::<P>(
                 DiagnosticError::Recoverable,
@@ -82,13 +86,13 @@ impl HeldPage<'_> {
         false
     }
 
-    /// Whether `block` appears on one of this page's free lists, without
-    /// emitting diagnostic output (for lock-free `try_free_atomic`).
-    fn is_probable_double_free<P: Pal>(self, block: LiveBlock<'_>) -> bool {
+    /// Whether encoded-freelist double-free checking is active and `block`'s
+    /// first word decodes to an aligned pointer inside this page's block area
+    /// (or null).
+    fn has_encoded_free_link(self, block: BlockPtr) -> bool {
         if !ENCODE_FREELIST || (!SECURE_MODE && !DEBUG_MODE) {
             return false;
         }
-        let block = block.block();
         // SAFETY: the block lies in a page's block area, so its first word is
         // readable whether or not it is really still allocated.
         if let Some(next) = unsafe { block.next(self.ptr()) } {
@@ -99,31 +103,22 @@ impl HeldPage<'_> {
                 return false;
             }
         }
-        self.free_list_contains::<P>(self.free().head(), block)
-            || self.free_list_contains::<P>(self.local_free().head(), block)
-            || self.free_list_contains::<P>(self.thread_free_head(), block)
+        true
+    }
+
+    /// Whether `block` appears on one of this page's free lists, without
+    /// emitting diagnostic output (for lock-free `try_free_atomic`).
+    fn is_probable_double_free<P: Pal>(self, block: LiveBlock<'_>) -> bool {
+        let block = block.block();
+        self.has_encoded_free_link(block) && self.is_in_any_free_list::<P>(block)
     }
 
     /// Whether `block`, which its owner says it is freeing, is in fact already
     /// free. Checked only when free lists are encoded: a block whose first word
     /// decodes to a pointer into this page is looked up in the page's lists.
     fn check_double_free<P: Pal>(self, block: LiveBlock<'_>) -> bool {
-        if !ENCODE_FREELIST || (!SECURE_MODE && !DEBUG_MODE) {
-            return false;
-        }
-
         let block = block.block();
-        // SAFETY: the block lies in a page's block area, so its first word is
-        // readable whether or not it is really still allocated.
-        if let Some(next) = unsafe { block.next(self.ptr()) } {
-            let next_raw = next.as_ptr();
-            if !next_raw.addr().is_multiple_of(INTPTR_SIZE)
-                || !self.area().is_some_and(|area| area.contains(next_raw))
-            {
-                return false;
-            }
-        }
-        self.scan_lists_for_double_free::<P>(block)
+        self.has_encoded_free_link(block) && self.scan_lists_for_double_free::<P>(block)
     }
 }
 
@@ -746,19 +741,13 @@ pub unsafe fn try_free_atomic<P: Pal>(ptr: core::ptr::NonNull<u8>) -> bool {
     if !p.addr().is_multiple_of(INTPTR_SIZE) && !page_ref.has_interior_pointers() {
         return false;
     }
-    // SAFETY: `p` is non-null and lies in `page_ptr`.
-    let user = unsafe { UserPtr::new_unchecked(ptr.as_ptr()) };
-    let live_ptr = unsafe { LivePtr::new_unchecked(page_ptr, user) };
-    let block = if page_ref.has_interior_pointers() || SECURE_MODE {
-        live_ptr.block_start()
-    } else {
-        // SAFETY: `p` is the block start of a live allocation in `page_ptr`.
-        unsafe { page_ref.start().block_at(p.addr()) }
-    };
-    // SAFETY: `block` is a live block of `page_ref`; bail out if guarded.
-    if unsafe { block.is_guarded(user) } {
+    // SAFETY: `ptr` is non-null and lies in `page_ptr`.
+    let located = unsafe { LivePtr::new_unchecked(page_ptr, UserPtr::new_unchecked(ptr.as_ptr())) }
+        .locate(SECURE_MODE, false);
+    if located.is_guarded() {
         return false;
     }
+    let block = located.block();
 
     // SAFETY: `page_ptr` is live and `thread_id::<P>()` returns the current context's ID.
     let route = unsafe { page_ptr.snapshot_free_route(thread_id::<P>()) };
@@ -768,8 +757,7 @@ pub unsafe fn try_free_atomic<P: Pal>(ptr: core::ptr::NonNull<u8>) -> bool {
             if held.used().get() <= 1 {
                 return false;
             }
-            // SAFETY: `block` is a live non-guarded block of `held`.
-            let live = unsafe { LiveBlock::new_unchecked(held.live(), block, false) };
+            let live = located.live_block();
             if !live.verify_padding_ok() || held.is_probable_double_free::<P>(live) {
                 return false;
             }

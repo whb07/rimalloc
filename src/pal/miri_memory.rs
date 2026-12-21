@@ -11,8 +11,8 @@ use core::ptr::NonNull;
 use std::sync::Mutex;
 
 use super::Os;
-use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
+use rimalloc_core::{
+    CommitOutcome, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError, PageAccess,
 };
 
 const PAGE_SIZE: usize = 4096;
@@ -23,7 +23,7 @@ static LIVE: Mutex<Vec<(usize, Layout)>> = Mutex::new(Vec::new());
 
 // SAFETY: Miri allocations are exclusively owned, page-aligned, zeroed, and
 // tracked until `free` releases them.
-unsafe impl contract::Memory for Os {
+unsafe impl Memory for Os {
     const OS_ALLOC_AVAILABLE: bool = true;
     const SUPPORTS_ALIGNED_HINT: bool = false;
     const HAS_VIRTUAL_RESERVE: bool = false;

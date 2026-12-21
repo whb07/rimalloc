@@ -26,76 +26,47 @@ use core::ffi::{CStr, c_int, c_long, c_void};
 use core::ptr;
 #[cfg(not(miri))]
 use core::ptr::NonNull;
+#[cfg(not(miri))]
+use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(miri))]
-use core::sync::atomic::{AtomicU32, AtomicUsize};
 
-use crate::pal::contract;
-#[cfg(all(target_os = "linux", not(miri)))]
-use crate::pal::contract::NumaNodeMask;
-#[cfg(not(miri))]
-use crate::pal::contract::{
-    CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
-    ProcessInfo,
-};
 #[cfg(all(target_os = "linux", not(miri)))]
 use crate::pal::cpu_nodes::CpuNodeCache;
-#[cfg(miri)]
-use crate::pal::parts::SpinLock;
-#[cfg(not(miri))]
-use crate::pal::parts::{WaitLock, WaitWord};
 #[cfg(not(miri))]
 use rimalloc_core::__raw::config::MIB;
 #[cfg(all(target_os = "linux", not(miri)))]
 use rimalloc_core::__raw::stack_str::StackStr;
+#[cfg(all(target_os = "linux", not(miri)))]
+use rimalloc_core::NumaNodeMask;
+#[cfg(miri)]
+use rimalloc_core::parts::SpinLock;
+#[cfg(not(miri))]
+use rimalloc_core::parts::WaitLock;
+#[cfg(not(miri))]
+use rimalloc_core::{
+    CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
+    ProcessInfo,
+};
 
+#[cfg(any(test, rimalloc_errno_get))]
+pub(crate) use posix::last_errno as get_errno;
+#[cfg(any(test, rimalloc_errno))]
+pub(crate) use posix::set_errno;
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 
-#[cfg(any(test, rimalloc_errno_get))]
-#[inline(always)]
-pub(crate) fn get_errno() -> c_int {
-    posix::last_errno()
-}
-
-#[cfg(any(test, rimalloc_errno))]
-#[inline(always)]
-pub(crate) fn set_errno(err: c_int) {
-    posix::set_errno(err);
-}
-
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
-
-#[cfg(not(miri))]
-pub(crate) struct SysWait;
-
-// SAFETY: `sys::futex_wait` sleeps while `*word == expected` and `futex_wake`
-// wakes one waiter; both preserve `errno` and never allocate or unwind.
-#[cfg(not(miri))]
-unsafe impl WaitWord for SysWait {
-    #[inline]
-    fn wait(word: &AtomicU32, expected: u32) {
-        // SAFETY: `word` lives inside a live `LockWord`.
-        unsafe { sys::futex_wait(word.as_ptr(), expected) };
-    }
-
-    #[inline]
-    fn wake_one(word: &AtomicU32) {
-        // SAFETY: `word` lives inside a live `LockWord`.
-        unsafe { sys::futex_wake(word.as_ptr(), 1) };
-    }
-}
 
 pub(crate) struct HostPal;
 
 // SAFETY: composes Linux/Android ELF/pthread TLS, POSIX/Miri memory, futex
 // WaitLock (SpinLock under Miri), POSIX threads, and Linux services.
-unsafe impl contract::Pal for HostPal {
+unsafe impl rimalloc_core::Pal for HostPal {
     type Tls = tls::Tls;
     type Memory = Os;
     #[cfg(not(miri))]
-    type Lock = WaitLock<SysWait>;
+    type Lock = WaitLock<posix::SysWait>;
     #[cfg(miri)]
     type Lock = SpinLock<Os>;
     type Threads = Os;
@@ -433,28 +404,12 @@ unsafe fn mbind_preferred(ptr: NonNull<u8>, size: usize, node: u8) {
 #[cfg(all(target_os = "android", not(miri)))]
 unsafe fn mbind_preferred(_ptr: NonNull<u8>, _size: usize, _node: u8) {}
 
-#[cfg(not(miri))]
-#[inline]
-fn is_secure_execution() -> bool {
-    let _preserve = posix::PreserveErrno::enter();
-    // SAFETY: `getauxval` reads the kernel auxiliary vector without allocating
-    // or unwinding; `PreserveErrno` keeps caller `errno` untouched if a libc
-    // sets `ENOENT`.
-    unsafe { sys::getauxval(sys::AT_SECURE) != 0 }
-}
-
-#[cfg(miri)]
-#[inline]
-fn is_secure_execution() -> bool {
-    false
-}
-
 pub(crate) struct Os;
 
 #[cfg(not(miri))]
 // SAFETY: anonymous `mmap` returns exclusively owned, page-aligned, zeroed
 // memory; `free`/`decommit`/`reset`/`protect` preserve `errno` and never unwind.
-unsafe impl contract::Memory for Os {
+unsafe impl rimalloc_core::Memory for Os {
     const OS_ALLOC_AVAILABLE: bool = true;
     const HAS_VIRTUAL_RESERVE: bool = true;
     const SUPPORTS_ALIGNED_HINT: bool = true;
@@ -559,7 +514,7 @@ unsafe impl contract::Memory for Os {
 }
 
 // SAFETY: Linux/Android services never allocate from this allocator or unwind.
-unsafe impl contract::Services for Os {
+unsafe impl rimalloc_core::Services for Os {
     /// bionic's `getenv` is not usable while the process is still loading.
     const GETENV_DURING_PRELOAD: bool = cfg!(not(target_os = "android"));
 
@@ -642,9 +597,6 @@ unsafe impl contract::Services for Os {
 
     #[cfg(target_os = "linux")]
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
-        if is_secure_execution() {
-            return Ok(None);
-        }
         posix::getenv(name, result)
     }
 
@@ -652,7 +604,7 @@ unsafe impl contract::Services for Os {
     /// spelling of the name.
     #[cfg(target_os = "android")]
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
-        if is_secure_execution() {
+        if posix::is_secure_execution() {
             return Ok(None);
         }
         // SAFETY: `name` is nul-terminated.

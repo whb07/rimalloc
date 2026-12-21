@@ -2,7 +2,8 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
 
 use super::{AllocError, Config, Heap, Rimalloc, Stats};
-use crate::pal::{ActivePal as P, Memory as _, Pal};
+use crate::pal::ActivePal as P;
+use rimalloc_core::{Memory as _, Pal};
 
 #[test]
 fn rimalloc_allocate_grow_shrink_and_zeroed() {

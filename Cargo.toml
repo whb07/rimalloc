@@ -158,9 +158,7 @@ rimalloc-core = { path = "core", version = "=0.1.0", default-features = false }
 [dev-dependencies]
 criterion = "0.5"
 libc = "0.2"
-loom = "0.7.2"
 rand = "0.8"
-static_assertions = "1"
 
 # The reference the Windows bindings in `src/pal/sys/windows.rs` are checked
 # against, as `libc` is for the Unix backends.

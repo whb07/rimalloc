@@ -102,8 +102,8 @@ mod board {
     unsafe impl Pal for BoardPal {
         type Tls = ContextTls<BoardCtx>;
         type Memory = FixedRegion;
-        type Lock = SpinLock<ManualExit<BoardCtx>>;
-        type Threads = ManualExit<BoardCtx>;
+        type Lock = SpinLock<ManualExit>;
+        type Threads = ManualExit;
         type Services = BoardServices;
     }
 

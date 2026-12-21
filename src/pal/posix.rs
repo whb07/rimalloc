@@ -10,16 +10,20 @@ use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 #[cfg(not(miri))]
 use core::sync::atomic::AtomicI32;
+#[cfg(all(
+    not(miri),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::sys;
-use crate::pal::contract;
-#[cfg(not(miri))]
-use crate::pal::contract::{
-    CommitMode, CommitOutcome, DecommitOutcome, MemConfig, OsError, PageAccess, ProcessInfo,
-};
 #[cfg(not(miri))]
 use rimalloc_core::__raw::internal::{DEBUG_MODE, SECURE_MODE};
+#[cfg(not(miri))]
+use rimalloc_core::{
+    CommitMode, CommitOutcome, DecommitOutcome, MemConfig, OsError, PageAccess, ProcessInfo,
+};
 
 /// Saves and restores the calling thread's `errno` on drop.
 pub(crate) struct PreserveErrno(c_int);
@@ -324,11 +328,64 @@ pub(crate) fn write_stderr(bytes: &[u8]) {
     }
 }
 
+#[cfg(all(
+    not(miri),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
+pub(crate) struct SysWait;
+
+// SAFETY: `sys::futex_wait` sleeps while `*word == expected` and `futex_wake`
+// wakes one waiter; both preserve `errno` and never allocate or unwind.
+#[cfg(all(
+    not(miri),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
+unsafe impl rimalloc_core::parts::WaitWord for SysWait {
+    #[inline]
+    fn wait(word: &AtomicU32, expected: u32) {
+        // SAFETY: `word` lives inside a live `LockWord`.
+        unsafe { sys::futex_wait(word.as_ptr(), expected) };
+    }
+
+    #[inline]
+    fn wake_one(word: &AtomicU32) {
+        // SAFETY: `word` lives inside a live `LockWord`.
+        unsafe { sys::futex_wake(word.as_ptr(), 1) };
+    }
+}
+
+/// Returns `true` when the process is executing with elevated privileges
+/// (setuid/setgid/capabilities) so environment-driven tuning must be ignored.
+#[inline]
+pub(crate) fn is_secure_execution() -> bool {
+    #[cfg(miri)]
+    {
+        false
+    }
+    #[cfg(all(not(miri), any(target_os = "macos", target_os = "freebsd")))]
+    {
+        // SAFETY: `issetugid` takes no arguments, never allocates, and never
+        // modifies `errno`.
+        unsafe { sys::issetugid() != 0 }
+    }
+    #[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
+    {
+        let _preserve = PreserveErrno::enter();
+        // SAFETY: `getauxval` reads the kernel auxiliary vector without
+        // allocating or unwinding; `PreserveErrno` keeps caller `errno`
+        // untouched if a libc sets `ENOENT`.
+        unsafe { sys::getauxval(sys::AT_SECURE) != 0 }
+    }
+}
+
 /// Looks `name` up in the environment block directly, case-insensitively: the
 /// C library's `getenv` may allocate or not be ready this early.
 #[cfg(not(target_os = "android"))]
 #[inline]
 pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+    if is_secure_execution() {
+        return Ok(None);
+    }
     let name_bytes = name.to_bytes();
     if name_bytes.is_empty() {
         return Ok(None);
@@ -436,7 +493,7 @@ impl PthreadKey {
     }
 
     /// Invalidates and deletes the published key, if any.
-    #[cfg(rimalloc_os_process)]
+    #[cfg(not(miri))]
     #[inline]
     pub(crate) fn delete(&self) {
         let key = self.0.swap(Self::UNINIT, Ordering::AcqRel);
@@ -453,14 +510,14 @@ static THREAD_EXIT_KEY: PthreadKey = PthreadKey::uninit();
 
 // SAFETY: `pthread_key_create` invokes `on_exit` with the armed non-null token
 // on thread exit before TLS teardown completes, without unwinding.
-unsafe impl contract::Threads for super::Os {
+unsafe impl rimalloc_core::Threads for super::Os {
     #[inline]
     unsafe fn exit_hook_install(on_exit: unsafe extern "C" fn(*mut c_void)) {
         debug_assert!(THREAD_EXIT_KEY.load().is_none());
         let _ = THREAD_EXIT_KEY.create_with(Some(on_exit));
     }
 
-    #[cfg(rimalloc_os_process)]
+    #[cfg(not(miri))]
     #[inline]
     unsafe fn exit_hook_remove() {
         THREAD_EXIT_KEY.delete();

@@ -15,7 +15,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::sys;
-use crate::pal::contract::{self, ThreadSlot};
+use rimalloc_core::ThreadSlot;
 
 /// The `TlsAlloc` index of each slot; `TLS_OUT_OF_INDEXES` until first written.
 static INDEX: [AtomicU32; ThreadSlot::COUNT] =
@@ -88,7 +88,7 @@ pub(crate) struct Tls;
 
 // SAFETY: direct TEB slot reads/writes move raw words without allocating or
 // locking; the TEB address is page-aligned and unique per live thread.
-unsafe impl contract::Tls for Tls {
+unsafe impl rimalloc_core::Tls for Tls {
     const INIT_AS_NULL: bool = true;
     const LAZY_COLD_SLOTS: bool = true;
 

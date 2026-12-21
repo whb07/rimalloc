@@ -8,7 +8,7 @@
 use core::arch::{asm, global_asm};
 use core::num::NonZeroUsize;
 
-use crate::pal::contract::{self, ThreadSlot};
+use rimalloc_core::ThreadSlot;
 
 const _: () = assert!(ThreadSlot::COUNT <= 8 && size_of::<usize>() == 8);
 const _: () = assert!(ThreadSlot::THEAP_DEFAULT == 0 && ThreadSlot::THEAP_CACHED == 1);
@@ -46,7 +46,7 @@ pub(crate) struct Tls;
 
 // SAFETY: initial-exec ELF TLS moves raw words without allocating, locking,
 // or unwinding; the thread pointer is unique per live thread and pointer-aligned.
-unsafe impl contract::Tls for Tls {
+unsafe impl rimalloc_core::Tls for Tls {
     const INIT_AS_NULL: bool = false;
 
     #[inline(always)]

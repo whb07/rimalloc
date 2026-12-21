@@ -514,10 +514,8 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "libc",
- "loom",
  "rand",
  "rimalloc-core",
- "static_assertions",
  "windows-sys",
 ]
 

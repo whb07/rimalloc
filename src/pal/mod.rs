@@ -3,24 +3,10 @@
 //! One backend module is chosen at compile time for the target; the core
 //! allocator sits in `rimalloc-core` and dispatches statically to [`ActivePal`].
 
-pub(crate) use rimalloc_core as contract;
-#[cfg(any(
-    miri,
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-))]
-pub(crate) use rimalloc_core::parts;
-
-#[cfg(any(test, rimalloc_errno))]
-use core::ffi::c_int;
-
-#[cfg(all(rimalloc_os_process, any(windows, all(target_os = "linux", not(miri)))))]
+#[cfg(any(windows, all(target_os = "linux", not(miri))))]
 mod cpu_nodes;
 
 pub(crate) use backend::HostPal as ActivePal;
-#[cfg(test)]
-pub(crate) use rimalloc_core::{Memory, Pal, ThreadSlot, Tls};
 
 /// Expands the items of the first arm whose predicate holds, like the unstable
 /// `core::cfg_select!`. Arms cannot overlap and the `_` arm catches the rest.
@@ -95,29 +81,10 @@ mod fmt_linux;
 #[path = "backend/windows.rs"]
 mod fmt_windows;
 
-/// The native `x86_64` SysV zero kernel, for the Linux `calloc` assembly fast
-/// path in `src/raw/libc_unix.rs` (`rimalloc_c_malloc_fast` implies it).
-#[cfg(rimalloc_c_malloc_fast)]
-pub(crate) use rimalloc_core::__raw::arch::memzero_asm;
-
-#[cfg(any(test, rimalloc_errno))]
-pub(crate) use backend::{EINVAL, ENOMEM};
-
-/// Reads the calling thread's `errno`, where there is one (`0` otherwise).
-/// Hosted-only: never part of the core `Pal` contract.
 #[cfg(any(test, rimalloc_errno_get))]
-#[inline(always)]
-pub(crate) fn get_errno() -> c_int {
-    backend::get_errno()
-}
-
-/// Publishes `err` to the calling thread's `errno`, where there is one.
-/// Hosted-only: never part of the core `Pal` contract.
+pub(crate) use backend::get_errno;
 #[cfg(any(test, rimalloc_errno))]
-#[inline(always)]
-pub(crate) fn set_errno(err: c_int) {
-    backend::set_errno(err);
-}
+pub(crate) use backend::{EINVAL, ENOMEM, set_errno};
 
 // Process lifecycle: the entry points a hosted backend's loader hooks call.
 
@@ -125,7 +92,7 @@ pub(crate) fn set_errno(err: c_int) {
 ///
 /// Must be called only by the process attach constructor or an equivalent
 /// process initialization path.
-#[cfg(rimalloc_os_process)]
+#[cfg(not(miri))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn process_attach() {
     unsafe { rimalloc_core::__raw::init::process_init::<ActivePal>() }
@@ -135,7 +102,7 @@ pub(crate) unsafe extern "C" fn process_attach() {
 ///
 /// Must be called only by the process detach destructor or an equivalent
 /// process teardown path.
-#[cfg(rimalloc_os_process)]
+#[cfg(not(miri))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn process_detach() {
     unsafe { rimalloc_core::__raw::init::process_done::<ActivePal>() }

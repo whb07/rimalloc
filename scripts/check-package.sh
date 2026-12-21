@@ -57,12 +57,12 @@ mkdir -p "$consumer_dir/vendor"
 tar -xzf "$core_crate_file" -C "$consumer_dir/vendor"
 tar -xzf "$crate_file" -C "$consumer_dir/vendor"
 core_package_root="$consumer_dir/vendor/rimalloc-core-${version}"
-package_root="$consumer_dir/vendor/rimalloc-${version}"
 
-run_rust_consumer() {
+test_rust_consumer() {
   local name="$1"
-  local dependency="$2"
-  local source="$3"
+  local kind="$2"
+  local dependency="$3"
+  local source="$4"
   local dir="$consumer_dir/$name"
 
   mkdir -p "$dir/src"
@@ -78,31 +78,13 @@ rimalloc = { path = "../vendor/rimalloc-${version}"${dependency} }
 [patch.crates-io]
 rimalloc-core = { path = "../vendor/rimalloc-core-${version}" }
 EOF
-  printf '%s\n' "$source" >"$dir/src/main.rs"
-  run cargo run --quiet --manifest-path "$dir/Cargo.toml"
-}
-
-check_rust_library_consumer() {
-  local name="$1"
-  local dependency="$2"
-  local source="$3"
-  local dir="$consumer_dir/$name"
-
-  mkdir -p "$dir/src"
-  cat >"$dir/Cargo.toml" <<EOF
-[package]
-name = "$name"
-version = "0.0.0"
-edition = "2024"
-
-[dependencies]
-rimalloc = { path = "../vendor/rimalloc-${version}"${dependency} }
-
-[patch.crates-io]
-rimalloc-core = { path = "../vendor/rimalloc-core-${version}" }
-EOF
-  printf '%s\n' "$source" >"$dir/src/lib.rs"
-  run cargo check --quiet --manifest-path "$dir/Cargo.toml"
+  if [[ "$kind" == "bin" ]]; then
+    printf '%s\n' "$source" >"$dir/src/main.rs"
+    run cargo run --quiet --manifest-path "$dir/Cargo.toml"
+  else
+    printf '%s\n' "$source" >"$dir/src/lib.rs"
+    run cargo check --quiet --manifest-path "$dir/Cargo.toml"
+  fi
 }
 
 std_consumer='
@@ -139,12 +121,14 @@ pub fn allocate_len() -> Option<usize> {
 }
 '
 
-run_rust_consumer \
+test_rust_consumer \
   rimalloc_package_consumer_std \
+  bin \
   ', features = ["std"]' \
   "$std_consumer"
-check_rust_library_consumer \
+test_rust_consumer \
   rimalloc_package_consumer_default \
+  lib \
   "" \
   "$default_consumer"
 

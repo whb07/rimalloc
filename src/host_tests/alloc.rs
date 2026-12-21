@@ -3,20 +3,20 @@ use core::ffi::c_void;
 #[cfg(any(unix, feature = "guarded"))]
 use core::ptr;
 
-#[cfg(any(unix, rimalloc_os_process))]
+#[cfg(any(unix, not(miri)))]
 use rimalloc_core::__raw::alloc::malloc;
-#[cfg(rimalloc_os_process)]
+#[cfg(not(miri))]
 use rimalloc_core::__raw::alloc::realloc_with_usable;
 #[cfg(unix)]
 use rimalloc_core::__raw::alloc::{calloc, zalloc};
-#[cfg(any(unix, rimalloc_os_process, feature = "guarded"))]
+#[cfg(any(unix, not(miri), feature = "guarded"))]
 use rimalloc_core::__raw::free::free;
 #[cfg(any(unix, feature = "guarded"))]
 use rimalloc_core::__raw::init::{default_theap, empty_theap};
 #[cfg(any(unix, feature = "guarded"))]
 use rimalloc_core::__raw::thread_heap::ThreadHeapPtr;
 
-#[cfg(any(unix, rimalloc_os_process, feature = "guarded"))]
+#[cfg(any(unix, not(miri), feature = "guarded"))]
 use crate::pal::ActivePal as P;
 
 #[cfg(unix)]
@@ -123,7 +123,7 @@ fn first_small_allocation_on_a_thread_resolves_the_empty_sentinel() {
     assert_eq!(sentinel_state(empty()), empty_before);
 }
 
-#[cfg(rimalloc_os_process)]
+#[cfg(not(miri))]
 #[test]
 fn realloc_of_an_unallocatable_size_preserves_errno_and_keeps_the_block() {
     unsafe {
@@ -184,69 +184,64 @@ fn c_bridge_size_zero_requests_return_distinct_freeable_blocks() {
     }
 }
 
-#[cfg(all(feature = "guarded", rimalloc_os_process))]
+#[cfg(all(feature = "guarded", not(miri)))]
 #[test]
 fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
-    const TEST: &str =
-        "host_tests::alloc::destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable";
-    if std::env::var_os("RIMALLOC_TEST_GUARDED_DESTROY_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .env("RIMALLOC_TEST_GUARDED_DESTROY_CHILD", "1")
-            .args(["--exact", TEST])
-            .status()
-            .expect("spawn test child");
-        assert!(status.success(), "child failed: {status}");
-        return;
-    }
-    std::thread::spawn(|| unsafe {
-        rimalloc_core::__raw::init::thread_init::<P>();
-        (*default_theap::<P>().as_ref().guarded_ptr()).set_sample_rate(0);
+    super::run_in_child(
+        "RIMALLOC_TEST_GUARDED_DESTROY_CHILD",
+        "host_tests::alloc::destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable",
+        || {
+            std::thread::spawn(|| unsafe {
+                rimalloc_core::__raw::init::thread_init::<P>();
+                (*default_theap::<P>().as_ref().guarded_ptr()).set_sample_rate(0);
 
-        let heap = rimalloc_core::__raw::heap::create::<P>();
-        let heap_ptr = rimalloc_core::__raw::heap::HeapRef::new_unchecked(
-            rimalloc_core::__raw::heap::HeapPtr::new(heap).expect("heap::create succeeded"),
-        );
-        assert!(heap_ptr.alloc_with_usable::<P>(3000, false).is_some());
-        let theap = heap_ptr.theap_peek::<P>().expect("heap has theap");
-        assert!(theap.as_ref().is_initialized());
-        *theap.as_ref().guarded_ptr() =
-            rimalloc_core::__raw::alloc::GuardedSampler::from_clamped(1, 131_072, 1, 1);
+                let heap = rimalloc_core::__raw::heap::create::<P>();
+                let heap_ptr = rimalloc_core::__raw::heap::HeapRef::new_unchecked(
+                    rimalloc_core::__raw::heap::HeapPtr::new(heap).expect("heap::create succeeded"),
+                );
+                assert!(heap_ptr.alloc_with_usable::<P>(3000, false).is_some());
+                let theap = heap_ptr.theap_peek::<P>().expect("heap has theap");
+                assert!(theap.as_ref().is_initialized());
+                *theap.as_ref().guarded_ptr() =
+                    rimalloc_core::__raw::alloc::GuardedSampler::from_clamped(1, 131_072, 1, 1);
 
-        let mut block_size = 0;
-        let mut guarded = Vec::new();
-        for _ in 0..4 {
-            let p = heap_ptr
-                .alloc_with_usable::<P>(3000, false)
-                .expect("guarded heap alloc")
-                .as_c_void();
-            let page = rimalloc_core::__raw::page_map::lookup::<P, _>(p).unwrap();
-            assert!(page.as_live().has_interior_pointers());
-            block_size = page.as_live().block_size().get();
-            guarded.push(p as usize);
-        }
-        rimalloc_core::__raw::heap::destroy::<P>(heap);
+                let mut block_size = 0;
+                let mut guarded = Vec::new();
+                for _ in 0..4 {
+                    let p = heap_ptr
+                        .alloc_with_usable::<P>(3000, false)
+                        .expect("guarded heap alloc")
+                        .as_c_void();
+                    let page = rimalloc_core::__raw::page_map::lookup::<P, _>(p).unwrap();
+                    assert!(page.as_live().has_interior_pointers());
+                    block_size = page.as_live().block_size().get();
+                    guarded.push(p as usize);
+                }
+                rimalloc_core::__raw::heap::destroy::<P>(heap);
 
-        let size = block_size - 64;
-        let mut live = [ptr::null_mut::<u8>(); 1024];
-        for q in &mut live {
-            if guarded.is_empty() {
-                break;
-            }
-            *q = malloc::<P>(size).cast();
-            assert!(!q.is_null());
-            q.write_bytes(0xa5, size);
-            guarded.retain(|&g| !(q.addr()..q.addr() + block_size).contains(&g));
-        }
-        assert!(
-            guarded.is_empty(),
-            "the destroyed heap's page was not reused, so this test covered nothing"
-        );
-        for q in live {
-            free::<P>(q.cast());
-        }
-    })
-    .join()
-    .unwrap();
+                let size = block_size - 64;
+                let mut live = [ptr::null_mut::<u8>(); 1024];
+                for q in &mut live {
+                    if guarded.is_empty() {
+                        break;
+                    }
+                    *q = malloc::<P>(size).cast();
+                    assert!(!q.is_null());
+                    q.write_bytes(0xa5, size);
+                    guarded.retain(|&g| !(q.addr()..q.addr() + block_size).contains(&g));
+                }
+                assert!(
+                    guarded.is_empty(),
+                    "the destroyed heap's page was not reused, so this test covered nothing"
+                );
+                for q in live {
+                    free::<P>(q.cast());
+                }
+            })
+            .join()
+            .unwrap();
+        },
+    );
 }
 
 #[cfg(all(feature = "guarded", not(miri)))]
@@ -393,69 +388,64 @@ fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
     .unwrap();
 }
 
-#[cfg(all(feature = "guarded", unix, rimalloc_os_process))]
+#[cfg(all(feature = "guarded", unix, not(miri)))]
 #[test]
 fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
-    const TEST: &str =
-        "host_tests::alloc::first_aligned_allocation_on_fresh_thread_handles_guarded_sampling";
-    if std::env::var_os("RIMALLOC_TEST_GUARDED_FRESH_THREAD_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .env("RIMALLOC_TEST_GUARDED_FRESH_THREAD_CHILD", "1")
-            .args(["--exact", TEST])
-            .status()
-            .expect("spawn test child");
-        assert!(status.success(), "child failed: {status}");
-        return;
-    }
-    let mut options = rimalloc_core::__raw::options::OptionOverrides::<P>::lock();
+    super::run_in_child(
+        "RIMALLOC_TEST_GUARDED_FRESH_THREAD_CHILD",
+        "host_tests::alloc::first_aligned_allocation_on_fresh_thread_handles_guarded_sampling",
+        || {
+            let mut options = rimalloc_core::__raw::options::OptionOverrides::<P>::lock();
 
-    let empty_before = sentinel_state(empty());
+            let empty_before = sentinel_state(empty());
 
-    options.set(rimalloc_core::__raw::options::OptionId::GuardedMin, 4150);
-    options.set(rimalloc_core::__raw::options::OptionId::GuardedMax, 131_072);
-    options.set(
-        rimalloc_core::__raw::options::OptionId::GuardedSampleRate,
-        1,
-    );
-    let overalloc_failure = first_alloc_on_fresh_thread(
-        |_| unsafe {
-            let p = rimalloc_core::__raw::alloc::aligned::alloc_aligned::<P>(4100, 64);
-            if !p.is_null() && (p as usize).is_multiple_of(64) {
-                ptr::write_bytes(p.cast::<u8>(), 0x5a, 4100);
-                p
-            } else {
-                if !p.is_null() {
-                    free::<P>(p);
-                }
-                ptr::null_mut()
-            }
+            options.set(rimalloc_core::__raw::options::OptionId::GuardedMin, 4150);
+            options.set(rimalloc_core::__raw::options::OptionId::GuardedMax, 131_072);
+            options.set(
+                rimalloc_core::__raw::options::OptionId::GuardedSampleRate,
+                1,
+            );
+            let overalloc_failure = first_alloc_on_fresh_thread(
+                |_| unsafe {
+                    let p = rimalloc_core::__raw::alloc::aligned::alloc_aligned::<P>(4100, 64);
+                    if !p.is_null() && (p as usize).is_multiple_of(64) {
+                        ptr::write_bytes(p.cast::<u8>(), 0x5a, 4100);
+                        p
+                    } else {
+                        if !p.is_null() {
+                            free::<P>(p);
+                        }
+                        ptr::null_mut()
+                    }
+                },
+                false,
+            );
+
+            options.set(rimalloc_core::__raw::options::OptionId::GuardedMin, 1);
+            let sampled_failure = first_alloc_on_fresh_thread(
+                |_| unsafe {
+                    let p = rimalloc_core::__raw::alloc::aligned::alloc_aligned::<P>(64, 32);
+                    if !p.is_null()
+                        && (p as usize).is_multiple_of(32)
+                        && rimalloc_core::__raw::page_map::lookup::<P, _>(p)
+                            .is_some_and(|page| page.as_live().has_interior_pointers())
+                    {
+                        p
+                    } else {
+                        if !p.is_null() {
+                            free::<P>(p);
+                        }
+                        ptr::null_mut()
+                    }
+                },
+                false,
+            );
+
+            assert_eq!(overalloc_failure, None);
+            assert_eq!(sampled_failure, None);
+            assert_eq!(sentinel_state(empty()), empty_before);
         },
-        false,
     );
-
-    options.set(rimalloc_core::__raw::options::OptionId::GuardedMin, 1);
-    let sampled_failure = first_alloc_on_fresh_thread(
-        |_| unsafe {
-            let p = rimalloc_core::__raw::alloc::aligned::alloc_aligned::<P>(64, 32);
-            if !p.is_null()
-                && (p as usize).is_multiple_of(32)
-                && rimalloc_core::__raw::page_map::lookup::<P, _>(p)
-                    .is_some_and(|page| page.as_live().has_interior_pointers())
-            {
-                p
-            } else {
-                if !p.is_null() {
-                    free::<P>(p);
-                }
-                ptr::null_mut()
-            }
-        },
-        false,
-    );
-
-    assert_eq!(overalloc_failure, None);
-    assert_eq!(sampled_failure, None);
-    assert_eq!(sentinel_state(empty()), empty_before);
 }
 
 #[cfg(all(feature = "guarded", not(miri)))]
@@ -605,7 +595,7 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
     .unwrap();
 }
 
-#[cfg(all(feature = "guarded", rimalloc_os_process))]
+#[cfg(all(feature = "guarded", not(miri)))]
 #[test]
 fn guarded_huge_zeroed_realloc_stays_within_page_map_registration() {
     let result = std::thread::spawn(|| unsafe {

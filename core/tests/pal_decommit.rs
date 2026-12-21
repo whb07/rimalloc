@@ -10,10 +10,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
-use rimalloc_core::parts::{ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource};
 use rimalloc_core::{
     Allocator, CommitOutcome, Config, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest,
-    OsError, PageAccess, Pal,
+    OsError, PageAccess,
 };
 
 #[path = "support/pal_embedder.rs"]
@@ -30,15 +29,6 @@ const MIN_ARENA_SIZE: usize = 2 << 20;
 fn decommitted_pages() -> &'static Mutex<HashSet<usize>> {
     static SET: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
     SET.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-struct VmCtx;
-
-// SAFETY: each thread gets its own zeroed `ThreadContext` and tears it down on exit.
-unsafe impl ThreadContextSource for VmCtx {
-    fn current() -> NonNull<ThreadContext> {
-        embedder::thread_context(|| unsafe { ALLOC.thread_exit() })
-    }
 }
 
 struct VmMemory;
@@ -66,11 +56,11 @@ unsafe impl Memory for VmMemory {
             MIN_ARENA_ALLOC_BYTES.fetch_min(size, Ordering::Relaxed);
         }
         let align = req.try_alignment.get().max(4096);
-        let (ptr, is_zero) = embedder::os_alloc(size, align).ok_or(OsError::ENOMEM)?;
+        let ptr = embedder::os_alloc(size, align).ok_or(OsError::ENOMEM)?;
         Ok(OsAlloc {
             ptr,
             is_large: false,
-            is_zero,
+            is_zero: true,
         })
     }
 
@@ -144,16 +134,7 @@ unsafe impl Memory for VmMemory {
     }
 }
 
-struct VmPal;
-
-// SAFETY: composes shipped parts with `VmMemory` and clockless `PosixServices`.
-unsafe impl Pal for VmPal {
-    type Tls = ContextTls<VmCtx>;
-    type Memory = VmMemory;
-    type Lock = SpinLock<ManualExit<VmCtx, embedder::StdYield>>;
-    type Threads = ManualExit<VmCtx, embedder::StdYield>;
-    type Services = embedder::PosixServices;
-}
+type VmPal = embedder::PosixPal<VmMemory>;
 
 static ALLOC: Allocator<VmPal> = Allocator::new();
 

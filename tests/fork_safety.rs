@@ -158,10 +158,10 @@ fn prop_concurrent_fork_and_purge_never_deadlocks() {
     );
 }
 
-/// Phase 1 / D5 regression: fork while worker threads hold live allocations,
-/// then spawn new threads in the child (which may reuse vanished parent
-/// threads' TCB/thread-ID addresses on glibc/POSIX), allocate, and free the
-/// parent's blocks. Verifies child threads neither corrupt memory nor deadlock.
+/// Regression: fork while worker threads hold live allocations, then spawn new
+/// threads in the child (which may reuse vanished parent threads' TCB/thread-ID
+/// addresses on glibc/POSIX), allocate, and free the parent's blocks. Verifies
+/// child threads neither corrupt memory nor deadlock.
 #[test]
 fn forked_child_spawning_threads_and_freeing_parent_blocks() {
     use std::sync::{Barrier, Mutex};

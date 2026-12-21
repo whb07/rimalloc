@@ -78,7 +78,7 @@ pub use os_memory::{eager_commit_enabled, reserve_os_memory};
 pub(crate) use purge::{GROWTH_STEP_SLICES, IDLE_ELSEWHERE_SLICES};
 pub(crate) use purge::{PurgeMode, VisitScope, free_slices, on_purge_delay_changed};
 
-pub(crate) fn clamp_arena_max_object_size(bytes: usize) -> usize {
+fn clamp_arena_max_object_size(bytes: usize) -> usize {
     let max_limit = ARENA_MAX_SIZE - BCHUNK_SIZE;
     let aligned = align_up(bytes.min(max_limit), ARENA_SLICE_SIZE);
     aligned.clamp(ARENA_MIN_OBJ_SIZE, max_limit)

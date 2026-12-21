@@ -36,8 +36,7 @@ use crate::pal::Pal;
 pub(crate) mod aligned;
 mod guarded;
 mod realloc;
-// Every test here drives a child process through Unix APIs.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(feature = "guarded")]

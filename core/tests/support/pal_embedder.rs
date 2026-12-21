@@ -7,13 +7,16 @@
 #![allow(dead_code)]
 
 use core::ffi::c_void;
+use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
-use rimalloc_core::parts::{ThreadContext, ThreadYield};
+use rimalloc_core::parts::{
+    ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource, ThreadYield,
+};
 use rimalloc_core::{
-    CommitOutcome, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError,
-    PageAccess, Services,
+    Allocator, CommitOutcome, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError,
+    PageAccess, Pal, Services,
 };
 
 static ON_EXIT: OnceLock<unsafe fn()> = OnceLock::new();
@@ -73,7 +76,7 @@ pub fn page_size() -> usize {
 }
 
 /// `size` bytes of fresh zeroed pages aligned to `align`.
-pub fn os_alloc(size: usize, align: usize) -> Option<(NonNull<u8>, bool)> {
+pub fn os_alloc(size: usize, align: usize) -> Option<NonNull<u8>> {
     assert!(
         align >= 4096 && align.is_power_of_two(),
         "os_alloc alignment must be a power of two >= 4096 (got {align})"
@@ -107,11 +110,20 @@ pub fn os_alloc(size: usize, align: usize) -> Option<(NonNull<u8>, bool)> {
                 end - (start + size),
             );
         }
-        Some((
-            NonNull::new_unchecked(ptr::with_exposed_provenance_mut(start)),
-            true,
-        ))
+        Some(NonNull::new_unchecked(ptr::with_exposed_provenance_mut(
+            start,
+        )))
     }
+}
+
+/// Fast word-sized byte equality scan for verifying large allocations in debug builds.
+pub fn bytes_all_eq(bytes: &[u8], expected: u8) -> bool {
+    let word = u128::from_ne_bytes([expected; 16]);
+    // SAFETY: `u8` has alignment 1 and every bit pattern is a valid `u128`.
+    let (prefix, middle, suffix) = unsafe { bytes.align_to::<u128>() };
+    prefix.iter().all(|&b| b == expected)
+        && middle.iter().all(|&w| w == word)
+        && suffix.iter().all(|&b| b == expected)
 }
 
 pub fn os_free(ptr: NonNull<u8>, size: usize) {
@@ -185,11 +197,11 @@ unsafe impl Memory for PosixMemory {
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
         let align = req.try_alignment.get().max(4096);
-        let (ptr, is_zero) = os_alloc(req.size.get(), align).ok_or(OsError::ENOMEM)?;
+        let ptr = os_alloc(req.size.get(), align).ok_or(OsError::ENOMEM)?;
         Ok(OsAlloc {
             ptr,
             is_large: false,
-            is_zero,
+            is_zero: true,
         })
     }
 
@@ -244,4 +256,32 @@ unsafe impl Services for QuietServices {
     fn abort() -> ! {
         abort()
     }
+}
+
+/// Generic POSIX test [`Pal`] composing `ContextTls`, `ManualExit<Y>`,
+/// `SpinLock<ManualExit<Y>>`, `M`, and `S` with pthread-destructor teardown.
+pub struct PosixPal<M = PosixMemory, S = PosixServices, Y = StdYield>(PhantomData<(M, S, Y)>);
+
+pub struct PthreadCtx<M, S, Y>(PhantomData<(M, S, Y)>);
+
+// SAFETY: each thread gets its own zeroed `ThreadContext` and runs
+// `Allocator::<PosixPal<M, S, Y>>::thread_exit()` from its pthread destructor.
+unsafe impl<M: Memory + 'static, S: Services + 'static, Y: ThreadYield + 'static>
+    ThreadContextSource for PthreadCtx<M, S, Y>
+{
+    fn current() -> NonNull<ThreadContext> {
+        thread_context(|| unsafe { Allocator::<PosixPal<M, S, Y>>::new().thread_exit() })
+    }
+}
+
+// SAFETY: composes shipped parts with `M`, `S`, and `Y` over POSIX thread
+// contexts upholding all `Pal` obligations.
+unsafe impl<M: Memory + 'static, S: Services + 'static, Y: ThreadYield + 'static> Pal
+    for PosixPal<M, S, Y>
+{
+    type Tls = ContextTls<PthreadCtx<M, S, Y>>;
+    type Memory = M;
+    type Lock = SpinLock<ManualExit<Y>>;
+    type Threads = ManualExit<Y>;
+    type Services = S;
 }

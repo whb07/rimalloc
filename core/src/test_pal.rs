@@ -206,7 +206,7 @@ unsafe impl Services for StdServices {
     }
 }
 
-pub(crate) type TestThreads = ManualExit<TestCtx, StdYield>;
+pub(crate) type TestThreads = ManualExit<StdYield>;
 
 pub(crate) struct TestPal;
 

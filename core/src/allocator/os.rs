@@ -534,11 +534,8 @@ pub(crate) unsafe fn decommit_unaccounted<P: Pal>(addr: *mut u8, size: usize) {
 /// A nonempty contained portion of `addr..addr+size` must remain a live
 /// caller-controlled range suitable for primitive reset. In high-debug builds
 /// it must also be writable. OS configuration, current subprocess statistics,
-/// and primitive dispatch must remain initialized and stable. Null, empty, or
-/// subpage input is accepted as a no-op.
-/// # Safety
-/// Must be called during allocator initialization before concurrent OS
-/// operations.
+/// and primitive dispatch must remain initialized and stable. Null or empty
+/// or subpage input is accepted as a no-op.
 pub unsafe fn reset<P: Pal>(addr: *mut u8, size: usize) {
     // SAFETY: the caller keeps initialized OS page configuration stable while
     // the contained reset geometry is derived.
@@ -1096,28 +1093,20 @@ pub unsafe fn alloc_aligned<P: Pal>(
 
     let try_direct_alloc =
         alignment.get() <= cfg.alloc_granularity() || alignment.get() <= size / 4;
-    let direct = if try_direct_alloc {
+    if try_direct_alloc {
         // SAFETY: normalized `size` is a nonzero page multiple; OS configuration
         // and current subprocess statistics remain live for the attempt.
-        unsafe { try_alloc_direct::<P>(size, alignment, commit, allow_large, numa_node) }
+        unsafe { try_alloc_direct::<P>(size, alignment, commit, allow_large, numa_node) }.or_else(
+            || unsafe { alloc_aligned_overreserve::<P>(size, alignment, commit, cfg, numa_node) },
+        )
     } else {
-        None
-    };
-
-    direct
-        .or_else(|| unsafe {
-            alloc_aligned_overreserve::<P>(size, alignment, commit, cfg, numa_node)
-        })
-        .or_else(|| {
-            if try_direct_alloc {
-                None
-            } else {
-                // Low-address-space fallback: when over-reservation fails (e.g.
-                // only an exact-size aligned hole remains), try one direct OS
-                // allocation before reporting OOM.
-                unsafe { try_alloc_direct::<P>(size, alignment, commit, allow_large, numa_node) }
-            }
-        })
+        // Low-address-space fallback: when over-reservation fails (e.g. only an
+        // exact-size aligned hole remains), try one direct OS allocation before
+        // reporting OOM.
+        unsafe { alloc_aligned_overreserve::<P>(size, alignment, commit, cfg, numa_node) }.or_else(
+            || unsafe { try_alloc_direct::<P>(size, alignment, commit, allow_large, numa_node) },
+        )
+    }
 }
 
 /// # Safety

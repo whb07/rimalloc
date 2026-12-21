@@ -1,4 +1,4 @@
-#[cfg(any(all(unix, rimalloc_os_process), target_os = "linux"))]
+#[cfg(any(all(unix, not(miri)), target_os = "linux"))]
 use crate::pal::ActivePal as P;
 
 #[cfg(target_os = "linux")]
@@ -11,34 +11,27 @@ fn process_init_initializes_large_page_config() {
     ));
 }
 
-#[cfg(all(unix, rimalloc_os_process))]
+#[cfg(all(unix, not(miri)))]
 #[test]
 fn interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown() {
     use rimalloc_core::__raw::init::{InterposedAlloc, interposed_alloc};
 
-    const MARKER: &str = "RIMALLOC_TEST_AFTER_DESTROY_CHILD";
-    const TEST: &str = "host_tests::init::interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown";
-    if std::env::var_os(MARKER).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .env(MARKER, "1")
-            .args(["--exact", TEST])
-            .status()
-            .expect("spawn test child");
-        assert!(status.success(), "{TEST} child failed: {status}");
-        return;
-    }
-    unsafe {
-        rimalloc_core::__raw::init::process_init::<P>();
-        let mut options = rimalloc_core::__raw::options::OptionOverrides::<P>::lock();
-        options.set_enabled(rimalloc_core::__raw::options::OptionId::DestroyOnExit, true);
-        rimalloc_core::__raw::init::process_done::<P>();
-        let state = interposed_alloc();
-        libc::_exit(if state == InterposedAlloc::AfterDestroy {
-            0
-        } else {
-            1
-        });
-    }
+    super::run_in_child(
+        "RIMALLOC_TEST_AFTER_DESTROY_CHILD",
+        "host_tests::init::interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown",
+        || unsafe {
+            rimalloc_core::__raw::init::process_init::<P>();
+            let mut options = rimalloc_core::__raw::options::OptionOverrides::<P>::lock();
+            options.set_enabled(rimalloc_core::__raw::options::OptionId::DestroyOnExit, true);
+            rimalloc_core::__raw::init::process_done::<P>();
+            let state = interposed_alloc();
+            libc::_exit(if state == InterposedAlloc::AfterDestroy {
+                0
+            } else {
+                1
+            });
+        },
+    );
 }
 
 #[cfg(target_os = "linux")]

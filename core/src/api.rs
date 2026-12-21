@@ -69,11 +69,7 @@ fn c_alloc_in<P: Pal>(
     size: usize,
     zero: bool,
 ) -> Result<NonNull<u8>, CAllocError> {
-    let req = size.max(C_MIN_ALIGN_SIZE);
-    // SAFETY: `req >= 16`, alignment 16 is a power of two, and any `Some(h)` is live.
-    let ptr =
-        unsafe { alloc_routed::<P, *mut core::ffi::c_void>(heap_ptr, req, C_MIN_ALIGN_SIZE, zero) };
-    NonNull::new(ptr.cast()).ok_or(CAllocError::OutOfMemory)
+    c_alloc_aligned_in::<P>(heap_ptr, size, C_MIN_ALIGN_SIZE, zero)
 }
 
 #[inline]
@@ -580,11 +576,10 @@ impl<P: Pal> Allocator<P> {
     /// used after this call.
     #[inline]
     pub unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        if layout.size() == 0 {
-            return;
+        if layout.size() > 0 {
+            // SAFETY: caller proves `ptr` is live for `layout`.
+            unsafe { dealloc_raw::<P>(ptr.as_ptr(), layout) };
         }
-        // SAFETY: forwarded from caller contract.
-        unsafe { dealloc_raw::<P>(ptr.as_ptr(), layout) };
     }
 
     /// Grows an existing allocation to `new_layout` (`new_layout.size() >=
@@ -820,11 +815,8 @@ impl<P: Pal> Heap<P> {
     /// this heap with a layout compatible with `layout`.
     #[inline]
     pub unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        if layout.size() == 0 {
-            return;
-        }
         // SAFETY: forwarded from caller contract.
-        unsafe { dealloc_raw::<P>(ptr.as_ptr(), layout) };
+        unsafe { Allocator::<P>::new().deallocate(ptr, layout) };
     }
 
     /// Grows an existing allocation from this heap to `new_layout`.
@@ -930,10 +922,8 @@ impl<P: Pal> Heap<P> {
     /// this heap.
     #[inline]
     pub unsafe fn free_raw(&self, ptr: Option<NonNull<u8>>) {
-        if let Some(p) = ptr {
-            // SAFETY: caller proves `p` is a live allocation from this heap.
-            unsafe { free::free::<P>(p.as_ptr().cast()) };
-        }
+        // SAFETY: forwarded from caller contract.
+        unsafe { Allocator::<P>::new().free_raw(ptr) };
     }
 
     /// C-shaped usable-size query (`0` for `None`).
@@ -944,11 +934,8 @@ impl<P: Pal> Heap<P> {
     #[inline]
     #[must_use]
     pub unsafe fn usable_size_raw(&self, ptr: Option<NonNull<u8>>) -> usize {
-        match ptr {
-            // SAFETY: caller proves `p` is a live allocation from this heap.
-            Some(p) => unsafe { free::usable_size::<P>(p.as_ptr().cast()) },
-            None => 0,
-        }
+        // SAFETY: forwarded from caller contract.
+        unsafe { Allocator::<P>::new().usable_size_raw(ptr) }
     }
 
     /// Returns `true` if `ptr` maps to a registered allocator page slice

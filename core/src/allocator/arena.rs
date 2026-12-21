@@ -34,7 +34,6 @@ use crate::allocator::scalar::{
 use crate::allocator::thread_heap::{HeapToken, ThreadHeapLocal, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::atomic::ForkGateGuard;
-use crate::internal::bitmap::BCHUNK_SIZE;
 use crate::internal::{DEBUG_MODE, align_up, alloc_debug_assert, mem_is_zero};
 use crate::pal::{Memory as _, Pal};
 
@@ -71,15 +70,15 @@ pub(crate) use model::{
     AllowPinned, Arena, ArenaAllocation, ArenaPages, ArenaPagesRef, ArenaRef, MatchNuma,
     PageArenaMembership, SliceRange, arena_matches_request,
 };
-pub use os_memory::manage_os_memory;
 use os_memory::{ARENA_RESERVE_MAX_COUNT, ArenaOsAllocRequest, arena_os_alloc_aligned};
+pub(crate) use os_memory::{can_manage_region_span, has_arena_slot_available, manage_os_memory};
 pub use os_memory::{eager_commit_enabled, reserve_os_memory};
 #[cfg(all(test, not(miri)))]
 pub(crate) use purge::{GROWTH_STEP_SLICES, IDLE_ELSEWHERE_SLICES};
 pub(crate) use purge::{PurgeMode, VisitScope, free_slices, on_purge_delay_changed};
 
 fn clamp_arena_max_object_size(bytes: usize) -> usize {
-    let max_limit = ARENA_MAX_SIZE - BCHUNK_SIZE;
+    let max_limit = ARENA_MAX_SIZE - ARENA_SLICE_SIZE;
     let aligned = align_up(bytes.min(max_limit), ARENA_SLICE_SIZE);
     aligned.clamp(ARENA_MIN_OBJ_SIZE, max_limit)
 }
@@ -1080,6 +1079,7 @@ impl<'t> HeapToken<'t> {
     fn alloc_fresh_page_backing<P: Pal>(
         &mut self,
         slice_count: SliceCount,
+        block_size: BlockSize,
         block_alignment: Option<Alignment>,
         commit: bool,
         numa_node: NumaNode,
@@ -1095,7 +1095,7 @@ impl<'t> HeapToken<'t> {
         let alloc_size = size_of_slices(slice_count_usize);
         let arena_pending = if !options::disallow_arena_alloc::<P>()
             && !os_align
-            && slice_count_usize <= arena_max_object_size::<P>() / ARENA_SLICE_SIZE
+            && (!P::Memory::OS_ALLOC_AVAILABLE || block_size.get() <= arena_max_object_size::<P>())
         {
             let Some(heap_ptr) = self.heap() else {
                 alloc_debug_assert!(false);
@@ -1225,6 +1225,7 @@ impl HeapToken<'_> {
         let alloc_size = size_of_slices(slice_count_usize);
         let mut pending = self.alloc_fresh_page_backing::<P>(
             slice_count,
+            block_size,
             block_alignment,
             commit,
             numa_node,
@@ -1572,12 +1573,19 @@ impl HeapToken<'_> {
         let block_size_raw = block_size.get();
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
         let numa_node = os::effective_numa_node::<P>();
-        let allocation = if block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN {
+        let over_arena_max =
+            P::Memory::OS_ALLOC_AVAILABLE && block_size_raw > arena_max_object_size::<P>();
+        let allocation = if block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN || over_arena_max {
             unsafe { self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node) }
         } else if block_size_raw <= SMALL_MAX_OBJ_SIZE {
             unsafe { self.alloc_regular_page::<P>(SMALL_PAGE_SLICE_COUNT, block_size, numa_node) }
         } else if block_size_raw <= MEDIUM_MAX_OBJ_SIZE {
+            // Fall back to a singleton page when an arena cannot fit a full
+            // 512 KiB medium page (for example small fixed-region arenas).
             unsafe { self.alloc_regular_page::<P>(MEDIUM_PAGE_SLICE_COUNT, block_size, numa_node) }
+                .or_else(|| unsafe {
+                    self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node)
+                })
         } else if block_size_raw <= LARGE_MAX_OBJ_SIZE {
             // Fall back to a singleton page when an arena cannot fit a full 4 MiB
             // large page (for example 2-4 MiB fixed-region kernel heaps).

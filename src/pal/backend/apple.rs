@@ -198,7 +198,7 @@ unsafe impl rimalloc_core::Services for Os {
 
     const HAS_FORK: bool = true;
 
-    #[cfg(not(rimalloc_osx_interpose))]
+    #[cfg(all(not(miri), not(rimalloc_osx_interpose)))]
     fn register_fork_handlers(
         prepare: extern "C" fn(),
         parent: extern "C" fn(),

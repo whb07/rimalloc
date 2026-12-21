@@ -425,7 +425,7 @@ pub unsafe fn set_secure_guard_at<P: Pal>(addr: *mut u8, memid: MemId) -> bool {
     }
     let guard_size = secure_guard_page_size::<P>();
     if guard_size != 0 && !memid.is_pinned() {
-        return unsafe { decommit_range::<P>(addr, guard_size, true) }.is_ok();
+        return unsafe { decommit_effective::<P>(addr, guard_size) };
     }
     true
 }
@@ -938,7 +938,19 @@ unsafe fn alloc_aligned_overreserve<P: Pal>(
         let mut uncommitted_tail_pages = 0u32;
         if P::Memory::HAS_VIRTUAL_RESERVE {
             alloc_debug_assert!(post_size.is_multiple_of(cfg.page_size()));
-            uncommitted_tail_pages = u32::try_from(post_size / cfg.page_size()).unwrap_or(0);
+            let Ok(tail_pages) = u32::try_from(post_size / cfg.page_size()) else {
+                // SAFETY: uncommitted over-reserve released with zero committed bytes.
+                unsafe {
+                    free_raw_range::<P>(
+                        base.as_non_null(),
+                        ReservedBytes::new(over_size),
+                        CommittedBytes::new(0),
+                        None,
+                    )
+                };
+                return None;
+            };
+            uncommitted_tail_pages = tail_pages;
             if commit_mem {
                 // SAFETY: `aligned_p..aligned_p+size` lies within the live uncommitted
                 // over-reserve; successful commitment charges exactly `size` bytes.
@@ -1177,25 +1189,29 @@ pub unsafe fn alloc_aligned_at_offset<P: Pal>(
 
     let p = unsafe { start.add(extra) };
     alloc_debug_assert!(unsafe { ptr_is_aligned(p.add(offset), alignment.get()) });
-    if commit
-        && OsCommitChargeMode::from_config::<P>(mem_config::<P>())
-            == OsCommitChargeMode::UsableSubrange
+    let cfg = mem_config::<P>();
+    if alloc.memid.initially_committed()
+        && OsCommitChargeMode::from_config::<P>(cfg) == OsCommitChargeMode::UsableSubrange
         && extra >= os_page_size.get()
         && let Some(range) = OsPageRange::contained(start, ReservedBytes::new(extra), os_page_size)
     {
         let dstart = range.start();
         let dsize = range.size().get();
-        // SAFETY: OS memory callers preserve memid, page-size, and alignment contracts.
-        if let Err(err) = unsafe { P::Memory::decommit(dstart, dsize) } {
-            warning_message::<P>(format_args!(
-                "unable to decommit OS memory (error: {err}, address: {dstart:p}, size: 0x{dsize:x} bytes)\n",
-            ));
-        } else {
-            // Deduct the decommitted leading `extra` prefix from `stats.committed`
-            // so `OsFreeBackingRange` (`UsableSubrange`) balances to exact zero
-            // when `p..p + size` is later freed.
-            subproc_stats().committed.decrease(dsize);
+        if cfg.can_decommit() {
+            // SAFETY: OS memory callers preserve memid, page-size, and alignment contracts.
+            if let Err(err) = unsafe { P::Memory::decommit(dstart, dsize) } {
+                warning_message::<P>(format_args!(
+                    "unable to decommit OS memory (error: {err}, address: {dstart:p}, size: 0x{dsize:x} bytes)\n",
+                ));
+                // Roll back the entire backing so `stats.committed` never drifts.
+                unsafe { free::<P>(start, oversize, alloc.memid) };
+                return None;
+            }
         }
+        // Deduct the leading `extra` prefix from `stats.committed` so
+        // `OsFreeBackingRange` (`UsableSubrange`) balances to exact zero when
+        // `p..p + size` is later freed.
+        subproc_stats().committed.decrease(dsize);
     }
     Some(OsAllocation {
         ptr: NonNull::new(p)?,

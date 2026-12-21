@@ -1494,6 +1494,13 @@ impl ThreadHeapList for TldThreadLinks {
     }
 }
 
+/// Serializes `Heap` and `Tld` teardown list drains so neither `HeapMeta` nor
+/// `Tld` can be freed while a concurrent teardown is still executing
+/// `RawLock::unlock` (including post-release futex/umtx wake) on the other's
+/// embedded `LockWord`.
+static THEAP_TEARDOWN_LOCK: crate::internal::atomic::AllocLock =
+    crate::internal::atomic::AllocLock::new();
+
 /// Shared AB-BA try-lock drain retry loop for [`HeapPtr::drain_theaps`] and
 /// [`TldPtr::abandon_and_drain_theaps`].
 ///
@@ -1508,6 +1515,7 @@ unsafe fn drain_theaps_with_retry<P: Pal, L: ThreadHeapList>(
     list: &AllocMutex<IntrusiveList<L>>,
     wait_stat: &AtomicStatCounter,
 ) {
+    let _teardown = THEAP_TEARDOWN_LOCK.lock::<P>();
     loop {
         let all_freed = {
             let mut theaps = list.lock::<P>();

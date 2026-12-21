@@ -1,7 +1,7 @@
 #[cfg(any(all(unix, not(miri)), target_os = "linux"))]
 use crate::pal::ActivePal as P;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 #[test]
 fn process_init_initializes_large_page_config() {
     unsafe { rimalloc_core::__raw::init::process_init::<P>() };

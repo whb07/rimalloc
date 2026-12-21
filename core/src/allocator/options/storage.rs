@@ -209,9 +209,21 @@ impl OptionSpec {
     #[inline(always)]
     pub(super) const fn default_for<P: Pal>(self) -> i64 {
         match self.option {
-            OptionId::ArenaReserve => P::Memory::ARENA_RESERVE_BYTES_BY_DEFAULT as i64,
+            OptionId::ArenaReserve => {
+                let v = P::Memory::ARENA_RESERVE_BYTES_BY_DEFAULT;
+                if v > i64::MAX as usize {
+                    i64::MAX
+                } else {
+                    v as i64
+                }
+            }
             OptionId::ArenaMaxObjectSize => {
-                P::Memory::ARENA_MAX_OBJECT_SIZE_BYTES_BY_DEFAULT as i64
+                let v = P::Memory::ARENA_MAX_OBJECT_SIZE_BYTES_BY_DEFAULT;
+                if v > i64::MAX as usize {
+                    i64::MAX
+                } else {
+                    v as i64
+                }
             }
             OptionId::PageMapCommit => P::Memory::PAGEMAP_COMMIT_BY_DEFAULT as i64,
             OptionId::AllowThp => P::Memory::ALLOW_THP_BY_DEFAULT as i64,
@@ -891,6 +903,7 @@ impl<P: Pal> Drop for OptionOverrides<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "guarded", not(miri)))]
     type P = crate::test_pal::TestPal;
 
     #[test]

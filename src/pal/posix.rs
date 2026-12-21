@@ -209,12 +209,10 @@ pub(crate) unsafe fn finish_decommit(
     res: Result<(), OsError>,
 ) -> Result<DecommitOutcome, OsError> {
     res?;
-    let guarded = DEBUG_MODE || SECURE_MODE;
-    if guarded {
-        let _ = unsafe { mprotect(start, size, sys::PROT_NONE) };
-    }
+    let protected =
+        (DEBUG_MODE || SECURE_MODE) && unsafe { mprotect(start, size, sys::PROT_NONE) }.is_ok();
     Ok(DecommitOutcome {
-        needs_recommit: guarded,
+        needs_recommit: protected,
     })
 }
 

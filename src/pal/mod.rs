@@ -3,7 +3,7 @@
 //! One backend module is chosen at compile time for the target; the core
 //! allocator sits in `rimalloc-core` and dispatches statically to [`ActivePal`].
 
-#[cfg(any(windows, all(target_os = "linux", not(miri))))]
+#[cfg(all(not(miri), any(windows, target_os = "linux")))]
 mod cpu_nodes;
 
 pub(crate) use backend::HostPal as ActivePal;

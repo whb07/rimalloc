@@ -18,7 +18,7 @@ use crate::allocator::memid::{InitiallyZero, Pinned};
 use crate::allocator::options::{self, verbose_message, warning_message};
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::ptr::OsMemPtr;
-use crate::allocator::scalar::{NumaNode, SliceCount};
+use crate::allocator::scalar::{ArenaIndex, NumaNode, SliceCount};
 use crate::internal::bitmap::BCHUNK_BITS;
 use crate::internal::{align_down, align_up, alloc_debug_assert};
 use crate::pal::{Memory as _, Pal};
@@ -350,6 +350,45 @@ impl Subproc {
         // SAFETY: the caller's managed-memory contract covers this aligned range.
         unsafe { self.init_arena::<P>(start, typed_slice_count, numa_node, memid) }.is_some()
     }
+}
+
+/// Whether the subprocess arena table currently has at least one free slot
+/// (either a vacated slot below `arena_count` or remaining headroom below
+/// `MAX_ARENAS`).
+pub(crate) fn has_arena_slot_available() -> bool {
+    let subproc = current_subproc();
+    let count = subproc.arena_count(Ordering::Acquire);
+    if count < MAX_ARENAS {
+        return true;
+    }
+    ArenaIndex::iter_up_to(count).any(|idx| subproc.arena_at(idx).is_none())
+}
+
+/// Whether an already-slice-aligned span of `size` bytes can form at least one
+/// valid arena (satisfying `arena_min_size`, `slice_granularity` rounding, and
+/// `slice_count >= info_slices + 1`).
+pub(crate) fn can_manage_region_span<P: Pal>(size: usize) -> bool {
+    let min_arena_size = os::arena_min_size::<P>();
+    let max_arena = super::max_slice_count::<P>() * ARENA_SLICE_SIZE;
+    let first_chunk = size.min(max_arena);
+    let slice_granularity = if min_arena_size < ARENA_MIN_SIZE {
+        1
+    } else {
+        BCHUNK_BITS
+    };
+    let slice_count = align_down(first_chunk / ARENA_SLICE_SIZE, slice_granularity);
+    if size_of_slices(slice_count) < min_arena_size {
+        return false;
+    }
+    let Some(typed_slice_count) = SliceCount::from_usize(slice_count) else {
+        return false;
+    };
+    let (info_slices, _) = super::metadata::arena_info_slices_needed(
+        typed_slice_count,
+        os::page_size_typed::<P>(),
+        os::secure_guard_page_size::<P>(),
+    );
+    slice_count > info_slices && info_slices < crate::allocator::config::ARENA_BCHUNK_BITS
 }
 
 /// Whether a newly reserved arena is committed up front; see

@@ -88,7 +88,7 @@ impl PageMapLocation {
     /// Anything outside, the null pointer included, has none.
     #[inline(always)]
     fn from_based_addr(addr: usize, base: usize, span: usize) -> Option<Self> {
-        let offset = addr.wrapping_sub(base);
+        let offset = addr.checked_sub(base)?;
         if offset >= span {
             return None;
         }
@@ -502,6 +502,26 @@ pub unsafe fn init<P: Pal>() -> bool {
     true
 }
 
+/// Whether `start..start + len` fits within the page map's addressable slots
+/// (without allocating or initializing the page map).
+pub(crate) fn can_cover_range<P: Pal>(start: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let (Some(first), Some(last)) = (
+        PageMapLocation::from_ptr::<P, _>(start),
+        PageMapLocation::from_ptr::<P, _>(start.wrapping_byte_add(len - 1)),
+    ) else {
+        return false;
+    };
+    let count = if PAGE_MAP_COMMIT.load(Ordering::Acquire) != 0 {
+        PAGE_MAP_COUNT.load(Ordering::Acquire)
+    } else {
+        1usize << (address_bits::<P>() - PAGE_MAP_SUB_SHIFT - ARENA_SLICE_SHIFT)
+    };
+    first.index().get() <= last.index().get() && last.index().get() < count
+}
+
 /// Publishes every submap covering `start..start + len`, so that registering a
 /// page in that range never has to allocate one, creating the page map first
 /// if it does not exist. Returns false if the range is outside the page map
@@ -514,6 +534,9 @@ pub unsafe fn init<P: Pal>() -> bool {
 pub unsafe fn ensure_range<P: Pal>(start: *const u8, len: usize) -> bool {
     if len == 0 {
         return true;
+    }
+    if !can_cover_range::<P>(start, len) {
+        return false;
     }
     if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { init::<P>() } {
         return false;
@@ -545,7 +568,6 @@ pub unsafe fn ensure_range<P: Pal>(start: *const u8, len: usize) -> bool {
 #[inline(never)]
 pub unsafe fn destroy<P: Pal>(subproc: &Subproc) {
     let base = PAGE_MAP.load(Ordering::Acquire);
-    alloc_debug_assert!(base != empty_top());
     if base == empty_top() {
         return;
     }
@@ -1107,6 +1129,18 @@ mod tests {
         assert_eq!(at(BASE - 1), None);
         assert_eq!(at(0x7fff_ffff_f000), None);
         assert_eq!(at(0), None);
+
+        // Even when `base + span` would overflow `usize` (e.g. a -2 GiB base
+        // with default 47-bit span), addresses below `base` including NULL must
+        // never wrap around into valid page-map slots.
+        assert_eq!(
+            PageMapLocation::from_based_addr(0, 0xffff_ffff_8000_0000, 1 << 47),
+            None
+        );
+        assert_eq!(
+            PageMapLocation::from_based_addr(0x1000, 0xffff_ffff_8000_0000, 1 << 47),
+            None
+        );
     }
 
     /// A base in the lower half, as for firmware that manages physical memory

@@ -275,7 +275,9 @@ pub fn default_safe<P: Pal>() -> ThreadHeapPtr {
     // SAFETY: the post-initialization TLS value is either the live current-thread
     // default heap or the static empty sentinel, and its heap-pointer field is
     // readable for this assertion.
-    alloc_debug_assert!(unsafe { theap.as_ref().is_initialized() });
+    alloc_debug_assert!(
+        unsafe { theap.as_ref().is_initialized() } || theap == super::empty_theap()
+    );
     theap
 }
 
@@ -299,7 +301,7 @@ pub fn main_safe<P: Pal>() -> ThreadHeapPtr {
     if unsafe { theap.is_main() } {
         main_theap_tls_set::<P>(Some(theap));
     }
-    alloc_debug_assert!(unsafe { theap.is_main() });
+    alloc_debug_assert!(unsafe { theap.is_main() } || theap == super::empty_theap());
     theap
 }
 

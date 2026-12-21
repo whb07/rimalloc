@@ -90,12 +90,31 @@ static ALLOC: Allocator<LowVmPal> = Allocator::new();
 
 #[test]
 fn low_vm_direct_fallback_and_config_arena_max_object_size() {
-    // Verify `set_arena_max_object_size` clamping and 64 KiB slice rounding.
+    // Verify `set_arena_max_object_size` clamping, ceiling alignment, and 64 KiB rounding.
     Config::<LowVmPal>::set_arena_max_object_size(1);
     assert_eq!(Config::<LowVmPal>::arena_max_object_size(), 64 * 1024);
     Config::<LowVmPal>::set_arena_max_object_size(100_000);
     assert_eq!(Config::<LowVmPal>::arena_max_object_size(), 128 * 1024);
+    Config::<LowVmPal>::set_arena_max_object_size(usize::MAX);
+    assert_eq!(
+        Config::<LowVmPal>::arena_max_object_size() % (64 * 1024),
+        0,
+        "clamped maximum must remain 64 KiB slice-aligned"
+    );
     Config::<LowVmPal>::set_arena_max_object_size(64 * 1024);
+
+    // Medium/large objects above `arena_max_object_size` (64 KiB) route straight
+    // to singleton direct OS allocations and round-trip cleanly.
+    let med = ALLOC.alloc_raw(32 * 1024).expect("32 KiB medium alloc");
+    assert_eq!(med.addr().get() % 16, 0);
+    let large = ALLOC
+        .alloc_raw(200 * 1024)
+        .expect("200 KiB > threshold alloc");
+    assert_eq!(large.addr().get() % 16, 0);
+    unsafe {
+        ALLOC.free_raw(Some(med));
+        ALLOC.free_raw(Some(large));
+    }
 
     // Initialize the page map using a small allocation, then enable tight
     // 64 KiB-only VM mode where 128 KiB over-reserve fails with ENOMEM.

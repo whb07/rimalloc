@@ -8,6 +8,9 @@
 #[cfg(not(miri))]
 #[path = "../lock/srw.rs"]
 mod lock;
+#[cfg(miri)]
+#[path = "../miri_memory.rs"]
+mod miri_memory;
 #[path = "../sys/windows.rs"]
 pub(crate) mod sys;
 #[cfg(not(miri))]
@@ -17,22 +20,27 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
+#[cfg(any(not(miri), test, rimalloc_errno))]
+use core::ffi::c_int;
+use core::ffi::c_void;
 #[cfg(not(miri))]
 use core::ffi::{CStr, c_char};
-use core::ffi::{c_int, c_void};
+#[cfg(not(miri))]
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
+#[cfg(not(miri))]
 use core::sync::atomic::Ordering;
 
-use crate::pal::cpu_nodes::CpuNodeCache;
-use rimalloc_core::__raw::config::MIB;
 #[cfg(not(miri))]
-use rimalloc_core::ProcessInfo;
+use crate::pal::cpu_nodes::CpuNodeCache;
+#[cfg(not(miri))]
+use rimalloc_core::__raw::config::MIB;
 #[cfg(miri)]
 use rimalloc_core::parts::SpinLock;
+#[cfg(not(miri))]
 use rimalloc_core::{
     CommitMode, CommitOutcome, DecommitOutcome, MemConfig, NumaNodeMask, OsAlloc, OsAllocRequest,
-    OsError, PageAccess,
+    OsError, PageAccess, ProcessInfo,
 };
 
 #[cfg(any(test, rimalloc_errno))]
@@ -78,9 +86,11 @@ unsafe impl rimalloc_core::Pal for HostPal {
 
 /// Indexed by `group * 64 + number`. `GetCurrentProcessorNumberEx` runs in
 /// userspace without touching `LastError`, so a hit costs no kernel trap.
+#[cfg(not(miri))]
 static CPU_TO_NODE: CpuNodeCache = CpuNodeCache::new();
 
 /// The calling thread's last Win32 error as a non-zero [`OsError`].
+#[cfg(not(miri))]
 fn last_error() -> OsError {
     // SAFETY: `GetLastError` has no preconditions.
     match unsafe { sys::GetLastError() } {
@@ -89,6 +99,7 @@ fn last_error() -> OsError {
     }
 }
 
+#[cfg(not(miri))]
 #[inline]
 fn win32_ok(ok: sys::BOOL) -> Result<(), OsError> {
     if ok != 0 { Ok(()) } else { Err(last_error()) }
@@ -123,6 +134,7 @@ fn filetime_ms(time: sys::FILETIME) -> i64 {
 
 pub(crate) struct Os;
 
+#[cfg(not(miri))]
 // SAFETY: Win32 `VirtualAlloc` returns exclusively owned, aligned, zeroed
 // memory; `free`/`decommit`/`reset`/`protect` preserve `LastError`.
 unsafe impl rimalloc_core::Memory for Os {
@@ -435,6 +447,7 @@ unsafe impl rimalloc_core::Services for Os {
         }
     }
 
+    #[cfg(not(miri))]
     fn numa_node() -> usize {
         let mut processor = sys::PROCESSOR_NUMBER::default();
         // SAFETY: `GetCurrentProcessorNumberEx` writes `processor` in userspace
@@ -458,6 +471,7 @@ unsafe impl rimalloc_core::Services for Os {
         usize::from(node)
     }
 
+    #[cfg(not(miri))]
     fn numa_node_mask() -> NumaNodeMask {
         let _preserve = PreserveLastError::enter();
         let mut highest = 0_u32;

@@ -155,19 +155,28 @@ pub fn check_tls<T: Tls>() -> Result<(), ConformanceError> {
 /// - `lock` acquires an unlocked word such that `try_lock` fails until
 ///   `unlock`.
 pub fn check_lock<L: RawLock>() -> Result<(), ConformanceError> {
+    struct Held<'a, L: RawLock>(&'a LockWord, core::marker::PhantomData<L>);
+    impl<L: RawLock> Drop for Held<'_, L> {
+        fn drop(&mut self) {
+            // SAFETY: constructed only after acquiring `self.0`.
+            unsafe { L::unlock(self.0) };
+        }
+    }
+
     let word = LockWord::new();
     require(
         L::try_lock(&word),
         "check_lock",
         "try_lock failed on a freshly initialized LockWord",
     )?;
-    require(
-        !L::try_lock(&word),
-        "check_lock",
-        "try_lock succeeded while the lock was already held",
-    )?;
-    // SAFETY: the calling thread acquired `word` via `try_lock` above.
-    unsafe { L::unlock(&word) };
+    {
+        let _guard = Held::<L>(&word, core::marker::PhantomData);
+        require(
+            !L::try_lock(&word),
+            "check_lock",
+            "try_lock succeeded while the lock was already held",
+        )?;
+    }
 
     require(
         L::try_lock(&word),
@@ -178,13 +187,14 @@ pub fn check_lock<L: RawLock>() -> Result<(), ConformanceError> {
     unsafe { L::unlock(&word) };
 
     L::lock(&word);
-    require(
-        !L::try_lock(&word),
-        "check_lock",
-        "try_lock succeeded while the lock was held via lock()",
-    )?;
-    // SAFETY: the calling thread acquired `word` via `lock` above.
-    unsafe { L::unlock(&word) };
+    {
+        let _guard = Held::<L>(&word, core::marker::PhantomData);
+        require(
+            !L::try_lock(&word),
+            "check_lock",
+            "try_lock succeeded while the lock was held via lock()",
+        )?;
+    }
 
     require(
         L::try_lock(&word),
@@ -221,9 +231,9 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
         "alloc_granularity must be a power of two >= page_size",
     )?;
     require(
-        (1..=usize::BITS as usize).contains(&cfg.virtual_address_bits()),
+        (1..=crate::allocator::config::MAX_VA_BITS).contains(&cfg.virtual_address_bits()),
         "check_memory",
-        "virtual_address_bits must be in 1..=usize::BITS",
+        "virtual_address_bits must be in 1..=MAX_VA_BITS",
     )?;
     require(
         cfg.address_span() > 0,
@@ -231,15 +241,25 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
         "address_span must be non-zero",
     )?;
     require(
-        cfg.min_arena_size() >= ARENA_SLICE_SIZE
-            && cfg.min_arena_size().is_multiple_of(ARENA_SLICE_SIZE),
+        !M::ADDRESS_BASE || cfg.address_base().is_multiple_of(ARENA_SLICE_SIZE),
         "check_memory",
-        "min_arena_size must be a non-zero multiple of 64 KiB",
+        "address_base must be a multiple of 64 KiB when ADDRESS_BASE is true",
     )?;
     require(
-        cfg.large_page_size() == 0 || cfg.large_page_size().is_power_of_two(),
+        cfg.min_arena_size() >= 2 * ARENA_SLICE_SIZE
+            && cfg.min_arena_size().is_multiple_of(ARENA_SLICE_SIZE)
+            && (cfg.min_arena_size() <= crate::allocator::config::ARENA_MIN_SIZE
+                || cfg
+                    .min_arena_size()
+                    .is_multiple_of(crate::allocator::config::ARENA_MIN_SIZE)),
         "check_memory",
-        "large_page_size must be 0 or a power of two",
+        "min_arena_size must be a 64 KiB multiple >= 128 KiB (and a 32 MiB multiple when > 32 MiB)",
+    )?;
+    require(
+        cfg.large_page_size() == 0
+            || (cfg.large_page_size().is_power_of_two() && cfg.large_page_size() >= page),
+        "check_memory",
+        "large_page_size must be 0 or a power of two >= page_size",
     )?;
 
     let size = NonZeroUsize::new(gran).ok_or_else(|| {
@@ -258,12 +278,13 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
 
     if !M::OS_ALLOC_AVAILABLE {
         // SAFETY: probing a disabled OS allocator must fail cleanly.
-        let res = unsafe { M::alloc(req) };
-        require(
-            res.is_err(),
-            "check_memory",
-            "OS_ALLOC_AVAILABLE is false but Memory::alloc succeeded",
-        )?;
+        if let Ok(alloc) = unsafe { M::alloc(req) } {
+            let _ = unsafe { M::free(alloc.ptr, gran) };
+            return Err(ConformanceError::new(
+                "check_memory",
+                "OS_ALLOC_AVAILABLE is false but Memory::alloc succeeded",
+            ));
+        }
         return Ok(());
     }
 
@@ -352,5 +373,51 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
     // SAFETY: `ptr..ptr + gran` was returned by `M::alloc` above.
     let free_res = unsafe { M::free(ptr, gran) };
     check_result?;
-    free_res.map_err(|_| ConformanceError::new("check_memory", "Memory::free failed"))
+    free_res.map_err(|_| ConformanceError::new("check_memory", "Memory::free failed"))?;
+
+    if M::HAS_VIRTUAL_RESERVE {
+        let reserve_req = OsAllocRequest {
+            commit: CommitMode::ReserveOnly,
+            ..req
+        };
+        // SAFETY: `reserve_req.size` is a non-zero multiple of `alloc_granularity`.
+        let reserved = unsafe { M::alloc(reserve_req) }.map_err(|_| {
+            ConformanceError::new("check_memory", "Memory::alloc(ReserveOnly) failed")
+        })?;
+        let rptr = reserved.ptr;
+        let rcheck = (|| -> Result<(), ConformanceError> {
+            // SAFETY: committing a range just reserved via `ReserveOnly`.
+            let committed = unsafe { M::commit(rptr, gran) }.map_err(|_| {
+                ConformanceError::new(
+                    "check_memory",
+                    "Memory::commit failed on a ReserveOnly range",
+                )
+            })?;
+            // SAFETY: `rptr..rptr + gran` is now committed and exclusively owned.
+            let slice = unsafe { core::slice::from_raw_parts_mut(rptr.as_ptr(), gran) };
+            if committed.is_zero {
+                require(
+                    slice.iter().all(|&b| b == 0),
+                    "check_memory",
+                    "Memory::commit reported is_zero = true on non-zero reserved memory",
+                )?;
+            }
+            slice[0] = 0x55;
+            slice[gran - 1] = 0xAA;
+            require(
+                slice[0] == 0x55 && slice[gran - 1] == 0xAA,
+                "check_memory",
+                "committed ReserveOnly allocation did not retain written bytes",
+            )?;
+            Ok(())
+        })();
+        // SAFETY: `rptr..rptr + gran` was returned by `M::alloc(ReserveOnly)` above.
+        let rfree = unsafe { M::free(rptr, gran) };
+        rcheck?;
+        rfree.map_err(|_| {
+            ConformanceError::new("check_memory", "Memory::free failed on ReserveOnly range")
+        })?;
+    }
+
+    Ok(())
 }

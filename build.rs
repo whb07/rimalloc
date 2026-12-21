@@ -305,7 +305,7 @@ fn main() {
     let interpose = feature_enabled("INTERPOSE");
     let sanitizer_runtime = env::var_os("CARGO_CFG_RIMALLOC_SANITIZER_RUNTIME").is_some();
     let miri = env::var_os("CARGO_CFG_MIRI").is_some();
-    let macos_interpose = target_os == "macos" && interpose && !sanitizer_runtime;
+    let macos_interpose = target_os == "macos" && interpose && !sanitizer_runtime && !miri;
     // Unix C and Itanium C++ allocator names exported from Rust. Mach-O
     // two-level namespaces bind such definitions only to the defining image's
     // own calls, so on Apple targets they would mix two allocators: free() of a
@@ -313,9 +313,10 @@ fn main() {
     // override through the `interpose` malloc zone instead.
     let apple = required_env("CARGO_CFG_TARGET_VENDOR") == "apple";
     // Never export libc or C++ allocator symbols in default Rust `rlib` builds,
-    // or when running under a compiler sanitizer runtime (`rimalloc_sanitizer_runtime`),
-    // where partial C++ / libc symbol exports would split allocations across heaps.
-    let unix_alias_target = !apple && target_os != "windows" && !sanitizer_runtime;
+    // under Miri, or when running under a compiler sanitizer runtime
+    // (`rimalloc_sanitizer_runtime`), where partial C++ / libc symbol exports
+    // would split allocations across heaps.
+    let unix_alias_target = !apple && target_os != "windows" && !sanitizer_runtime && !miri;
     let export_libc_aliases = unix_alias_target && interpose;
     let export_cxx_aliases = unix_alias_target && cxx_overrides;
     let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
@@ -324,6 +325,7 @@ fn main() {
             .split(',')
             .any(|feature| feature == "crt-static")
         && !sanitizer_runtime
+        && !miri
         && interpose;
     let bench_diagnostics = feature_enabled("BENCH_DIAGNOSTICS");
     let default_fast_override = target_os == "linux"

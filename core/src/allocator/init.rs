@@ -5,7 +5,7 @@ mod thread;
 mod tls;
 use core::any::TypeId;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE};
 use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
@@ -105,33 +105,61 @@ static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta::new_main(static_a
     ptr::addr_of!(SUBPROC_MAIN).cast::<Subproc>().cast_mut(),
 )));
 
-static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
+const PAL_UNBOUND: u8 = 0;
+const PAL_BINDING: u8 = 1;
+const PAL_BOUND: u8 = 2;
+
+static BOUND_PAL_STATE: AtomicU8 = AtomicU8::new(PAL_UNBOUND);
 static BOUND_PAL: SyncCell<Option<TypeId>> = SyncCell::new(None);
 
-/// Enforces `Pal` obligation 11: at most one `Pal` type is used in a process.
-#[inline]
-pub(crate) fn check_bound_pal<P: Pal>() {
-    if PROCESS_INITIALIZED.load(Ordering::Acquire) {
-        // SAFETY: `BOUND_PAL` is written once inside `PROCESS_INIT` before
-        // `PROCESS_INITIALIZED` is published with `Release`, and never mutated after.
-        if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
-            P::Services::abort();
+#[cold]
+#[inline(never)]
+fn bind_pal_slow<P: Pal>() {
+    loop {
+        match BOUND_PAL_STATE.compare_exchange(
+            PAL_UNBOUND,
+            PAL_BINDING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: exclusive ownership of `BOUND_PAL` while state == `PAL_BINDING`.
+                unsafe {
+                    *BOUND_PAL.as_ptr() = Some(TypeId::of::<P>());
+                }
+                BOUND_PAL_STATE.store(PAL_BOUND, Ordering::Release);
+                return;
+            }
+            Err(PAL_BOUND) => {
+                // SAFETY: `BOUND_PAL` was written before `PAL_BOUND` was stored with `Release`.
+                if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
+                    P::Services::abort();
+                }
+                return;
+            }
+            Err(_) => P::Threads::yield_now(),
         }
     }
 }
 
-fn bind_pal<P: Pal>() {
-    // SAFETY: called strictly once inside `PROCESS_INIT.call_once::<P>` before
-    // `PROCESS_INITIALIZED` is stored with `Release`.
-    unsafe {
-        *BOUND_PAL.as_ptr() = Some(TypeId::of::<P>());
+/// Enforces `Pal` obligation 11: at most one `Pal` type is used in a process.
+/// Lock-free and safe to call before `PROCESS_INIT` touches any `LockWord`.
+#[inline]
+pub(crate) fn check_bound_pal<P: Pal>() {
+    if BOUND_PAL_STATE.load(Ordering::Acquire) == PAL_BOUND {
+        // SAFETY: `BOUND_PAL` is written once before `PAL_BOUND` is published
+        // with `Release`, and never mutated after.
+        if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
+            P::Services::abort();
+        }
+    } else {
+        bind_pal_slow::<P>();
     }
-    PROCESS_INITIALIZED.store(true, Ordering::Release);
 }
 
 #[inline]
 pub(crate) fn is_process_initialized() -> bool {
-    PROCESS_INITIALIZED.load(Ordering::Acquire)
+    PROCESS_INIT.is_done()
 }
 
 #[inline(never)]
@@ -177,7 +205,6 @@ fn init_main_heap<P: Pal>() {
 unsafe fn process_init_inner<P: Pal>() {
     PROCESS_INIT.call_once::<P>(|| {
         unsafe {
-            bind_pal::<P>();
             subproc::main_init::<P>();
             stats::init::<P>();
             os::init::<P>();
@@ -241,20 +268,19 @@ unsafe fn reinit_main_random_if_weak<P: Pal>() {
 /// Process-global initialization entry point (also invoked by the loader attach hook).
 #[inline(never)]
 pub unsafe fn process_init<P: Pal>() {
-    check_bound_pal::<P>();
-    #[cfg(debug_assertions)]
-    crate::internal::install_debug_fail_handler(options::debug_assert_fail_handler::<P>);
-    #[cfg(rimalloc_model_trace)]
-    crate::internal::install_trace_thread_id(current_thread_id::<P>);
     // Before the first atomic read-modify-write: a build that uses an
     // instruction this CPU lacks stops here with a message, not on a fault.
     if let Some(message) = P::Services::missing_cpu_feature() {
         P::Services::write_stderr(message.as_bytes());
         P::Services::abort();
     }
+    check_bound_pal::<P>();
+    #[cfg(debug_assertions)]
+    crate::internal::install_debug_fail_handler(options::debug_assert_fail_handler::<P>);
+    #[cfg(rimalloc_model_trace)]
+    crate::internal::install_trace_thread_id(current_thread_id::<P>);
     OS_PRELOADING.store(false, Ordering::Relaxed);
     unsafe { process_init_inner::<P>() };
-    check_bound_pal::<P>();
     init_main_heap::<P>();
     OPTIONS_POST_INIT.call_once::<P>(options::post_init::<P>);
     // SAFETY: `process_init_inner()` initialized `theap_main` above.
@@ -308,7 +334,7 @@ pub fn interposed_alloc() -> InterposedAlloc {
 /// # Safety
 /// Public C ABI wrapper for process-global teardown.
 pub unsafe fn process_done<P: Pal>() {
-    if !PROCESS_INITIALIZED.load(Ordering::Acquire) {
+    if !PROCESS_INIT.is_done() {
         return;
     }
     if PROCESS_DONE.swap(true, Ordering::AcqRel) {

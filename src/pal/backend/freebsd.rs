@@ -2,6 +2,9 @@
 //! `_umtx_op`, and the C library for everything else. Built and checked
 //! against the `libc` crate; never run.
 
+#[cfg(miri)]
+#[path = "../miri_memory.rs"]
+mod miri_memory;
 #[path = "../posix.rs"]
 mod posix;
 #[path = "../sys/freebsd.rs"]
@@ -13,17 +16,20 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
-use core::ffi::{CStr, c_void};
+use core::ffi::CStr;
+#[cfg(not(miri))]
+use core::ffi::c_void;
+#[cfg(not(miri))]
 use core::ptr::NonNull;
 
-#[cfg(not(miri))]
-use rimalloc_core::ProcessInfo;
 #[cfg(miri)]
 use rimalloc_core::parts::SpinLock;
 #[cfg(not(miri))]
 use rimalloc_core::parts::WaitLock;
+#[cfg(not(miri))]
 use rimalloc_core::{
     CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
+    ProcessInfo,
 };
 
 #[cfg(any(test, rimalloc_errno_get))]
@@ -54,6 +60,7 @@ unsafe impl rimalloc_core::Pal for HostPal {
 
 pub(crate) struct Os;
 
+#[cfg(not(miri))]
 // SAFETY: anonymous `mmap` returns exclusively owned, page-aligned, zeroed
 // memory; `free`/`decommit`/`reset`/`protect` preserve `errno` and never unwind.
 unsafe impl rimalloc_core::Memory for Os {
@@ -118,6 +125,7 @@ unsafe impl rimalloc_core::Services for Os {
         posix::clock_now_ms(sys::CLOCK_MONOTONIC)
     }
 
+    #[cfg(not(miri))]
     fn random_buf(buf: &mut [u8]) -> bool {
         if !buf.is_empty() {
             // SAFETY: `buf` is writable for `buf.len()` bytes.
@@ -141,6 +149,7 @@ unsafe impl rimalloc_core::Services for Os {
 
     const HAS_FORK: bool = true;
 
+    #[cfg(not(miri))]
     fn register_fork_handlers(
         prepare: extern "C" fn(),
         parent: extern "C" fn(),

@@ -113,12 +113,18 @@ pub(crate) unsafe fn add_region<P: Pal>(start: NonNull<u8>, len: usize, is_zero:
     unsafe { init::process_init::<P>() };
 
     let base = os::address_base::<P>();
+    if P::Memory::ADDRESS_BASE && !base.is_multiple_of(ARENA_SLICE_SIZE) {
+        return false;
+    }
     let span = os::address_span::<P>();
     let Some((begin, end)) = region_bounds(start.addr().get(), len, base, span) else {
         return false;
     };
 
     let min_arena = os::arena_min_size::<P>();
+    if min_arena < 2 * ARENA_SLICE_SIZE {
+        return false;
+    }
     let fixed_region = !P::Memory::OS_ALLOC_AVAILABLE;
     let _guard = REGION_LOCK.lock::<P>();
     let arena_end = end & !(ARENA_SLICE_ALIGN - 1);
@@ -131,10 +137,17 @@ pub(crate) unsafe fn add_region<P: Pal>(start: NonNull<u8>, len: usize, is_zero:
     } else {
         0
     };
-    if begin
-        .checked_add(reserve)
-        .and_then(aligned_arena_begin)
-        .is_none()
+    let Some(min_post_reserve_begin) = begin.checked_add(reserve).and_then(aligned_arena_begin)
+    else {
+        return false;
+    };
+    // Validate coverage, arena table headroom, and minimum slice-granularity
+    // fit BEFORE entering `CARVE` or publishing any page-map entries into
+    // `start..end`, so a `false` return never leaves global pointers dangling
+    // into caller memory.
+    if !page_map::can_cover_range::<P>(start.as_ptr(), end - begin)
+        || !arena::has_arena_slot_available()
+        || !arena::can_manage_region_span::<P>(arena_end - min_post_reserve_begin)
     {
         return false;
     }
@@ -148,6 +161,7 @@ pub(crate) unsafe fn add_region<P: Pal>(start: NonNull<u8>, len: usize, is_zero:
     mapped
         && aligned_arena_begin(arena_begin).is_some_and(|mut arena_begin| {
             let max_arena = arena::max_slice_count::<P>() * ARENA_SLICE_SIZE;
+            let mut registered_any = false;
             loop {
                 let chunk_len = (arena_end - arena_begin).min(max_arena);
                 // SAFETY: caller donates this committed, exclusively owned range
@@ -159,8 +173,12 @@ pub(crate) unsafe fn add_region<P: Pal>(start: NonNull<u8>, len: usize, is_zero:
                         is_zero,
                     )
                 } {
-                    return false;
+                    // Once an earlier chunk has been published in the arena
+                    // registry, the region is permanently owned by the
+                    // allocator and must not be handed back as refused.
+                    return registered_any;
                 }
+                registered_any = true;
                 arena_begin += chunk_len;
                 if arena_end - arena_begin < min_arena {
                     return true;

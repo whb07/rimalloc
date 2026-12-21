@@ -9,6 +9,7 @@
 use core::alloc::Layout;
 use core::ptr::NonNull;
 use std::sync::Mutex;
+use std::vec::Vec;
 
 use super::Os;
 use rimalloc_core::{
@@ -44,11 +45,10 @@ unsafe impl Memory for Os {
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
         let align = req.try_alignment.get().max(PAGE_SIZE);
-        let layout = Layout::from_size_align(req.size.get(), align)
-            .map_err(|_| OsError::new(super::sys::ENOMEM))?;
+        let layout = Layout::from_size_align(req.size.get(), align).map_err(|_| OsError::ENOMEM)?;
         // SAFETY: the request size is nonzero.
-        let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
-            .ok_or(OsError::new(super::sys::ENOMEM))?;
+        let ptr =
+            NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or(OsError::ENOMEM)?;
         LIVE.lock().unwrap().push((ptr.as_ptr().addr(), layout));
         Ok(OsAlloc {
             ptr,

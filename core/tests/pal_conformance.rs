@@ -74,7 +74,8 @@ unsafe impl Memory for StdAllocMemory {
     const ADDRESS_BASE: bool = false;
 
     fn mem_config() -> MemConfig {
-        MemConfig::new(4096, 4096, 48).with_can_decommit(true)
+        MemConfig::new(4096, 4096, MemConfig::DEFAULT.virtual_address_bits())
+            .with_can_decommit(true)
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
@@ -129,6 +130,49 @@ fn ready_made_parts_pass_conformance_checks() {
     check_memory::<FixedRegion<0x4000_0000, 25, { 2 << 20 }>>()
         .expect("FixedRegion parameterized conformance");
     check_memory::<StdAllocMemory>().expect("StdAllocMemory conformance");
+
+    // Misaligned ADDRESS_BASE (not a multiple of 64 KiB) must be rejected by
+    // `check_memory`.
+    struct MisalignedBaseMemory;
+    unsafe impl Memory for MisalignedBaseMemory {
+        const OS_ALLOC_AVAILABLE: bool = false;
+        const HAS_VIRTUAL_RESERVE: bool = false;
+        const SUPPORTS_ALIGNED_HINT: bool = false;
+        const FOREIGN_POINTERS: bool = true;
+        const ADDRESS_BASE: bool = true;
+
+        fn mem_config() -> MemConfig {
+            MemConfig::new(4096, 4096, 30)
+                .with_address_range(0x1000, 1 << 30)
+                .with_min_arena_size(2 << 20)
+        }
+
+        unsafe fn alloc(_req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+            Err(OsError::ENOMEM)
+        }
+        unsafe fn free(_addr: NonNull<u8>, _size: usize) -> Result<(), OsError> {
+            Ok(())
+        }
+        unsafe fn commit(_start: NonNull<u8>, _size: usize) -> Result<CommitOutcome, OsError> {
+            Ok(CommitOutcome { is_zero: false })
+        }
+        unsafe fn decommit(_start: NonNull<u8>, _size: usize) -> Result<DecommitOutcome, OsError> {
+            Ok(DecommitOutcome {
+                needs_recommit: false,
+            })
+        }
+        unsafe fn reset(_start: NonNull<u8>, _size: usize) -> Result<(), OsError> {
+            Ok(())
+        }
+        unsafe fn protect(
+            _start: NonNull<u8>,
+            _size: usize,
+            _access: PageAccess,
+        ) -> Result<(), OsError> {
+            Err(OsError::ENOSYS)
+        }
+    }
+    assert!(check_memory::<MisalignedBaseMemory>().is_err());
 }
 
 #[test]

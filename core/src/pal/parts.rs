@@ -83,7 +83,9 @@ impl SingleThreaded {
     ///
     /// # Safety
     /// Only one thread of execution may ever call the allocator, and nothing
-    /// that can interrupt it may call non-atomic entry points on this context.
+    /// that can interrupt it may call any allocator entry point (including
+    /// `try_alloc_atomic` / `try_free_atomic`) on this context while another
+    /// allocator call is in progress.
     #[must_use]
     pub unsafe fn thread_context() -> NonNull<ThreadContext> {
         static CONTEXT: ThreadContext = ThreadContext::new();
@@ -361,6 +363,17 @@ unsafe impl<const ADDRESS_BASE: usize, const VA_BITS: usize, const MIN_ARENA_SIZ
     const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 2 * 1024 * 1024;
 
     fn mem_config() -> MemConfig {
+        const {
+            assert!(
+                ADDRESS_BASE.is_multiple_of(crate::allocator::config::ARENA_SLICE_SIZE),
+                "FixedRegion ADDRESS_BASE must be a multiple of 64 KiB"
+            );
+            assert!(
+                MIN_ARENA_SIZE >= 2 * crate::allocator::config::ARENA_SLICE_SIZE
+                    && MIN_ARENA_SIZE.is_multiple_of(crate::allocator::config::ARENA_SLICE_SIZE),
+                "FixedRegion MIN_ARENA_SIZE must be a multiple of 64 KiB and at least 128 KiB"
+            );
+        }
         let span = if VA_BITS >= usize::BITS as usize {
             usize::MAX
         } else {

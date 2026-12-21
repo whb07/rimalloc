@@ -352,14 +352,10 @@ fn main() {
     let export_cxx_aliases = unix_alias_target && cxx_overrides;
     let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     // The native zero-fill kernels in `src/pal/arch.rs`: x86-64 System V with
-    // SSE2 and hosted aarch64 with NEON, outside Miri and sanitizer runtimes.
-    // aarch64 bare metal and the hooks backend keep the portable fallback,
-    // which never uses `DC ZVA`: their memory need not be Normal memory.
+    // SSE2 and every aarch64 target, outside Miri and sanitizer runtimes.
     let zero_asm = !miri
         && !sanitizer_runtime
-        && ((target_arch == "aarch64"
-            && !hooks
-            && target_features.split(',').any(|feature| feature == "neon"))
+        && (target_arch == "aarch64"
             || (target_arch == "x86_64"
                 && target_os != "windows"
                 && target_features.split(',').any(|feature| feature == "sse2")));

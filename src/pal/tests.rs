@@ -244,12 +244,17 @@ fn check_zero_fill(
     );
 }
 
+unsafe fn memzero_wrap(dst: *mut u8, n: usize) -> *mut u8 {
+    // SAFETY: forwarded from `check_zero_fill`.
+    unsafe { super::memzero_fast(dst, n) }
+}
+
 #[test]
 fn memzero_fast_zeroes_small_ranges_and_returns_dst() {
     let mut buf = [0u8; 320];
     for len in [0, 1, 3, 7, 8, 15, 16, 31, 32, 63, 64, 128, 256] {
         for off in [0, 1, 7] {
-            check_zero_fill(&mut buf, 16 + off, len, super::memzero_fast, "memzero_fast");
+            check_zero_fill(&mut buf, 16 + off, len, memzero_wrap, "memzero_fast");
         }
     }
 }
@@ -267,13 +272,7 @@ fn memset_fast_zero_fills_large_ranges_at_every_alignment() {
     // Exhaustive small-to-medium byte lengths covering every tier boundary.
     for len in 0..=300 {
         for off in [0, 1, 5, 15, 16, 31, 32, 63] {
-            check_zero_fill(
-                &mut buf.0,
-                GUARD + off,
-                len,
-                super::memzero_fast,
-                "memzero_fast",
-            );
+            check_zero_fill(&mut buf.0, GUARD + off, len, memzero_wrap, "memzero_fast");
         }
     }
 
@@ -293,13 +292,7 @@ fn memset_fast_zero_fills_large_ranges_at_every_alignment() {
     ];
     for len in lens {
         for off in 0..64 {
-            check_zero_fill(
-                &mut buf.0,
-                GUARD + off,
-                len,
-                super::memzero_fast,
-                "memzero_fast",
-            );
+            check_zero_fill(&mut buf.0, GUARD + off, len, memzero_wrap, "memzero_fast");
             check_zero_fill(&mut buf.0, GUARD + off, len, memset_zero, "memset_fast(0)");
         }
     }
@@ -308,13 +301,7 @@ fn memset_fast_zero_fills_large_ranges_at_every_alignment() {
     let mut page_buf = vec![0u8; 65536 + 256];
     for len in [16384, 16385, 65536] {
         for off in [0, 1, 31, 63] {
-            check_zero_fill(
-                &mut page_buf,
-                GUARD + off,
-                len,
-                super::memzero_fast,
-                "multi-page",
-            );
+            check_zero_fill(&mut page_buf, GUARD + off, len, memzero_wrap, "multi-page");
         }
     }
 

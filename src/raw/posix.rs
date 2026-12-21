@@ -1,6 +1,6 @@
 //! POSIX aligned-allocation helpers for C/libc interposition.
 
-#[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
+#[cfg(any(test, rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 use super::finish_aligned;
 use crate::allocator::alloc::aligned::alloc_aligned;
 use crate::allocator::ptr::ptr_is_aligned;
@@ -43,7 +43,7 @@ pub(super) unsafe fn posix_memalign(p: *mut *mut c_void, alignment: usize, size:
 ///
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
-#[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
+#[cfg(any(test, rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 pub(super) unsafe fn memalign(alignment: usize, size: usize) -> *mut c_void {
     let p = finish_aligned(unsafe { alloc_aligned(size, alignment) }, alignment);
     if !p.is_null() {
@@ -65,12 +65,12 @@ pub(super) unsafe fn valloc(size: usize) -> *mut c_void {
 ///
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
-#[cfg(rimalloc_export_libc_aliases)]
+#[cfg(any(test, rimalloc_export_libc_aliases))]
 pub(super) unsafe fn pvalloc(size: usize) -> *mut c_void {
     let psize = crate::allocator::os::page_size();
     alloc_debug_assert!(psize.is_power_of_two());
     let mask = psize - 1;
-    let Some(asize) = size.checked_add(mask).map(|v| v & !mask) else {
+    let Some(asize) = size.max(1).checked_add(mask).map(|v| v & !mask) else {
         crate::pal::set_errno(ENOMEM);
         return ptr::null_mut();
     };
@@ -138,5 +138,24 @@ mod tests {
             assert_eq!(crate::pal::get_errno(), expected_37);
             assert_eq!(oom_out, sentinel);
         }
+    }
+
+    #[test]
+    fn pvalloc_zero_allocates_one_page_and_overflow_sets_enomem() {
+        let psize = crate::allocator::os::page_size();
+        let p = unsafe { pvalloc(0) };
+        assert!(!p.is_null());
+        assert_eq!((p as usize) % psize, 0);
+        assert!(unsafe { usable_size(p) } >= psize);
+        unsafe { free(p) };
+
+        let p1 = unsafe { pvalloc(1) };
+        assert!(!p1.is_null());
+        assert_eq!((p1 as usize) % psize, 0);
+        assert!(unsafe { usable_size(p1) } >= psize);
+        unsafe { free(p1) };
+
+        let overflow = unsafe { pvalloc(usize::MAX) };
+        assert!(overflow.is_null());
     }
 }

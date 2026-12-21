@@ -149,7 +149,7 @@ mod errno_alloc {
 ///
 /// Classifying after the fact keeps the allocation itself on the plain
 /// pointer-returning path, with no error value carried back from it.
-#[cfg(rimalloc_errno)]
+#[cfg(any(test, rimalloc_errno))]
 #[cold]
 #[inline(never)]
 fn aligned_failure(alignment: usize) -> *mut core::ffi::c_void {
@@ -163,7 +163,7 @@ fn aligned_failure(alignment: usize) -> *mut core::ffi::c_void {
 }
 
 /// Sets `errno` from `alignment` if an aligned allocation returned null.
-#[cfg(rimalloc_errno)]
+#[cfg(any(test, rimalloc_errno))]
 #[inline(always)]
 pub(super) fn finish_aligned(
     p: *mut core::ffi::c_void,

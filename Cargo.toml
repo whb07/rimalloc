@@ -153,7 +153,6 @@ lto = "fat"
 codegen-units = 1
 
 [dependencies]
-faststrings = { version = "0.1", git = "https://github.com/whb07/faststrings.git", branch = "master" }
 
 [dev-dependencies]
 criterion = "0.5"
@@ -213,12 +212,6 @@ name = "page_batch"
 path = "benches/page_batch.rs"
 harness = false
 required-features = ["bench", "bench-diagnostics"]
-
-[[bench]]
-name = "memcpy"
-path = "benches/memcpy.rs"
-harness = false
-required-features = ["bench"]
 
 [[example]]
 name = "global_allocator"

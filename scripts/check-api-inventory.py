@@ -36,9 +36,7 @@ EXPECTED_EXPORTED_MACROS = {
     "set_platform",
 }
 
-ALLOWED_RUNTIME_DEPENDENCIES = {
-    "faststrings",
-}
+ALLOWED_RUNTIME_DEPENDENCIES: set[str] = set()
 
 
 def require(condition: bool, message: str) -> None:
@@ -138,8 +136,7 @@ def expected_snapshot() -> str:
 
 def check_runtime_dependencies(cargo_toml: str) -> None:
     manifest = tomllib.loads(cargo_toml)
-    require("dependencies" in manifest, "Cargo.toml missing [dependencies] section")
-    actual_deps = set(manifest["dependencies"])
+    actual_deps = set(manifest.get("dependencies", {}))
     require(
         actual_deps == ALLOWED_RUNTIME_DEPENDENCIES,
         "rimalloc runtime [dependencies] drifted: "
@@ -195,10 +192,15 @@ def main() -> int:
         "docs/api-snapshots/tier-s-u.txt drifted; run scripts/check-api-inventory.py --write-tier-su-snapshot",
     )
 
+    deps_summary = (
+        ", ".join(sorted(ALLOWED_RUNTIME_DEPENDENCIES))
+        if ALLOWED_RUNTIME_DEPENDENCIES
+        else "none"
+    )
     print(
         f"ok: minimalist Rust API verified ({len(CORE_ROOT_ITEMS)} core types, "
         f"{len(FREESTANDING_ROOT_ITEMS)} embedder module, {len(EXPECTED_EXPORTED_MACROS)} macro, "
-        f"runtime dependencies: {', '.join(sorted(ALLOWED_RUNTIME_DEPENDENCIES))})"
+        f"runtime dependencies: {deps_summary})"
     )
     return 0
 

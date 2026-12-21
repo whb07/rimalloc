@@ -3,16 +3,8 @@
 version = 4
 
 [[package]]
-name = "faststrings"
-version = "0.1.0"
-source = "git+https://github.com/whb07/faststrings.git?branch=master#58a172a9a2c91f2a2698e6c09a682b92e6a639ab"
-
-[[package]]
 name = "rimalloc"
 version = "0.1.0"
-dependencies = [
- "faststrings",
-]
 
 [[package]]
 name = "rimalloc_bare_metal_kernel"

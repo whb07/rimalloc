@@ -5,6 +5,7 @@
 //! process. These calls classify ownership with one checked page-map lookup
 //! and leave foreign pointers for the shim to return to libmalloc.
 
+use crate::pal::ActivePal as P;
 use core::ffi::{c_int, c_void};
 
 // The C shim sets `errno` on every null result of these three (its
@@ -12,19 +13,19 @@ use core::ffi::{c_int, c_void};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_malloc(size: usize) -> *mut c_void {
-    crate::allocator::alloc::malloc(size)
+    crate::allocator::alloc::malloc::<P>(size)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_zalloc(size: usize) -> *mut c_void {
-    crate::allocator::alloc::zalloc(size)
+    crate::allocator::alloc::zalloc::<P>(size)
 }
 
 /// # Safety
 /// `p` may be null or a live allocation owned by this allocator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_realloc(p: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { crate::allocator::alloc::realloc(p, size) }
+    unsafe { crate::allocator::alloc::realloc::<P>(p, size) }
 }
 
 /// Frees `p` and returns true when this allocator owns it; returns false and
@@ -35,14 +36,14 @@ pub unsafe extern "C" fn __rimalloc_macos_realloc(p: *mut c_void, size: usize) -
 /// live allocation that is not concurrently freed or reallocated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_free_owned(p: *mut c_void) -> bool {
-    unsafe { crate::allocator::free::free_if_owned(p) }
+    unsafe { crate::allocator::free::free_if_owned::<P>(p) }
 }
 
 /// # Safety
 /// `p` may be null or a live allocation owned by this allocator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_free(p: *mut c_void) {
-    unsafe { crate::allocator::free::free(p) }
+    unsafe { crate::allocator::free::free::<P>(p) }
 }
 
 /// # Safety
@@ -71,12 +72,12 @@ pub unsafe extern "C" fn __rimalloc_macos_malloc_aligned(
     alignment: usize,
 ) -> *mut c_void {
     // The C shim validates the alignment and sets `errno` on a null result.
-    unsafe { crate::allocator::alloc::aligned::alloc_aligned(size, alignment) }
+    unsafe { crate::allocator::alloc::aligned::alloc_aligned::<P>(size, alignment) }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_good_size(size: usize) -> usize {
-    crate::allocator::page::bins::rounded_alloc_size(size)
+    crate::allocator::page::bins::rounded_alloc_size::<P>(size)
 }
 
 /// Returns the usable size of the allocation that starts at `p`, or 0 when
@@ -87,7 +88,7 @@ pub extern "C" fn __rimalloc_macos_good_size(size: usize) -> usize {
 /// `p` may be null or arbitrary.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_size(p: *const c_void) -> usize {
-    unsafe { crate::allocator::free::allocation_size(p) }
+    unsafe { crate::allocator::free::allocation_size::<P>(p) }
 }
 
 /// Returns true when `p` points to an allocation owned by this allocator
@@ -98,35 +99,35 @@ pub unsafe extern "C" fn __rimalloc_macos_size(p: *const c_void) -> usize {
 /// `p` may be null or arbitrary.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_owns(p: *const c_void) -> bool {
-    unsafe { crate::allocator::free::allocation_is_owned(p) }
+    unsafe { crate::allocator::free::allocation_is_owned::<P>(p) }
 }
 
 /// # Safety
 /// Must not race with allocator teardown.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_collect(force: bool) {
-    unsafe { crate::allocator::thread_heap::collect(force) }
+    unsafe { crate::allocator::thread_heap::collect::<P>(force) }
 }
 
 /// # Safety
 /// `p` may be null or arbitrary.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_in_heap_region(p: *const c_void) -> bool {
-    unsafe { crate::allocator::page_map::is_in_heap_region(p) }
+    unsafe { crate::allocator::page_map::is_in_heap_region::<P, _>(p) }
 }
 
 /// # Safety
 /// Must not race with allocator teardown.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_stats_print() {
-    crate::allocator::stats::print_subproc()
+    crate::allocator::stats::print_subproc::<P>()
 }
 
 /// # Safety
 /// Called from the Mach-O process constructor.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_process_init() {
-    unsafe { crate::allocator::init::process_init() }
+    unsafe { crate::allocator::init::process_init::<P>() }
 }
 
 /// Quiesces allocator locks for libmalloc's `_malloc_fork_prepare` callback
@@ -134,7 +135,7 @@ pub unsafe extern "C" fn __rimalloc_macos_process_init() {
 /// prepare handlers so allocator locks cannot invert with `libobjc`/`dyld`.
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_fork_prepare() {
-    crate::internal::atomic::fork_prepare();
+    crate::internal::atomic::fork_prepare::<P>();
 }
 
 /// Reopens allocator locks in libmalloc's `_malloc_fork_parent` and

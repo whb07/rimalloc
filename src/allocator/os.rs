@@ -22,7 +22,8 @@ use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
 use crate::internal::atomic::{ReentrantOnce, SyncCell};
 use crate::internal::{DEBUG_MODE, SECURE_MODE, TRACK_ENABLED, align_up, alloc_debug_assert};
 use crate::pal::{
-    self, CommitMode, LargePageRequest, MemConfig, NumaNodeMask, OsAllocRequest, PageAccess,
+    self, CommitMode, LargePageRequest, MemConfig, Memory as _, NumaNodeMask, OsAllocRequest,
+    PageAccess, Pal, Services as _,
 };
 
 use geometry::{OsAlignment, OsCommitChargeMode, OsFreeBackingRange, OsPageRange};
@@ -146,9 +147,9 @@ impl<T> OnceCell<T> {
     }
 
     #[inline]
-    fn get(&self, init: impl FnOnce() -> T) -> &T {
+    fn get<P: Pal>(&self, init: impl FnOnce() -> T) -> &T {
         if !self.once.is_done() {
-            self.init_slow(init);
+            self.init_slow::<P>(init);
         }
         // SAFETY: `init_slow` published the initialized value before returning
         // (and same-thread reentrant calls observe the static default before
@@ -158,8 +159,8 @@ impl<T> OnceCell<T> {
 
     #[cold]
     #[inline(never)]
-    fn init_slow(&self, init: impl FnOnce() -> T) {
-        self.once.call_once(|| {
+    fn init_slow<P: Pal>(&self, init: impl FnOnce() -> T) {
+        self.once.call_once::<P>(|| {
             let value = init();
             // SAFETY: initializing a stack-local copy avoids any aliasing
             // hazard if initialization ever re-enters; the single write below
@@ -174,16 +175,16 @@ impl<T> OnceCell<T> {
 /// Resolves the topology and publishes its node count for the fast paths. A
 /// thread that reads a count above one goes on to the cell, and waits there
 /// until this has returned.
-fn init_numa_topology() -> NumaTopology {
+fn init_numa_topology<P: Pal>() -> NumaTopology {
     let topology = NumaTopology::resolve(
-        pal::numa_node_mask(),
-        options::numa_node_override(),
-        pal::numa_cpu_node_mask,
-        pal::numa_nearest_node,
+        P::Services::numa_node_mask(),
+        options::numa_node_override::<P>(),
+        P::Services::numa_cpu_node_mask,
+        P::Services::numa_nearest_node,
     );
     NUMA_NODE_COUNT.store(topology.count(), Ordering::Release);
     if topology.count() > 1 {
-        verbose_message(format_args!(
+        verbose_message::<P>(format_args!(
             "using {} numa regions\n",
             usize::from(topology.count())
         ));
@@ -194,8 +195,8 @@ fn init_numa_topology() -> NumaTopology {
 static NUMA_TOPOLOGY: OnceCell<NumaTopology> = OnceCell::new(NumaTopology::SINGLE_ZERO);
 
 #[inline]
-fn numa_topology() -> &'static NumaTopology {
-    NUMA_TOPOLOGY.get(init_numa_topology)
+fn numa_topology<P: Pal>() -> &'static NumaTopology {
+    NUMA_TOPOLOGY.get::<P>(init_numa_topology::<P>)
 }
 
 /// A successful primitive OS allocation result.
@@ -230,55 +231,55 @@ static OS_MEM_CONFIG: OnceCell<MemConfig> = OnceCell::new(MemConfig::DEFAULT);
 /// before `PROCESS_ATTACH_CTOR` still observe the host's real OS page size
 /// (e.g. 16 KiB on Apple Silicon) without racing `os::init`.
 #[inline]
-fn mem_config() -> &'static MemConfig {
-    OS_MEM_CONFIG.get(pal::mem_init)
+fn mem_config<P: Pal>() -> &'static MemConfig {
+    OS_MEM_CONFIG.get::<P>(P::Memory::mem_config)
 }
 
 #[inline]
-pub(crate) fn has_overcommit() -> bool {
-    mem_config().has_overcommit()
+pub(crate) fn has_overcommit<P: Pal>() -> bool {
+    mem_config::<P>().has_overcommit()
 }
 
 #[inline]
-pub(crate) fn can_decommit() -> bool {
-    mem_config().can_decommit()
+pub(crate) fn can_decommit<P: Pal>() -> bool {
+    mem_config::<P>().can_decommit()
 }
 
 #[inline]
-pub(crate) fn arena_min_size() -> usize {
-    mem_config().min_arena_size()
+pub(crate) fn arena_min_size<P: Pal>() -> usize {
+    mem_config::<P>().min_arena_size()
 }
 
 #[inline]
-pub(crate) fn address_base() -> usize {
-    mem_config().address_base()
+pub(crate) fn address_base<P: Pal>() -> usize {
+    mem_config::<P>().address_base()
 }
 
 #[inline]
-pub(crate) fn address_span() -> usize {
-    mem_config().address_span()
+pub(crate) fn address_span<P: Pal>() -> usize {
+    mem_config::<P>().address_span()
 }
 
 #[inline]
-pub(crate) fn page_size() -> usize {
-    let size = mem_config().page_size();
+pub(crate) fn page_size<P: Pal>() -> usize {
+    let size = mem_config::<P>().page_size();
     alloc_debug_assert!(size > 0);
     size
 }
 
 #[inline]
-pub(crate) fn page_size_typed() -> OsPageSize {
+pub(crate) fn page_size_typed<P: Pal>() -> OsPageSize {
     // SAFETY: primitive initialization and `page_size()` establish nonzero size.
-    unsafe { OsPageSize::new_unchecked(page_size()) }
+    unsafe { OsPageSize::new_unchecked(page_size::<P>()) }
 }
 
 #[inline]
-pub(crate) fn minimal_purge_size() -> usize {
-    let cfg = mem_config();
-    if let Some(minsize) = options::minimal_purge_size() {
+pub(crate) fn minimal_purge_size<P: Pal>() -> usize {
+    let cfg = mem_config::<P>();
+    if let Some(minsize) = options::minimal_purge_size::<P>() {
         align_up(minsize, cfg.page_size())
     } else if cfg.has_transparent_huge_pages()
-        && options::thp_policy() == ThpPolicy::OnWithHugePagePurge
+        && options::thp_policy::<P>() == ThpPolicy::OnWithHugePagePurge
     {
         if cfg.large_page_size() != 0 {
             cfg.large_page_size()
@@ -291,16 +292,16 @@ pub(crate) fn minimal_purge_size() -> usize {
 }
 
 #[inline]
-pub(crate) fn virtual_address_bits() -> usize {
-    let vbits = mem_config().virtual_address_bits();
+pub(crate) fn virtual_address_bits<P: Pal>() -> usize {
+    let vbits = mem_config::<P>().virtual_address_bits();
     alloc_debug_assert!(vbits <= MAX_VA_BITS);
     vbits
 }
 
 #[cfg(all(test, target_os = "linux", not(rimalloc_pal = "hooks")))]
 #[inline]
-pub(crate) fn can_use_large_page(size: usize, alignment: usize) -> bool {
-    let large_page_size = mem_config().large_page_size();
+pub(crate) fn can_use_large_page<P: Pal>(size: usize, alignment: usize) -> bool {
+    let large_page_size = mem_config::<P>().large_page_size();
     large_page_size != 0
         && size.is_multiple_of(large_page_size)
         && alignment.is_multiple_of(large_page_size)
@@ -328,17 +329,17 @@ fn good_alloc_size_for_page_size(size: usize, os_page_size: usize) -> usize {
 }
 
 #[inline]
-pub(crate) fn round_up_alloc_size(size: usize) -> usize {
-    good_alloc_size_for_page_size(size, page_size())
+pub(crate) fn round_up_alloc_size<P: Pal>(size: usize) -> usize {
+    good_alloc_size_for_page_size(size, page_size::<P>())
 }
 
 #[inline]
-pub(crate) fn init() {
-    let _ = mem_config();
+pub(crate) fn init<P: Pal>() {
+    let _ = mem_config::<P>();
     // Read the NUMA topology now, from the process's own memory policy (what
     // `numactl` set before `exec`). At the first allocation it could instead be
     // one that a thread has set for itself for a while.
-    let _ = numa_topology();
+    let _ = numa_topology::<P>();
 }
 
 /// # Safety
@@ -346,7 +347,7 @@ pub(crate) fn init() {
 /// builds, the current thread's default heap must remain live and initialized
 /// while its random state is advanced.
 #[inline(never)]
-unsafe fn aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>> {
+unsafe fn aligned_hint<P: Pal>(try_alignment: usize, size: usize) -> Option<NonNull<u8>> {
     let scope = ThreadScope::new();
     const HINT_ALIGN: usize = 4usize << 20;
     const HINT_BASE: usize = 2usize << 40;
@@ -354,10 +355,10 @@ unsafe fn aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>>
     const HINT_MAX: usize = 30usize << 40;
     static ALIGNED_BASE: AtomicUsize = AtomicUsize::new(0);
 
-    if try_alignment <= mem_config().alloc_granularity() {
+    if try_alignment <= mem_config::<P>().alloc_granularity() {
         return None;
     }
-    let virtual_address_bits = mem_config().virtual_address_bits();
+    let virtual_address_bits = mem_config::<P>().virtual_address_bits();
     if try_alignment > HINT_ALIGN || virtual_address_bits < 46 {
         return None;
     }
@@ -373,7 +374,7 @@ unsafe fn aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>>
         if cfg!(feature = "secure") || cfg!(not(debug_assertions)) {
             // SAFETY: the caller keeps the current thread's default heap live
             // for this non-initializing lookup.
-            let theap = unsafe { default_theap() };
+            let theap = unsafe { default_theap::<P>() };
             // SAFETY: the lookup returned the current default-heap slot, whose
             // initialized-state field remains readable during this operation.
             if !unsafe { theap.as_ref().is_initialized() } {
@@ -400,11 +401,11 @@ unsafe fn aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>>
 }
 
 #[inline]
-pub(crate) fn secure_guard_page_size() -> usize {
+pub(crate) fn secure_guard_page_size<P: Pal>() -> usize {
     if !SECURE_MODE {
         return 0;
     }
-    let gsize = page_size();
+    let gsize = page_size::<P>();
     // Two guard pages plus metadata must fit inside one 64 KiB `META_PAGE_SIZE`
     // slice; skip guard pages when the host kernel uses > 16 KiB pages (e.g. 64 KiB aarch64).
     if gsize <= (ARENA_SLICE_SIZE / 4) {
@@ -419,13 +420,13 @@ pub(crate) fn secure_guard_page_size() -> usize {
 /// `memid`, and OS page configuration and subprocess statistics must remain live.
 #[inline(never)]
 #[must_use = "a guard page that stays committed no longer catches overruns"]
-pub(crate) unsafe fn set_secure_guard_at(addr: *mut u8, memid: MemId) -> bool {
+pub(crate) unsafe fn set_secure_guard_at<P: Pal>(addr: *mut u8, memid: MemId) -> bool {
     if addr.is_null() {
         return true;
     }
-    let guard_size = secure_guard_page_size();
+    let guard_size = secure_guard_page_size::<P>();
     if guard_size != 0 && !memid.is_pinned() {
-        return unsafe { decommit_range(addr, guard_size, true) }.is_ok();
+        return unsafe { decommit_range::<P>(addr, guard_size, true) }.is_ok();
     }
     true
 }
@@ -436,10 +437,13 @@ pub(crate) unsafe fn set_secure_guard_at(addr: *mut u8, memid: MemId) -> bool {
 /// current subprocess statistics must remain live and initialized. Null or
 /// empty input is accepted as a successful no-op.
 #[inline(never)]
-pub(crate) unsafe fn commit(addr: *mut u8, size: usize) -> Result<InitiallyZero, pal::OsError> {
+pub(crate) unsafe fn commit<P: Pal>(
+    addr: *mut u8,
+    size: usize,
+) -> Result<InitiallyZero, pal::OsError> {
     subproc_stats().commit_calls.increase(1);
 
-    let Some(range) = OsPageRange::covering(addr, ReservedBytes::new(size), page_size_typed())
+    let Some(range) = OsPageRange::covering(addr, ReservedBytes::new(size), page_size_typed::<P>())
     else {
         return Ok(InitiallyZero(false));
     };
@@ -448,13 +452,13 @@ pub(crate) unsafe fn commit(addr: *mut u8, size: usize) -> Result<InitiallyZero,
 
     // SAFETY: the caller keeps the configuration and nonempty primitive range
     // valid for this coherent commit/accounting epoch.
-    match unsafe { pal::commit(start, csize) } {
+    match unsafe { P::Memory::commit(start, csize) } {
         Ok(outcome) => {
             subproc_stats().committed.increase(size);
             Ok(InitiallyZero(outcome.is_zero))
         }
         Err(err) => {
-            warning_message(format_args!(
+            warning_message::<P>(format_args!(
                 "cannot commit OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
             ));
             Err(err)
@@ -468,14 +472,15 @@ pub(crate) unsafe fn commit(addr: *mut u8, size: usize) -> Result<InitiallyZero,
 /// the active primitive decommit operation. OS configuration and current
 /// subprocess statistics must remain live.
 #[inline(never)]
-unsafe fn decommit_range(
+unsafe fn decommit_range<P: Pal>(
     addr: *mut u8,
     size: usize,
     charge_stats: bool,
 ) -> Result<pal::DecommitOutcome, pal::OsError> {
     // SAFETY: the caller supplies the live primitive range.
     unsafe {
-        let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed())
+        let Some(range) =
+            OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed::<P>())
         else {
             return Ok(pal::DecommitOutcome {
                 needs_recommit: true,
@@ -484,7 +489,7 @@ unsafe fn decommit_range(
         let start = range.start();
         let csize = range.size().get();
 
-        match pal::decommit(start, csize) {
+        match P::Memory::decommit(start, csize) {
             Ok(outcome) => {
                 if charge_stats && outcome.needs_recommit {
                     subproc_stats().committed.decrease(size);
@@ -492,7 +497,7 @@ unsafe fn decommit_range(
                 Ok(outcome)
             }
             Err(err) => {
-                warning_message(format_args!(
+                warning_message::<P>(format_args!(
                     "cannot decommit OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
                 ));
                 alloc_debug_assert!(false);
@@ -510,9 +515,9 @@ unsafe fn decommit_range(
 /// `addr..addr+size` must designate a live committed virtual memory range for
 /// the active OS primitive layer.
 #[inline]
-pub(crate) unsafe fn decommit_effective(addr: *mut u8, size: usize) -> bool {
+pub(crate) unsafe fn decommit_effective<P: Pal>(addr: *mut u8, size: usize) -> bool {
     // SAFETY: the caller keeps the committed range live.
-    unsafe { decommit_range(addr, size, true) }.is_ok_and(|outcome| outcome.needs_recommit)
+    unsafe { decommit_range::<P>(addr, size, true) }.is_ok_and(|outcome| outcome.needs_recommit)
 }
 
 /// Decommits `addr..addr+size` without modifying `stats.committed` (used when
@@ -522,9 +527,9 @@ pub(crate) unsafe fn decommit_effective(addr: *mut u8, size: usize) -> bool {
 /// `addr..addr+size` must designate a live committed virtual memory range for
 /// the active OS primitive layer.
 #[inline]
-pub(crate) unsafe fn decommit_unaccounted(addr: *mut u8, size: usize) {
+pub(crate) unsafe fn decommit_unaccounted<P: Pal>(addr: *mut u8, size: usize) {
     // SAFETY: the caller keeps the committed range live.
-    let _ = unsafe { decommit_range(addr, size, false) };
+    let _ = unsafe { decommit_range::<P>(addr, size, false) };
 }
 
 /// A failure is reported as a warning; the memory stays committed either way.
@@ -535,10 +540,10 @@ pub(crate) unsafe fn decommit_unaccounted(addr: *mut u8, size: usize) {
 /// it must also be writable. OS configuration, current subprocess statistics,
 /// and primitive dispatch must remain initialized and stable. Null, empty, or
 /// subpage input is accepted as a no-op.
-unsafe fn reset(addr: *mut u8, size: usize) {
+unsafe fn reset<P: Pal>(addr: *mut u8, size: usize) {
     // SAFETY: the caller keeps initialized OS page configuration stable while
     // the contained reset geometry is derived.
-    let page_size = page_size_typed();
+    let page_size = page_size_typed::<P>();
     let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size) else {
         return;
     };
@@ -557,8 +562,8 @@ unsafe fn reset(addr: *mut u8, size: usize) {
 
     // SAFETY: the validated contained range remains live and suitable for the
     // initialized primitive reset operation.
-    if let Err(err) = unsafe { pal::reset(start, csize) } {
-        warning_message(format_args!(
+    if let Err(err) = unsafe { P::Memory::reset(start, csize) } {
+        warning_message::<P>(format_args!(
             "cannot reset OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
         ));
     }
@@ -570,10 +575,11 @@ unsafe fn reset(addr: *mut u8, size: usize) {
 /// primitive dispatch must remain initialized and stable. Null, empty, or
 /// subpage input is accepted as a no-op.
 #[inline(never)]
-pub(crate) unsafe fn reuse(addr: *mut u8, size: usize) {
+pub(crate) unsafe fn reuse<P: Pal>(addr: *mut u8, size: usize) {
     // SAFETY: the caller keeps initialized page configuration stable while the
     // contained reuse geometry is derived.
-    let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed())
+    let Some(range) =
+        OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed::<P>())
     else {
         return;
     };
@@ -581,8 +587,8 @@ pub(crate) unsafe fn reuse(addr: *mut u8, size: usize) {
     let csize = range.size().get();
     // SAFETY: the validated contained range remains live and suitable for the
     // initialized primitive reuse operation.
-    if let Err(err) = unsafe { pal::reuse(start, csize) } {
-        warning_message(format_args!(
+    if let Err(err) = unsafe { P::Memory::reuse(start, csize) } {
+        warning_message::<P>(format_args!(
             "cannot reuse OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
         ));
     }
@@ -605,8 +611,8 @@ pub(crate) enum PurgeEffect {
 /// range must be suitable for the active OS primitive layer and its
 /// configuration must be initialized. When the decommit branch is selected,
 /// all of `size` must be committed bytes charged to the caller.
-pub(crate) unsafe fn purge(p: *mut u8, size: usize) -> PurgeEffect {
-    if options::purge_delay() == PurgeDelay::Disabled {
+pub(crate) unsafe fn purge<P: Pal>(p: *mut u8, size: usize) -> PurgeEffect {
+    if options::purge_delay::<P>() == PurgeDelay::Disabled {
         return PurgeEffect::StillCommitted;
     }
 
@@ -616,10 +622,10 @@ pub(crate) unsafe fn purge(p: *mut u8, size: usize) -> PurgeEffect {
     pal::probe::purge_begin(p.addr(), size);
 
     // SAFETY (both blocks): the caller exclusively controls the live reserved range.
-    let decommitted = if options::purge_decommits() && !is_preloading() {
-        unsafe { decommit_effective(p, size) }
+    let decommitted = if options::purge_decommits::<P>() && !is_preloading() {
+        unsafe { decommit_effective::<P>(p, size) }
     } else {
-        unsafe { reset(p, size) };
+        unsafe { reset::<P>(p, size) };
         false
     };
     pal::probe::purge_end(p.addr(), size);
@@ -638,10 +644,11 @@ pub(crate) unsafe fn purge(p: *mut u8, size: usize) -> PurgeEffect {
 /// transition. OS configuration and primitive dispatch must remain initialized
 /// and stable, and incompatible concurrent access to the range must be excluded.
 #[inline]
-unsafe fn set_protection(addr: *mut u8, size: usize, protect: bool) -> bool {
+unsafe fn set_protection<P: Pal>(addr: *mut u8, size: usize, protect: bool) -> bool {
     // SAFETY: the caller keeps initialized page configuration stable while the
     // contained protection geometry is derived.
-    let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed())
+    let Some(range) =
+        OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed::<P>())
     else {
         return false;
     };
@@ -654,8 +661,8 @@ unsafe fn set_protection(addr: *mut u8, size: usize, protect: bool) -> bool {
     };
     // SAFETY: the validated contained mapping remains live and exclusively
     // controlled for this initialized primitive protection transition.
-    if let Err(err) = unsafe { pal::protect(start, csize, access) } {
-        warning_message(format_args!(
+    if let Err(err) = unsafe { P::Memory::protect(start, csize, access) } {
+        warning_message::<P>(format_args!(
             "cannot {} OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
             if protect { "protect" } else { "unprotect" },
         ));
@@ -670,10 +677,10 @@ unsafe fn set_protection(addr: *mut u8, size: usize, protect: bool) -> bool {
 /// stable, and incompatible concurrent access must be excluded.
 #[inline(never)]
 #[must_use = "an unprotected guard page no longer catches overruns"]
-pub(crate) unsafe fn protect(addr: *mut u8, size: usize) -> bool {
+pub(crate) unsafe fn protect<P: Pal>(addr: *mut u8, size: usize) -> bool {
     // SAFETY: the caller's live-range and concurrency contract permits the
     // requested protect transition.
-    unsafe { set_protection(addr, size, true) }
+    unsafe { set_protection::<P>(addr, size, true) }
 }
 
 /// # Safety
@@ -682,10 +689,10 @@ pub(crate) unsafe fn protect(addr: *mut u8, size: usize) -> bool {
 /// must remain stable, and incompatible concurrent access must be excluded.
 #[inline(never)]
 #[must_use = "memory that stays protected faults on its next use"]
-pub(crate) unsafe fn unprotect(addr: *mut u8, size: usize) -> bool {
+pub(crate) unsafe fn unprotect<P: Pal>(addr: *mut u8, size: usize) -> bool {
     // SAFETY: the caller's live-range and concurrency contract permits the
     // requested unprotect transition.
-    unsafe { set_protection(addr, size, false) }
+    unsafe { set_protection::<P>(addr, size, false) }
 }
 
 /// # Safety
@@ -697,7 +704,7 @@ pub(crate) unsafe fn unprotect(addr: *mut u8, size: usize) -> bool {
 /// subprocess lookup and registry must remain stable for the operation. Atomic
 /// statistics updates may race, but range reuse or teardown may not.
 #[inline]
-unsafe fn free_raw_range(
+unsafe fn free_raw_range<P: Pal>(
     addr: NonNull<u8>,
     size: ReservedBytes,
     commit_size: CommittedBytes,
@@ -706,9 +713,9 @@ unsafe fn free_raw_range(
     // SAFETY: the caller keeps the primitive range, configuration, subprocess
     // registry, and accounting live for this ordered release/update epoch.
     unsafe {
-        alloc_debug_assert!(size.get().is_multiple_of(page_size()));
-        if let Err(err) = pal::free(addr, size.get()) {
-            warning_message(format_args!(
+        alloc_debug_assert!(size.get().is_multiple_of(page_size::<P>()));
+        if let Err(err) = P::Memory::free(addr, size.get()) {
+            warning_message::<P>(format_args!(
                 "unable to free OS memory (error: {err}, size: 0x{:x} bytes, address: {addr:p})\n",
                 size.get(),
             ));
@@ -735,7 +742,7 @@ unsafe fn free_raw_range(
 /// otherwise current-subprocess lookup must remain valid. OS configuration and
 /// primitive dispatch must remain initialized and stable for the release.
 #[inline(never)]
-pub(crate) unsafe fn free_with_commit(
+pub(crate) unsafe fn free_with_commit<P: Pal>(
     addr: *mut u8,
     size: usize,
     still_committed: bool,
@@ -745,7 +752,7 @@ pub(crate) unsafe fn free_with_commit(
     let Some(os) = memid.as_os() else {
         return;
     };
-    let cfg = mem_config();
+    let cfg = mem_config::<P>();
     let addr = NonNull::new(addr);
     let size = ReservedBytes::new(size);
     // SAFETY: the caller keeps the backing, configuration, primitive dispatch,
@@ -758,12 +765,12 @@ pub(crate) unsafe fn free_with_commit(
             os,
             still_committed,
             os_page_size,
-            OsCommitChargeMode::from_config(cfg),
+            OsCommitChargeMode::from_config::<P>(cfg),
         );
         alloc_debug_assert!(range.is_some());
         let Some(range) = range else { return };
         let Some(base) = range.memid.base else { return };
-        free_raw_range(
+        free_raw_range::<P>(
             base.as_non_null(),
             range.memid.size,
             range.committed,
@@ -778,10 +785,10 @@ pub(crate) unsafe fn free_with_commit(
 /// OS configuration, primitive dispatch, and current-subprocess lookup must be
 /// initialized and stable.
 #[inline(never)]
-pub(crate) unsafe fn free(p: *mut u8, size: usize, memid: MemId) {
+pub(crate) unsafe fn free<P: Pal>(p: *mut u8, size: usize, memid: MemId) {
     // SAFETY: this wrapper supplies full committed accounting and delegates
     // current-subprocess selection while preserving the raw backing contract.
-    unsafe { free_with_commit(p, size, true, memid, None) };
+    unsafe { free_with_commit::<P>(p, size, true, memid, None) };
 }
 
 /// # Safety
@@ -792,7 +799,7 @@ pub(crate) unsafe fn free(p: *mut u8, size: usize, memid: MemId) {
 /// non-null primitive result is returned with its reported large/zero flags
 /// even when the primitive also reports a diagnostic error code.
 #[inline]
-unsafe fn alloc_raw(
+unsafe fn alloc_raw<P: Pal>(
     size: usize,
     mut try_alignment: usize,
     commit: bool,
@@ -802,7 +809,7 @@ unsafe fn alloc_raw(
     // SAFETY: the caller supplies initialized OS configuration and page-sized
     // geometry; raw primitive outputs remain local to this allocation epoch.
     unsafe {
-        let cfg = mem_config();
+        let cfg = mem_config::<P>();
         alloc_debug_assert!(size > 0 && size.is_multiple_of(cfg.page_size()));
         if size == 0 {
             return None;
@@ -825,8 +832,8 @@ unsafe fn alloc_raw(
 
         let size_nz = NonZeroUsize::new(size)?;
         let try_alignment_nz = NonZeroUsize::new(try_alignment)?;
-        let hint = if pal::SUPPORTS_ALIGNED_HINT && try_alignment > 1 {
-            aligned_hint(try_alignment, size)
+        let hint = if P::Memory::SUPPORTS_ALIGNED_HINT && try_alignment > 1 {
+            aligned_hint::<P>(try_alignment, size)
         } else {
             None
         };
@@ -847,15 +854,17 @@ unsafe fn alloc_raw(
             hint,
             overcommit: cfg.has_overcommit(),
             large_pages: LargePageRequest {
-                explicit_hugetlb: large_page_eligible && options::effective_allow_large_os_pages(),
-                transparent_huge_pages: large_page_eligible && options::thp_policy().is_enabled(),
+                explicit_hugetlb: large_page_eligible
+                    && options::effective_allow_large_os_pages::<P>(),
+                transparent_huge_pages: large_page_eligible
+                    && options::thp_policy::<P>().is_enabled(),
             },
-            os_tag: options::os_tag(),
-            numa_node: numa_node.node().filter(|_| options::arena_numa_bind()),
+            os_tag: options::os_tag::<P>(),
+            numa_node: numa_node.node().filter(|_| options::arena_numa_bind::<P>()),
         };
-        let result = pal::alloc(req);
+        let result = P::Memory::alloc(req);
         if let Err(err) = result {
-            warning_message(format_args!(
+            warning_message::<P>(format_args!(
                 "unable to allocate OS memory (error: {err}, addr: {:p}, size: 0x{size:x} bytes, align: 0x{try_alignment:x}, commit: {}, allow large: {})\n",
                 core::ptr::null::<u8>(),
                 commit as i32,
@@ -887,7 +896,7 @@ unsafe fn alloc_raw(
 /// OS configuration, primitive callbacks, and current subprocess statistics
 /// must remain live and initialized for the allocation and any trim/rollback.
 /// `size` must be a nonzero multiple of `cfg.page_size`.
-unsafe fn alloc_aligned_overreserve(
+unsafe fn alloc_aligned_overreserve<P: Pal>(
     size: usize,
     alignment: OsAlignment,
     commit_mem: bool,
@@ -902,7 +911,7 @@ unsafe fn alloc_aligned_overreserve(
     let over_commit = if cfg.has_partial_free() {
         commit_mem
     } else {
-        !pal::HAS_VIRTUAL_RESERVE
+        !P::Memory::HAS_VIRTUAL_RESERVE
     };
     // SAFETY: checked `over_size` remains a nonzero page multiple; OS
     // configuration and subprocess statistics are live for the attempt.
@@ -910,7 +919,7 @@ unsafe fn alloc_aligned_overreserve(
         base,
         mut initially_zero,
         pinned,
-    } = unsafe { alloc_raw(over_size, 1, over_commit, false, numa_node) }?;
+    } = unsafe { alloc_raw::<P>(over_size, 1, over_commit, false, numa_node) }?;
     let raw_p = base.as_ptr();
 
     let aligned_p = ptr_align_up(raw_p, alignment.get());
@@ -921,17 +930,17 @@ unsafe fn alloc_aligned_overreserve(
 
     if !cfg.has_partial_free() {
         let mut uncommitted_tail_pages = 0u32;
-        if pal::HAS_VIRTUAL_RESERVE {
+        if P::Memory::HAS_VIRTUAL_RESERVE {
             alloc_debug_assert!(post_size.is_multiple_of(cfg.page_size()));
             uncommitted_tail_pages = u32::try_from(post_size / cfg.page_size()).unwrap_or(0);
             if commit_mem {
                 // SAFETY: `aligned_p..aligned_p+size` lies within the live uncommitted
                 // over-reserve; successful commitment charges exactly `size` bytes.
-                let Ok(committed_zero) = (unsafe { commit(aligned_p, size) }) else {
+                let Ok(committed_zero) = (unsafe { commit::<P>(aligned_p, size) }) else {
                     // SAFETY: commit failure leaves the full over-reserve releasable
                     // with zero committed-byte accounting.
                     unsafe {
-                        free_raw_range(
+                        free_raw_range::<P>(
                             base.as_non_null(),
                             ReservedBytes::new(over_size),
                             CommittedBytes::new(0),
@@ -960,7 +969,7 @@ unsafe fn alloc_aligned_overreserve(
         // SAFETY: the nonempty prefix is the first `pre_size` bytes of
         // the live over-reserve and carries matching commit accounting.
         unsafe {
-            free_raw_range(
+            free_raw_range::<P>(
                 base.as_non_null(),
                 ReservedBytes::new(pre_size),
                 CommittedBytes::new(if commit_mem { pre_size } else { 0 }),
@@ -975,7 +984,7 @@ unsafe fn alloc_aligned_overreserve(
         // SAFETY: the nonempty suffix spans the remaining `post_size`
         // bytes and carries matching commit accounting.
         unsafe {
-            free_raw_range(
+            free_raw_range::<P>(
                 post,
                 ReservedBytes::new(post_size),
                 CommittedBytes::new(if commit_mem { post_size } else { 0 }),
@@ -1008,7 +1017,7 @@ unsafe fn alloc_aligned_overreserve(
 /// success, the caller must eventually release the returned mapping with its
 /// paired [`MemId`].
 #[inline(never)]
-pub(crate) unsafe fn alloc_aligned(
+pub(crate) unsafe fn alloc_aligned<P: Pal>(
     size: usize,
     alignment: usize,
     commit: bool,
@@ -1018,12 +1027,12 @@ pub(crate) unsafe fn alloc_aligned(
     if size == 0 {
         return None;
     }
-    let cfg = mem_config();
+    let cfg = mem_config::<P>();
     // Where memory cannot be decommitted or reserved uncommitted, it is
     // committed whatever was asked. Record that, so a caller zeroes memory the
     // platform did not report as zero instead of expecting a later commit to
     // produce zeroes, and `os::commit` is only called after a real decommit.
-    let commit = commit || !cfg.can_decommit() || !pal::HAS_VIRTUAL_RESERVE;
+    let commit = commit || !cfg.can_decommit() || !P::Memory::HAS_VIRTUAL_RESERVE;
 
     let size = good_alloc_size_for_page_size(size, cfg.page_size());
     alloc_debug_assert!(cfg.page_size() > 0);
@@ -1036,7 +1045,7 @@ pub(crate) unsafe fn alloc_aligned(
     let direct = if try_direct_alloc {
         // SAFETY: normalized `size` is a nonzero page multiple; OS configuration
         // and current subprocess statistics remain live for the attempt.
-        unsafe { alloc_raw(size, alignment.get(), commit, allow_large, numa_node) }.and_then(
+        unsafe { alloc_raw::<P>(size, alignment.get(), commit, allow_large, numa_node) }.and_then(
             |alloc| {
                 if ptr_is_aligned(alloc.base.as_ptr(), alignment.get()) {
                     Some(OsAllocation {
@@ -1053,7 +1062,7 @@ pub(crate) unsafe fn alloc_aligned(
                     // SAFETY: this rejected direct mapping is exactly `size` bytes;
                     // committed accounting matches the allocation request.
                     unsafe {
-                        free_raw_range(
+                        free_raw_range::<P>(
                             alloc.base.as_non_null(),
                             ReservedBytes::new(size),
                             CommittedBytes::new(if commit { size } else { 0 }),
@@ -1068,7 +1077,9 @@ pub(crate) unsafe fn alloc_aligned(
         None
     };
 
-    direct.or_else(|| unsafe { alloc_aligned_overreserve(size, alignment, commit, cfg, numa_node) })
+    direct.or_else(|| unsafe {
+        alloc_aligned_overreserve::<P>(size, alignment, commit, cfg, numa_node)
+    })
 }
 
 /// # Safety
@@ -1076,23 +1087,23 @@ pub(crate) unsafe fn alloc_aligned(
 /// remain live and initialized. On success, the caller must eventually release
 /// the returned mapping with its paired [`MemId`].
 #[inline(never)]
-pub(crate) unsafe fn zalloc(size: usize, numa_node: NumaNode) -> Option<OsAllocation> {
+pub(crate) unsafe fn zalloc<P: Pal>(size: usize, numa_node: NumaNode) -> Option<OsAllocation> {
     if size == 0 {
         return None;
     }
-    let backing_size = round_up_alloc_size(size);
+    let backing_size = round_up_alloc_size::<P>(size);
     // SAFETY: `backing_size` is a nonzero page multiple, and the caller keeps
     // primitive configuration and subprocess statistics live for the attempt.
     let PrimitiveOsAllocation {
         base,
         initially_zero,
         pinned,
-    } = unsafe { alloc_raw(backing_size, 0, true, false, numa_node) }?;
+    } = unsafe { alloc_raw::<P>(backing_size, 0, true, false, numa_node) }?;
     let ptr = base.as_non_null();
     if !initially_zero.0 {
         // SAFETY: the successful committed mapping is writable for at least the
         // original requested `size`.
-        unsafe { crate::pal::memset_fast(ptr.as_ptr(), 0, size) };
+        unsafe { crate::pal::memset_fast::<P>(ptr.as_ptr(), 0, size) };
     }
     let memid = MemId::os(
         Some(base),
@@ -1107,7 +1118,7 @@ pub(crate) unsafe fn zalloc(size: usize, numa_node: NumaNode) -> Option<OsAlloca
 /// # Safety
 /// `offset` must be within `size`. OS configuration, primitive dispatch, and
 /// current subprocess statistics must remain live and initialized.
-pub(crate) unsafe fn alloc_aligned_at_offset(
+pub(crate) unsafe fn alloc_aligned_at_offset<P: Pal>(
     size: usize,
     alignment: usize,
     offset: usize,
@@ -1115,13 +1126,15 @@ pub(crate) unsafe fn alloc_aligned_at_offset(
     allow_large: bool,
     numa_node: NumaNode,
 ) -> Option<OsAllocation> {
-    let os_page_size = page_size_typed();
+    let os_page_size = page_size_typed::<P>();
     if offset > size {
         return None;
     }
     let alignment = OsAlignment::from_page_multiple(alignment, os_page_size)?;
     if offset == 0 {
-        return unsafe { alloc_aligned(size, alignment.get(), commit, allow_large, numa_node) };
+        return unsafe {
+            alloc_aligned::<P>(size, alignment.get(), commit, allow_large, numa_node)
+        };
     }
 
     let extra = alignment
@@ -1132,21 +1145,22 @@ pub(crate) unsafe fn alloc_aligned_at_offset(
         .filter(|total| *total < usize::MAX)?;
     // Do not request pinned large OS pages when `offset > 0`: a sub-hugepage
     // leading `extra` prefix cannot be partially decommitted from a pinned mapping.
-    let alloc = unsafe { alloc_aligned(oversize, alignment.get(), commit, false, numa_node) }?;
+    let alloc = unsafe { alloc_aligned::<P>(oversize, alignment.get(), commit, false, numa_node) }?;
     let start = alloc.as_ptr();
 
     let p = unsafe { start.add(extra) };
     alloc_debug_assert!(unsafe { ptr_is_aligned(p.add(offset), alignment.get()) });
     if commit
-        && OsCommitChargeMode::from_config(mem_config()) == OsCommitChargeMode::UsableSubrange
+        && OsCommitChargeMode::from_config::<P>(mem_config::<P>())
+            == OsCommitChargeMode::UsableSubrange
         && extra >= os_page_size.get()
         && let Some(range) = OsPageRange::contained(start, ReservedBytes::new(extra), os_page_size)
     {
         let dstart = range.start();
         let dsize = range.size().get();
         // SAFETY: OS memory callers preserve memid, page-size, and alignment contracts.
-        if let Err(err) = unsafe { pal::decommit(dstart, dsize) } {
-            warning_message(format_args!(
+        if let Err(err) = unsafe { P::Memory::decommit(dstart, dsize) } {
+            warning_message::<P>(format_args!(
                 "unable to decommit OS memory (error: {err}, address: {dstart:p}, size: 0x{dsize:x} bytes)\n",
             ));
         } else {
@@ -1165,26 +1179,26 @@ pub(crate) unsafe fn alloc_aligned_at_offset(
 /// Return the process-wide effective NUMA node count, initializing the cached
 /// topology when needed.
 #[inline]
-pub(crate) fn numa_node_count() -> u8 {
+pub(crate) fn numa_node_count<P: Pal>() -> u8 {
     let count = NUMA_NODE_COUNT.load(Ordering::Relaxed);
     if count != 0 {
         return count;
     }
-    let count = numa_topology().count();
+    let count = numa_topology::<P>().count();
     alloc_debug_assert!(count > 0);
     count
 }
 
 #[inline(never)]
-fn effective_numa_node_slow() -> NumaNode {
-    if !options::arena_is_numa_local() {
+fn effective_numa_node_slow<P: Pal>() -> NumaNode {
+    if !options::arena_is_numa_local::<P>() {
         return NumaNode::Any;
     }
-    numa_topology().resolve_raw_node(pal::numa_node())
+    numa_topology::<P>().resolve_raw_node(P::Services::numa_node())
 }
 
 /// Return the calling thread's effective NUMA node affinity, honoring
-/// `options::arena_is_numa_local()`.
+/// `options::arena_is_numa_local::<P>()`.
 ///
 /// This is where a request gets its node: nothing else reads that option or
 /// makes a `NumaNode::Node`, so the arena layer passes the node on as given.
@@ -1192,9 +1206,9 @@ fn effective_numa_node_slow() -> NumaNode {
 /// On single-node systems (and containers restricted to one memory node),
 /// returns `NumaNode::Any` after a single relaxed byte load with zero OS calls.
 #[inline]
-pub(crate) fn effective_numa_node() -> NumaNode {
+pub(crate) fn effective_numa_node<P: Pal>() -> NumaNode {
     if NUMA_NODE_COUNT.load(Ordering::Relaxed) == 1 {
         return NumaNode::Any;
     }
-    effective_numa_node_slow()
+    effective_numa_node_slow::<P>()
 }

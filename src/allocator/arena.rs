@@ -1,5 +1,6 @@
 //! Arena management
 
+use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, size_of};
 use core::num::NonZeroUsize;
 use core::ops::ControlFlow;
@@ -35,6 +36,7 @@ use crate::allocator::tracking;
 use crate::internal::atomic::ForkGateGuard;
 use crate::internal::bitmap::BCHUNK_SIZE;
 use crate::internal::{DEBUG_MODE, align_up, alloc_debug_assert, mem_is_zero};
+use crate::pal::{Memory as _, Pal};
 
 pub(crate) use crate::allocator::config::{
     ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_MAX_CHUNK_OBJ_SIZE, ARENA_MIN_SIZE,
@@ -78,8 +80,8 @@ pub(crate) use os_memory::{eager_commit_enabled, reserve_os_memory};
 pub(crate) use purge::{GROWTH_STEP_SLICES, IDLE_ELSEWHERE_SLICES};
 pub(crate) use purge::{PurgeMode, VisitScope, free_slices, on_purge_delay_changed};
 
-fn arena_max_object_size() -> usize {
-    let max_size = align_up(options::arena_max_object_size(), ARENA_SLICE_SIZE);
+fn arena_max_object_size<P: Pal>() -> usize {
+    let max_size = align_up(options::arena_max_object_size::<P>(), ARENA_SLICE_SIZE);
     if max_size <= ARENA_MIN_OBJ_SIZE {
         ARENA_MIN_OBJ_SIZE
     } else if max_size >= ARENA_MAX_SIZE - BCHUNK_SIZE {
@@ -156,16 +158,17 @@ impl Drop for ClaimedArenaSlices {
     }
 }
 
-struct PendingFreshPage<'a> {
+struct PendingFreshPage<'a, P: Pal> {
     start: NonNull<u8>,
     alloc_size: usize,
     memid: MemId,
     heap_page_bit: Option<(ArenaPagesRef<'a>, usize)>,
     separate_page_meta: Option<PagePtr>,
     partial_commit: usize,
+    _pal: PhantomData<P>,
 }
 
-impl<'a> PendingFreshPage<'a> {
+impl<'a, P: Pal> PendingFreshPage<'a, P> {
     /// # Safety
     ///
     /// `start` must be a live allocation described by `alloc_size` and `memid`,
@@ -178,6 +181,7 @@ impl<'a> PendingFreshPage<'a> {
             heap_page_bit: None,
             separate_page_meta: None,
             partial_commit: 0,
+            _pal: PhantomData,
         }
     }
 
@@ -218,13 +222,13 @@ impl<'a> PendingFreshPage<'a> {
     /// rollback.
     fn claim_separate_page_meta(&mut self) -> Option<PagePtr> {
         let a = self.memid.as_arena()?;
-        let page = a.arena().page_at_slice(a.range().start_usize());
+        let page = a.arena().page_at_slice::<P>(a.range().start_usize());
         // SAFETY: an unused slot is zero, or kept from a released page whose
         // block size was cleared.
         alloc_debug_assert!(unsafe { page.block_size_raw() } == 0);
         // SAFETY: the slot belongs to the slices this transaction holds; no
         // other thread reads or writes it before the page is registered.
-        unsafe { crate::pal::memset_fast(page.as_ptr().cast::<u8>(), 0, size_of::<Page>()) };
+        unsafe { crate::pal::memset_fast::<P>(page.as_ptr().cast::<u8>(), 0, size_of::<Page>()) };
         self.separate_page_meta = Some(page);
         Some(page)
     }
@@ -236,9 +240,9 @@ impl<'a> PendingFreshPage<'a> {
             alloc_debug_assert!(false);
             return None;
         }
-        let start = a.arena().slice_start(a.range().start_usize()).as_ptr();
+        let start = a.arena().slice_start::<P>(a.range().start_usize()).as_ptr();
         // SAFETY: the bytes are the start of the slices this transaction holds.
-        unsafe { os::commit(start, size.get()) }.ok()?;
+        unsafe { os::commit::<P>(start, size.get()) }.ok()?;
         self.partial_commit = size.get();
         Some(())
     }
@@ -246,8 +250,8 @@ impl<'a> PendingFreshPage<'a> {
     /// # Safety
     /// The pending page metadata and ownership word must be fully initialized,
     /// and the page-map lifecycle must remain initialized through registration.
-    unsafe fn register(self, page: HeldPage<'_>) -> Option<RegisteredFreshPage<'a>> {
-        if unsafe { page.live().register_in_page_map() } {
+    unsafe fn register(self, page: HeldPage<'_>) -> Option<RegisteredFreshPage<'a, P>> {
+        if unsafe { page.live().register_in_page_map::<P>() } {
             Some(RegisteredFreshPage {
                 _pending: self,
                 page: page.ptr(),
@@ -259,7 +263,7 @@ impl<'a> PendingFreshPage<'a> {
 }
 
 #[cfg(test)]
-impl<'a> PendingFreshPage<'a> {
+impl<'a, P: Pal> PendingFreshPage<'a, P> {
     /// Set a page bit in `table` as if this transaction held slice `index`.
     fn set_heap_page_bit_for_test(&mut self, table: ArenaPagesRef<'a>, index: usize) {
         assert!(table.pages().set_bit(index));
@@ -277,7 +281,7 @@ impl<'a> PendingFreshPage<'a> {
 }
 
 /// Rollback: release everything the transaction still holds.
-impl Drop for PendingFreshPage<'_> {
+impl<P: Pal> Drop for PendingFreshPage<'_, P> {
     #[cold]
     #[inline(never)]
     fn drop(&mut self) {
@@ -297,20 +301,22 @@ impl Drop for PendingFreshPage<'_> {
         }
         if let Some(page) = self.separate_page_meta {
             // SAFETY: the slot belongs to the slices the transaction holds.
-            unsafe { crate::pal::memset_fast(page.as_ptr().cast::<u8>(), 0, size_of::<Page>()) };
+            unsafe {
+                crate::pal::memset_fast::<P>(page.as_ptr().cast::<u8>(), 0, size_of::<Page>())
+            };
         }
         // SAFETY: the transaction owns this allocation and its memid, and
         // nothing uses either after this.
-        unsafe { free_slices(self.start(), self.alloc_size, self.memid()) };
+        unsafe { free_slices::<P>(self.start(), self.alloc_size, self.memid()) };
     }
 }
 
-struct RegisteredFreshPage<'a> {
-    _pending: PendingFreshPage<'a>,
+struct RegisteredFreshPage<'a, P: Pal> {
+    _pending: PendingFreshPage<'a, P>,
     page: PagePtr,
 }
 
-impl RegisteredFreshPage<'_> {
+impl<P: Pal> RegisteredFreshPage<'_, P> {
     #[inline(always)]
     fn publish(self) -> PageHandle<Uninit> {
         let registered = ManuallyDrop::new(self);
@@ -341,11 +347,11 @@ impl ArenaRef {
     }
 }
 
-impl Drop for RegisteredFreshPage<'_> {
+impl<P: Pal> Drop for RegisteredFreshPage<'_, P> {
     fn drop(&mut self) {
         // SAFETY: construction proves this exact page is registered; the
         // pending allocation remains live until its field drops afterward.
-        unsafe { self.page.as_live().unregister_from_page_map() };
+        unsafe { self.page.as_live().unregister_from_page_map::<P>() };
     }
 }
 
@@ -353,7 +359,7 @@ impl ArenaRef {
     /// Claim `slice_count` slices of this arena and set them up as asked.
     /// Concurrent attempts are decided by the free bitmap: everything done to
     /// the range here is done while this call holds its claim.
-    fn try_alloc_at(
+    fn try_alloc_at<P: Pal>(
         self,
         slice_count: SliceCount,
         commit: bool,
@@ -363,7 +369,7 @@ impl ArenaRef {
         // could then copy the free and dirty bitmaps from before this claim and
         // the slices from after its owner wrote to them, and hand the slices out
         // as never-used, zeroed memory.
-        let _fork_gate = ForkGateGuard::enter();
+        let _fork_gate = ForkGateGuard::enter::<P>();
         let mut claim = ClaimedArenaSlices::try_claim(self, slice_count, tseq)?;
         // SAFETY (every `unsafe` block below): each acts on the slices `claim`
         // holds. They lie in this arena's backing, and until the claim is
@@ -379,7 +385,7 @@ impl ArenaRef {
             commit
         );
 
-        let p = self.slice_start(slice_index).as_non_null();
+        let p = self.slice_start::<P>(slice_index).as_non_null();
         // Where the OS overcommits, an eagerly committed arena's memory is not counted as committed
         // when it is reserved: a committed slice is counted the first time it is handed out, here.
         // (A slice that is not committed is counted when it is committed, below.) This has to be
@@ -398,7 +404,7 @@ impl ArenaRef {
             0
         };
         let mut first_use_of_committed = 0usize;
-        if already_committed > 0 && os::has_overcommit() && !arena_memid.is_pinned() {
+        if already_committed > 0 && os::has_overcommit::<P>() && !arena_memid.is_pinned() {
             if !initially_zero {
                 first_use_of_committed = already_committed;
             } else if already_committed == slice_count {
@@ -429,8 +435,8 @@ impl ArenaRef {
         let commit_run = |run_start: usize, run_len: usize| -> Option<InitiallyZero> {
             alloc_debug_assert!(SliceRange::new(run_start, run_len, self.slice_count()).is_ok());
             // The run lies in the claimed range (see above).
-            let start = self.slice_start(run_start).as_ptr();
-            let is_zero = unsafe { os::commit(start, size_of_slices(run_len)) }.ok()?;
+            let start = self.slice_start::<P>(run_start).as_ptr();
+            let is_zero = unsafe { os::commit::<P>(start, size_of_slices(run_len)) }.ok()?;
             let _ = slices_committed.set_range(run_start, run_len);
             model_event!(CRun, self.as_ptr().addr(), run_start, run_len, 0, is_zero.0);
             Some(is_zero)
@@ -483,7 +489,7 @@ impl ArenaRef {
                     && claim.memid().initially_zero()
                     && !unsafe { mem_is_zero(p.as_ptr(), size_of_slices(slice_count)) }
                 {
-                    error_message(
+                    error_message::<P>(
                         DiagnosticError::Corruption,
                         format_args!(
                             "internal error: arena allocation was not zero-initialized!\n"
@@ -492,7 +498,7 @@ impl ArenaRef {
                     claim.memid_mut().set_initially_zero(false);
                 }
             } else {
-                unsafe { os::reuse(p.as_ptr(), size_of_slices(slice_count)) };
+                unsafe { os::reuse::<P>(p.as_ptr(), size_of_slices(slice_count)) };
                 mark_dirty(&mut claim);
             }
             charge_first_use();
@@ -527,9 +533,9 @@ impl ArenaRef {
                 slice_count,
                 true,
                 |run_start, run_len| {
-                    let run_p = self.slice_start(run_start).as_ptr();
+                    let run_p = self.slice_start::<P>(run_start).as_ptr();
                     let run_size = size_of_slices(run_len);
-                    let effective = unsafe { os::decommit_effective(run_p, run_size) };
+                    let effective = unsafe { os::decommit_effective::<P>(run_p, run_size) };
                     model_event!(CRun, self.as_ptr().addr(), run_start, run_len, 1, effective);
                     if effective {
                         slices_committed.clear_range(run_start, run_len);
@@ -803,7 +809,7 @@ enum PageBackingScope {
 
 impl HeapRef<'_> {
     /// Allocate from the first arena matching `match_numa` that has room.
-    fn try_find_free_arena_matching(
+    fn try_find_free_arena_matching<P: Pal>(
         self,
         slice_count: SliceCount,
         commit: bool,
@@ -813,15 +819,15 @@ impl HeapRef<'_> {
         match_numa: MatchNuma,
     ) -> Option<(NonNull<u8>, ArenaAllocation)> {
         find_suitable_arena(self, tseq, match_numa, numa_node, allow_large, |arena| {
-            let (start, allocation) = arena.try_alloc_at(slice_count, commit, tseq)?;
-            arena.note_growth(allocation.range());
+            let (start, allocation) = arena.try_alloc_at::<P>(slice_count, commit, tseq)?;
+            arena.note_growth::<P>(allocation.range());
             Some((start, allocation))
         })
     }
 
     /// Allocate from a NUMA-local arena of this heap, reserving a fresh local
     /// arena when needed (without falling back to foreign NUMA arenas).
-    fn try_alloc_arena_local(
+    fn try_alloc_arena_local<P: Pal>(
         self,
         slice_count: SliceCount,
         commit: bool,
@@ -835,7 +841,7 @@ impl HeapRef<'_> {
         // causing a duplicate reservation.
         let mut arena_count = subproc.arena_count(Ordering::Acquire);
         let claim_local = || {
-            self.try_find_free_arena_matching(
+            self.try_find_free_arena_matching::<P>(
                 slice_count,
                 commit,
                 allow_large,
@@ -849,7 +855,7 @@ impl HeapRef<'_> {
         if let Some(found) = claim_local() {
             return Some(found);
         }
-        if is_preloading() || options::disallow_os_alloc() {
+        if is_preloading() || options::disallow_os_alloc::<P>() {
             return None;
         }
 
@@ -857,7 +863,7 @@ impl HeapRef<'_> {
         //    instead of stealing from a foreign NUMA node.
         while arena_count <= ARENA_RESERVE_MAX_COUNT {
             let published_meanwhile = {
-                let _lock = subproc.arena_reserve_lock().lock();
+                let _lock = subproc.arena_reserve_lock().lock::<P>();
                 let current_count = subproc.arena_count(Ordering::Acquire);
                 let published = has_suitable_arena_since(
                     subproc,
@@ -872,7 +878,7 @@ impl HeapRef<'_> {
                     // registry/stats live; reserve callbacks remain valid and non-unwinding
                     // for the synchronous growth attempt.
                     unsafe {
-                        subproc.reserve_arena(
+                        subproc.reserve_arena::<P>(
                             ReservedBytes::new(size_of_slices(slice_count.get() as usize)),
                             numa_node,
                             allow_large,
@@ -900,7 +906,7 @@ impl HeapRef<'_> {
     /// Allocate from the arenas that `scope` allows: a NUMA-local one, reserving it
     /// when needed, before a foreign one, which serves when the arena cap or a failed
     /// reservation leaves no local room.
-    fn try_alloc_arena(
+    fn try_alloc_arena<P: Pal>(
         self,
         slice_count: SliceCount,
         commit: bool,
@@ -914,7 +920,7 @@ impl HeapRef<'_> {
         }
         if scope != PageBackingScope::ForeignArenaAndOs {
             let local =
-                self.try_alloc_arena_local(slice_count, commit, allow_large, tseq, numa_node);
+                self.try_alloc_arena_local::<P>(slice_count, commit, allow_large, tseq, numa_node);
             if local.is_some() || scope == PageBackingScope::LocalArenaOnly {
                 return local;
             }
@@ -922,7 +928,7 @@ impl HeapRef<'_> {
         if numa_node.is_any() {
             return None;
         }
-        self.try_find_free_arena_matching(
+        self.try_find_free_arena_matching::<P>(
             slice_count,
             commit,
             allow_large,
@@ -937,7 +943,7 @@ impl HeapRef<'_> {
     /// primitive allocation callback and opaque argument must remain valid for
     /// synchronous invocation and must not unwind.
     #[inline(never)]
-    pub(crate) unsafe fn alloc_aligned_from_arenas(
+    pub(crate) unsafe fn alloc_aligned_from_arenas<P: Pal>(
         self,
         size: usize,
         alignment: usize,
@@ -950,12 +956,12 @@ impl HeapRef<'_> {
         if let Ok(layout) = LayoutRequest::aligned_at(size, alignment, 0, Zeroed::No) {
             let req_size = layout.requested();
             let req_align_raw = layout.alignment().map_or(0, Alignment::get);
-            if !options::disallow_arena_alloc()
+            if !options::disallow_arena_alloc::<P>()
                 && req_size.get() >= ARENA_MIN_OBJ_SIZE
-                && req_size.get() <= arena_max_object_size()
+                && req_size.get() <= arena_max_object_size::<P>()
                 && req_align_raw <= ARENA_SLICE_ALIGN
                 && let Some(slice_count) = SliceCount::from_usize(slices_for_size(req_size.get()))
-                && let Some((p, allocation)) = self.try_alloc_arena(
+                && let Some((p, allocation)) = self.try_alloc_arena::<P>(
                     slice_count,
                     commit,
                     allow_large,
@@ -974,7 +980,7 @@ impl HeapRef<'_> {
         // SAFETY: the contract keeps OS configuration and callbacks live for this
         // synchronous fallback attempt.
         unsafe {
-            arena_os_alloc_aligned(
+            arena_os_alloc_aligned::<P>(
                 ArenaOsAllocRequest {
                     size,
                     alignment,
@@ -993,7 +999,7 @@ impl<'t> HeapToken<'t> {
     /// page and return its claimed ownership capability.
     /// The pages of a bin all have its block size, which is at least
     /// `block_size`; `slice_count` is only checked against in debug builds.
-    fn try_find_abandoned_page(
+    fn try_find_abandoned_page<P: Pal>(
         &mut self,
         slice_count: SliceCount,
         block_size: BlockSize,
@@ -1009,17 +1015,17 @@ impl<'t> HeapToken<'t> {
 
         let bin = bin_from_block_size(block_size);
         alloc_debug_assert!(bin.as_usize() < BIN_COUNT);
-        if !heap_ptr.has_abandoned(bin, numa_node, match_numa) {
+        if !heap_ptr.has_abandoned::<P>(bin, numa_node, match_numa) {
             return None;
         }
 
         find_suitable_arena(heap_ptr, tseq, match_numa, numa_node, true, |arena| {
             let arena_pages = heap_ptr.arena_pages(arena)?;
-            let slice_index = arena_pages.find_and_claim_abandoned(bin, tseq)?;
+            let slice_index = arena_pages.find_and_claim_abandoned::<P>(bin, tseq)?;
             // SAFETY: the live bitmap's atomic claim transfers ownership of
             // one matching abandoned page; this epoch projects and records it.
             let owned_page = unsafe {
-                let page = arena.page_at_slice(slice_index);
+                let page = arena.page_at_slice::<P>(slice_index);
                 heap_ptr.dec_abandoned_count(bin, arena.numa_node());
                 let stats = self.stats();
                 stats.pages_reclaim_on_alloc.increase(1);
@@ -1030,7 +1036,7 @@ impl<'t> HeapToken<'t> {
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
             alloc_debug_assert!(arena_pages.has_page(page_ptr.live()));
-            owned_page.collect_free_lists(false);
+            owned_page.collect_free_lists::<P>(false);
             crate::pal::probe::page_reclaim(
                 page_ptr.start().as_ptr().addr(),
                 block_size.get(),
@@ -1055,7 +1061,7 @@ impl<'t> HeapToken<'t> {
             unsafe {
                 alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
                 alloc_debug_assert!(
-                    page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr.ptr())
+                    page_map::lookup::<P, _>(page_ptr.start().as_ptr()) == Some(page_ptr.ptr())
                 );
                 alloc_debug_assert!(page_ptr.block_size().get() == block_size.get());
                 alloc_debug_assert!(!page_ptr.is_full());
@@ -1069,14 +1075,14 @@ impl<'t> HeapToken<'t> {
     /// [`PageBackingScope::LocalArenaOnly`]). The page bit is set in the heap's table.
     // `&mut` is the token's exclusivity: it changes the heap's page tables.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    fn alloc_fresh_page_backing(
+    fn alloc_fresh_page_backing<P: Pal>(
         &mut self,
         slice_count: SliceCount,
         block_alignment: Option<Alignment>,
         commit: bool,
         numa_node: NumaNode,
         scope: PageBackingScope,
-    ) -> Option<PendingFreshPage<'t>> {
+    ) -> Option<PendingFreshPage<'t, P>> {
         let block_alignment = block_alignment.map_or(0, Alignment::get);
         let os_align = block_alignment > PAGE_MAX_OVERALLOC_ALIGN;
         let allow_large = true;
@@ -1085,16 +1091,16 @@ impl<'t> HeapToken<'t> {
 
         let slice_count_usize = slice_count.get() as usize;
         let alloc_size = size_of_slices(slice_count_usize);
-        let arena_pending = if !options::disallow_arena_alloc()
+        let arena_pending = if !options::disallow_arena_alloc::<P>()
             && !os_align
-            && slice_count_usize <= arena_max_object_size() / ARENA_SLICE_SIZE
+            && slice_count_usize <= arena_max_object_size::<P>() / ARENA_SLICE_SIZE
         {
             let Some(heap_ptr) = self.heap() else {
                 alloc_debug_assert!(false);
                 return None;
             };
             let thread_seq = tld.thread_seq();
-            let arena_allocation = heap_ptr.try_alloc_arena(
+            let arena_allocation = heap_ptr.try_alloc_arena::<P>(
                 slice_count,
                 commit,
                 allow_large,
@@ -1106,8 +1112,9 @@ impl<'t> HeapToken<'t> {
                 let arena = allocation.arena();
                 let memid = allocation.memid();
                 // SAFETY: the claim published just above is this allocation.
-                let mut pending = unsafe { PendingFreshPage::new(arena_start, alloc_size, memid) };
-                if let Some(table) = heap_ptr.ensure_arena_pages(arena)
+                let mut pending =
+                    unsafe { PendingFreshPage::<P>::new(arena_start, alloc_size, memid) };
+                if let Some(table) = heap_ptr.ensure_arena_pages::<P>(arena)
                     && pending.install_heap_page_bit(table)
                 {
                     Some(pending)
@@ -1141,10 +1148,10 @@ impl<'t> HeapToken<'t> {
             // OS-backed fallback pages do not support arena slice-level
             // commit-on-demand, so always request committed backing here.
             // SAFETY: the fresh-area contract keeps OS state and callbacks live for the synchronous allocation result.
-            let alloc = unsafe { arena_os_alloc_aligned(request, true, allow_large) }?;
+            let alloc = unsafe { arena_os_alloc_aligned::<P>(request, true, allow_large) }?;
             // SAFETY: the OS allocator returned this live allocation and matching
             // memid; both are now exclusively owned by the pending transaction.
-            unsafe { PendingFreshPage::new(alloc.ptr, alloc_size, alloc.memid) }
+            unsafe { PendingFreshPage::<P>::new(alloc.ptr, alloc_size, alloc.memid) }
         };
         let start = pending.start();
         alloc_debug_assert!(ptr_is_aligned(start, PAGE_ALIGN));
@@ -1159,11 +1166,11 @@ const fn page_info_size() -> usize {
     align_up(size_of::<Page>(), 16)
 }
 
-fn page_block_start_offset(block_size: BlockSize, os_align: bool) -> usize {
+fn page_block_start_offset<P: Pal>(block_size: BlockSize, os_align: bool) -> usize {
     page_block_start_offset_with(
         block_size.get(),
         os_align,
-        os::page_size(),
+        os::page_size::<P>(),
         page_info_size(),
     )
 }
@@ -1200,7 +1207,7 @@ impl HeapToken<'_> {
     /// Allocate, initialize, register, and publish one fresh uninitialized page.
     /// The page's geometry is checked against `slice_count`: a request whose
     /// blocks do not fit gives `None`.
-    fn alloc_fresh_page(
+    fn alloc_fresh_page<P: Pal>(
         &mut self,
         slice_count: SliceCount,
         block_size: BlockSize,
@@ -1214,8 +1221,13 @@ impl HeapToken<'_> {
         let os_align = block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN;
         let slice_count_usize = slice_count.get() as usize;
         let alloc_size = size_of_slices(slice_count_usize);
-        let mut pending =
-            self.alloc_fresh_page_backing(slice_count, block_alignment, commit, numa_node, scope)?;
+        let mut pending = self.alloc_fresh_page_backing::<P>(
+            slice_count,
+            block_alignment,
+            commit,
+            numa_node,
+            scope,
+        )?;
         let slice_start = pending.start();
         let mut memid = pending.memid();
 
@@ -1237,7 +1249,7 @@ impl HeapToken<'_> {
             // SAFETY: `slice_start` is the non-null aligned base of this live OS page.
             (
                 unsafe { PagePtr::new_unchecked(slice_start.cast::<Page>()) },
-                page_block_start_offset(block_size, os_align),
+                page_block_start_offset::<P>(block_size, os_align),
             )
         };
 
@@ -1270,7 +1282,7 @@ impl HeapToken<'_> {
             // SAFETY: colocated page metadata lies within this transaction's live
             // writable backing and must be initialized before field publication.
             unsafe {
-                crate::pal::memset_fast(page_ptr.as_ptr().cast::<u8>(), 0, size_of::<Page>())
+                crate::pal::memset_fast::<P>(page_ptr.as_ptr().cast::<u8>(), 0, size_of::<Page>())
             };
         }
 
@@ -1292,7 +1304,7 @@ impl HeapToken<'_> {
             // extent and remains readable during this diagnostic scan.
             && !unsafe { mem_is_zero(slice_start, alloc_size) }
         {
-            error_message(
+            error_message::<P>(
                 DiagnosticError::Corruption,
                 format_args!("internal error: page memory was not zero initialized.\n"),
             );
@@ -1301,7 +1313,11 @@ impl HeapToken<'_> {
                 // SAFETY: this transaction exclusively owns the live page metadata
                 // extent and may restore it after the zero-state diagnostic fails.
                 unsafe {
-                    crate::pal::memset_fast(page_ptr.as_ptr().cast::<u8>(), 0, size_of::<Page>())
+                    crate::pal::memset_fast::<P>(
+                        page_ptr.as_ptr().cast::<u8>(),
+                        0,
+                        size_of::<Page>(),
+                    )
                 };
             }
         }
@@ -1347,7 +1363,7 @@ impl HeapToken<'_> {
         alloc_debug_assert!(ptr_is_aligned(fresh.slice_start(), PAGE_ALIGN));
         alloc_debug_assert!(
             // SAFETY: registration published the page's block area in the page map.
-            unsafe { page_map::lookup(fresh.start().as_ptr()) } == Some(page_ptr)
+            unsafe { page_map::lookup::<P, _>(fresh.start().as_ptr()) } == Some(page_ptr)
         );
         alloc_debug_assert!(fresh.block_size().get() == block_size_raw);
         alloc_debug_assert!(fresh.is_abandoned());
@@ -1386,13 +1402,13 @@ impl HeapToken<'_> {
     /// its thread-free owner bit claimed.
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
-    unsafe fn finish_fresh_page<'h>(
+    unsafe fn finish_fresh_page<'h, P: Pal>(
         &mut self,
         page: PageHandle<Uninit>,
     ) -> Option<DetachedPage<'h>> {
         // SAFETY: the caller proves `self` is the live current-thread owner and
         // `page` is its registered uninitialized-page capability.
-        match unsafe { self.init_page(page) } {
+        match unsafe { self.init_page::<P>(page) } {
             Ok(detached) => Some(detached),
             Err(page) => {
                 // SAFETY: failed initialization returns the same live, registered,
@@ -1404,7 +1420,7 @@ impl HeapToken<'_> {
                 // and geometry, has no used blocks or queue links, and the owner
                 // transition above established abandoned claimed ownership.
                 let all_free = unsafe { page.into_all_free_after_failed_init() };
-                let _ = all_free.release_to_arena(Some(self.local()));
+                let _ = all_free.release_to_arena::<P>(Some(self.local()));
                 None
             }
         }
@@ -1417,16 +1433,19 @@ impl HeapToken<'_> {
     /// # Safety
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
-    unsafe fn alloc_regular_page<'h>(
+    unsafe fn alloc_regular_page<'h, P: Pal>(
         &mut self,
         slice_count: SliceCount,
         block_size: BlockSize,
         numa_node: NumaNode,
     ) -> Option<ArenaPageAllocation<'h>> {
         // 1. Local abandoned page (or any abandoned page on single-node).
-        if let Some(page) =
-            self.try_find_abandoned_page(slice_count, block_size, numa_node, MatchNuma::new(true))
-        {
+        if let Some(page) = self.try_find_abandoned_page::<P>(
+            slice_count,
+            block_size,
+            numa_node,
+            MatchNuma::new(true),
+        ) {
             return Some(ArenaPageAllocation::Claimed(page));
         }
 
@@ -1438,7 +1457,7 @@ impl HeapToken<'_> {
                     size_of_slices(slice_count.get() as usize),
                 )
             })
-            && let Some(page) = self.try_find_abandoned_page(
+            && let Some(page) = self.try_find_abandoned_page::<P>(
                 slice_count,
                 block_size,
                 numa_node,
@@ -1452,7 +1471,7 @@ impl HeapToken<'_> {
         let commit = slice_count_usize <= slices_for_size(PAGE_MIN_COMMIT_SIZE)
             // Allocator OS configuration is initialized and stable for this
             // policy read during fresh-page selection.
-            || options::page_commit_on_demand().commits_up_front(os::has_overcommit());
+            || options::page_commit_on_demand::<P>().commits_up_front(os::has_overcommit::<P>());
 
         // 3. Fresh local arena page (on single-node, also covers raw OS fallback).
         let primary_scope = if numa_node.is_any() {
@@ -1460,7 +1479,7 @@ impl HeapToken<'_> {
         } else {
             PageBackingScope::LocalArenaOnly
         };
-        let mut fresh = self.alloc_fresh_page(
+        let mut fresh = self.alloc_fresh_page::<P>(
             slice_count,
             block_size,
             None,
@@ -1471,7 +1490,7 @@ impl HeapToken<'_> {
         if fresh.is_none() && !numa_node.is_any() {
             // 4. Any foreign abandoned page: reuse already-committed remote pages
             //    before carving fresh foreign arena slices or raw OS mappings.
-            if let Some(page) = self.try_find_abandoned_page(
+            if let Some(page) = self.try_find_abandoned_page::<P>(
                 slice_count,
                 block_size,
                 numa_node,
@@ -1480,7 +1499,7 @@ impl HeapToken<'_> {
                 return Some(ArenaPageAllocation::Claimed(page));
             }
             // 5. Last-resort fallback: borrow from a foreign arena or map raw OS backing.
-            fresh = self.alloc_fresh_page(
+            fresh = self.alloc_fresh_page::<P>(
                 slice_count,
                 block_size,
                 None,
@@ -1499,7 +1518,7 @@ impl HeapToken<'_> {
         );
         // SAFETY: the regular-allocation contract keeps the current thread heap
         // and returned registered page stable through consuming init-or-cleanup.
-        unsafe { self.finish_fresh_page(page_uninit) }.map(ArenaPageAllocation::Fresh)
+        unsafe { self.finish_fresh_page::<P>(page_uninit) }.map(ArenaPageAllocation::Fresh)
     }
 
     /// The token carries the rest of what it needs: an exclusive current-thread
@@ -1509,7 +1528,7 @@ impl HeapToken<'_> {
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     #[inline(never)]
-    unsafe fn alloc_singleton_page<'h>(
+    unsafe fn alloc_singleton_page<'h, P: Pal>(
         &mut self,
         block_size: BlockSize,
         block_alignment: Option<Alignment>,
@@ -1518,11 +1537,11 @@ impl HeapToken<'_> {
         let block_size_raw = block_size.get();
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
         let os_align = block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN;
-        let info_size = page_block_start_offset(block_size, os_align);
+        let info_size = page_block_start_offset::<P>(block_size, os_align);
         let full_size = info_size.checked_add(block_size_raw)?;
         let slice_count = slices_for_size(full_size);
         let slice_count = SliceCount::from_usize(slice_count)?;
-        let page_uninit = self.alloc_fresh_page(
+        let page_uninit = self.alloc_fresh_page::<P>(
             slice_count,
             block_size,
             block_alignment,
@@ -1533,7 +1552,7 @@ impl HeapToken<'_> {
         alloc_debug_assert!(page_uninit.held().reserved().get() == 1);
         // SAFETY: the singleton-allocation contract keeps the current thread heap
         // and returned registered page stable through consuming init-or-cleanup.
-        unsafe { self.finish_fresh_page(page_uninit) }.map(ArenaPageAllocation::Fresh)
+        unsafe { self.finish_fresh_page::<P>(page_uninit) }.map(ArenaPageAllocation::Fresh)
     }
 
     /// The token carries the rest of what it needs: an exclusive current-thread
@@ -1543,36 +1562,36 @@ impl HeapToken<'_> {
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     #[inline(never)]
-    pub(crate) unsafe fn alloc_page_from_arenas<'h>(
+    pub(crate) unsafe fn alloc_page_from_arenas<'h, P: Pal>(
         &mut self,
         block_size: BlockSize,
         block_alignment: Option<Alignment>,
     ) -> Option<ArenaPageAllocation<'h>> {
         let block_size_raw = block_size.get();
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
-        let numa_node = os::effective_numa_node();
+        let numa_node = os::effective_numa_node::<P>();
         let allocation = if block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN {
-            unsafe { self.alloc_singleton_page(block_size, block_alignment, numa_node) }
+            unsafe { self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node) }
         } else if block_size_raw <= SMALL_MAX_OBJ_SIZE {
-            unsafe { self.alloc_regular_page(SMALL_PAGE_SLICE_COUNT, block_size, numa_node) }
+            unsafe { self.alloc_regular_page::<P>(SMALL_PAGE_SLICE_COUNT, block_size, numa_node) }
         } else if block_size_raw <= MEDIUM_MAX_OBJ_SIZE {
-            unsafe { self.alloc_regular_page(MEDIUM_PAGE_SLICE_COUNT, block_size, numa_node) }
+            unsafe { self.alloc_regular_page::<P>(MEDIUM_PAGE_SLICE_COUNT, block_size, numa_node) }
         } else if block_size_raw <= LARGE_MAX_OBJ_SIZE {
             // Fall back to a singleton page when an arena cannot fit a full 4 MiB
             // large page (for example 2-4 MiB fixed-region kernel heaps).
-            unsafe { self.alloc_regular_page(LARGE_PAGE_SLICE_COUNT, block_size, numa_node) }
+            unsafe { self.alloc_regular_page::<P>(LARGE_PAGE_SLICE_COUNT, block_size, numa_node) }
                 .or_else(|| unsafe {
-                    self.alloc_singleton_page(block_size, block_alignment, numa_node)
+                    self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node)
                 })
         } else {
-            unsafe { self.alloc_singleton_page(block_size, block_alignment, numa_node) }
+            unsafe { self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node) }
         };
         let allocation = allocation?;
         let page = allocation.held();
         alloc_debug_assert!(ptr_is_aligned(page.slice_start(), PAGE_ALIGN));
         alloc_debug_assert!(
             // SAFETY: a live page's block area is registered in the page map.
-            unsafe { page_map::lookup(page.start().as_ptr()) } == Some(page.ptr())
+            unsafe { page_map::lookup::<P, _>(page.start().as_ptr()) } == Some(page.ptr())
         );
         alloc_debug_assert!(
             block_alignment_raw <= PAGE_MAX_OVERALLOC_ALIGN
@@ -1592,7 +1611,7 @@ impl AllFreePage<'_, Abandoned> {
     /// thread's heap, whose statistics take the release; otherwise the page's
     /// heap's do. The returned proof names the released page and must not be
     /// used to reach it.
-    pub(crate) fn release_to_arena(
+    pub(crate) fn release_to_arena<P: Pal>(
         self,
         current_theap: Option<ThreadHeapLocal<'_>>,
     ) -> DestroyedPage {
@@ -1606,7 +1625,8 @@ impl AllFreePage<'_, Abandoned> {
         {
             alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
             alloc_debug_assert!(
-                unsafe { page_map::lookup(page_ptr.start().as_ptr()) } == Some(page_ptr.ptr())
+                unsafe { page_map::lookup::<P, _>(page_ptr.start().as_ptr()) }
+                    == Some(page_ptr.ptr())
             );
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.all_free());
@@ -1661,7 +1681,7 @@ impl AllFreePage<'_, Abandoned> {
         model_event!(Release, page_ptr.addr());
         // SAFETY: the page is still registered, and this release is the only
         // one (see above).
-        unsafe { page_ptr.live().unregister_from_page_map() };
+        unsafe { page_ptr.live().unregister_from_page_map::<P>() };
         // The page's backing, read while its metadata still describes a page:
         // an arena page's metadata slot is given up below.
         let slice_start = page_ptr.slice_start();
@@ -1699,7 +1719,9 @@ impl AllFreePage<'_, Abandoned> {
         // consume the backing once, and terminalize the all-free capability
         // without any subsequent page access.
         unsafe {
-            self.destroy_after_unregister(is_arena, || free_slices(slice_start, full_size, memid))
+            self.destroy_after_unregister(is_arena, || {
+                free_slices::<P>(slice_start, full_size, memid)
+            })
         }
     }
 }
@@ -1713,14 +1735,16 @@ impl OwnedAbandonedPage<Published> {
     /// still full or is already mapped, and when the calling thread has no
     /// thread heap for the page's heap.
     #[inline(never)]
-    pub(crate) fn try_reabandon_to_arena(self) -> Result<AbandonedDisposition<'static>, Self> {
+    pub(crate) fn try_reabandon_to_arena<P: Pal>(
+        self,
+    ) -> Result<AbandonedDisposition<'static>, Self> {
         let scope = ThreadScope::new();
         let page_ptr = self.page();
         let page = self.held();
         alloc_debug_assert!(ptr_is_aligned(page.slice_start(), PAGE_ALIGN));
         alloc_debug_assert!(
             // SAFETY: a live page's block area is registered in the page map.
-            unsafe { page_map::lookup(page.start().as_ptr()) } == Some(page_ptr)
+            unsafe { page_map::lookup::<P, _>(page.start().as_ptr()) } == Some(page_ptr)
         );
         alloc_debug_assert!(page.is_owned());
         alloc_debug_assert!(page.is_abandoned());
@@ -1731,7 +1755,7 @@ impl OwnedAbandonedPage<Published> {
             return Err(self);
         }
         // SAFETY: the claim keeps the page live.
-        let Some(theap_ptr) = (unsafe { page_ptr.associated_theap_peek() }) else {
+        let Some(theap_ptr) = (unsafe { page_ptr.associated_theap_peek::<P>() }) else {
             return Err(self);
         };
         // SAFETY: the peek returns the calling thread's own thread heap for the
@@ -1745,7 +1769,7 @@ impl OwnedAbandonedPage<Published> {
         // SAFETY: an arena page that is not mapped has nothing published but
         // its count, which was just taken back.
         let unpublished = unsafe { self.assume_unpublished() };
-        match unpublished.abandon_to_arena(theap) {
+        match unpublished.abandon_to_arena::<P>(theap) {
             PageAbandonOutcome::Abandoned => Ok(AbandonedDisposition::Mapped),
             // SAFETY: the abandon released the page.
             PageAbandonOutcome::Destroyed => Ok(AbandonedDisposition::Destroyed(unsafe {
@@ -1793,7 +1817,7 @@ impl ArenaRef {
     /// The kernel copies each region while the caller waits, so the budget is what
     /// was in use when huge pages were armed, not what the arena can hold. A region
     /// in partial use is left alone: collapsing it would make the rest resident.
-    fn collapse_dense_regions(self, budget: &mut usize) {
+    fn collapse_dense_regions<P: Pal>(self, budget: &mut usize) {
         let slices = self.slice_count().get() as usize;
         let start = self.start().as_non_null().addr().get();
         // An arena is slice-aligned, which need not be region-aligned.
@@ -1802,8 +1826,8 @@ impl ArenaRef {
             if self.slices_dirty().all_set(index, THP_REGION_SLICES) {
                 // SAFETY: the region lies in this live arena's mapping.
                 unsafe {
-                    crate::pal::thp_collapse(
-                        self.slice_start(index).as_non_null(),
+                    P::Memory::thp_collapse(
+                        self.slice_start::<P>(index).as_non_null(),
                         THP_REGION_SIZE,
                     );
                 }
@@ -1816,7 +1840,7 @@ impl ArenaRef {
 
 impl Subproc {
     /// Arm transparent huge pages on all existing arenas and future reservations.
-    fn arm_thp_arenas(&'static self) {
+    fn arm_thp_arenas<P: Pal>(&'static self) {
         if self.arena_count(Ordering::Acquire) == 0 || THP_ARMED.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1829,14 +1853,14 @@ impl Subproc {
         unsafe {
             for arena in ArenaRingIter::for_subproc(self, count, 0) {
                 let slices = arena.slice_count().get() as usize;
-                crate::pal::thp_enable(arena.start().as_non_null(), size_of_slices(slices));
+                P::Memory::thp_enable(arena.start().as_non_null(), size_of_slices(slices));
             }
         }
         // Only now, with every arena advised: other threads keep faulting memory in
         // meanwhile, and whatever they touch before the advice has to be copied.
         let mut budget = THP_ARENA_THRESHOLD / THP_REGION_SIZE;
         for arena in ArenaRingIter::for_subproc(self, count, 0) {
-            arena.collapse_dense_regions(&mut budget);
+            arena.collapse_dense_regions::<P>(&mut budget);
         }
         crate::pal::probe::huge_pages_end(count);
     }
@@ -1849,20 +1873,20 @@ impl Subproc {
     ///
     /// # Safety
     /// `start..start + size` must be the live mapping of published arenas.
-    unsafe fn advise_published_arena(start: NonNull<u8>, size: usize) {
-        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES {
+    unsafe fn advise_published_arena<P: Pal>(start: NonNull<u8>, size: usize) {
+        if !P::Memory::TRANSPARENT_HUGE_PAGES {
             return;
         }
         core::sync::atomic::fence(Ordering::SeqCst);
         if THP_ARMED.load(Ordering::Relaxed) {
             // SAFETY: the caller's live mapping. Advising it twice changes nothing.
-            unsafe { crate::pal::thp_enable(start, size) };
+            unsafe { P::Memory::thp_enable(start, size) };
         }
     }
 
     /// Count `bytes` of arena memory brought into use, and arm huge pages on first crossing the
     /// threshold.
-    fn thp_bytes_used(&'static self, bytes: usize) {
+    fn thp_bytes_used<P: Pal>(&'static self, bytes: usize) {
         // Once armed the count is no longer needed.
         if bytes == 0 || THP_ARMED.load(Ordering::Relaxed) {
             return;
@@ -1878,23 +1902,23 @@ impl Subproc {
         if prev < THP_ARENA_THRESHOLD {
             core::sync::atomic::fence(Ordering::SeqCst);
         }
-        if !options::thp_policy().is_enabled() {
+        if !options::thp_policy::<P>().is_enabled() {
             return;
         }
-        self.arm_thp_arenas();
+        self.arm_thp_arenas::<P>();
     }
 }
 
 impl ThreadHeapLocal<'_> {
     /// Count what `page` brings into use by growing from `before` blocks to its capacity.
-    pub(crate) fn thp_page_extended(self, page: HeldPage<'_>, before: PageCapacity) {
-        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES {
+    pub(crate) fn thp_page_extended<P: Pal>(self, page: HeldPage<'_>, before: PageCapacity) {
+        if !P::Memory::TRANSPARENT_HUGE_PAGES {
             return;
         }
         let memid = page.memid();
         if memid.is_arena() && memid.initially_zero() {
             let reserved = page.reserved().as_usize();
-            self.tld().subproc().thp_bytes_used(thp_newly_used(
+            self.tld().subproc().thp_bytes_used::<P>(thp_newly_used(
                 reserved * page.block_size().get(),
                 before.as_usize(),
                 page.capacity().as_usize(),
@@ -1906,17 +1930,17 @@ impl ThreadHeapLocal<'_> {
 
 /// Arm transparent huge pages immediately if THP is enabled after arena
 /// usage has already crossed [`THP_ARENA_THRESHOLD`].
-pub(crate) fn on_thp_enabled() {
-    if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES || THP_ARMED.load(Ordering::Relaxed) {
+pub(crate) fn on_thp_enabled<P: Pal>() {
+    if !P::Memory::TRANSPARENT_HUGE_PAGES || THP_ARMED.load(Ordering::Relaxed) {
         return;
     }
     core::sync::atomic::fence(Ordering::SeqCst);
-    if !options::thp_policy().is_enabled()
+    if !options::thp_policy::<P>().is_enabled()
         || ARENA_USED_BYTES.load(Ordering::Relaxed) < THP_ARENA_THRESHOLD
     {
         return;
     }
-    crate::allocator::init::current_subproc().arm_thp_arenas();
+    crate::allocator::init::current_subproc().arm_thp_arenas::<P>();
 }
 
 #[cfg(test)]
@@ -1928,6 +1952,7 @@ mod claim_tests {
     #[cfg(rimalloc_os_process)]
     use crate::allocator::page::bins::bin_block_size;
     use crate::internal::bitmap::{BinnedBitmap, Bitmap, TestBinnedBitmap, TestBitmap};
+    use crate::pal::ActivePal as P;
     use core::mem::MaybeUninit;
     use core::ptr;
 
@@ -1970,7 +1995,7 @@ mod claim_tests {
         use crate::Rimalloc;
         use crate::internal::atomic::{fork_prepare, fork_reopen};
 
-        if !crate::pal::HAS_FORK {
+        if !<<P as Pal>::Services as crate::pal::Services>::HAS_FORK {
             return;
         }
         let (ready, is_ready) = mpsc::channel();
@@ -1994,7 +2019,7 @@ mod claim_tests {
         });
         is_ready.recv().unwrap();
 
-        fork_prepare();
+        fork_prepare::<P>();
         go.send(()).unwrap();
         let waited = is_done.recv_timeout(Duration::from_millis(100)).is_err();
         fork_reopen();
@@ -2075,7 +2100,7 @@ mod claim_tests {
 
             let arena_pages_nn = NonNull::new_unchecked(arena_pages.as_mut_ptr());
             let backing_nn = NonNull::new_unchecked(backing.as_mut_ptr());
-            let mut pending = PendingFreshPage::new(backing_nn, 1, MemId::none());
+            let mut pending = PendingFreshPage::<P>::new(backing_nn, 1, MemId::none());
             pending.set_heap_page_bit_for_test(ArenaPagesRef::for_test(arena_pages_nn), 5);
             pending.set_separate_page_meta_for_test(page_meta_ptr);
             assert!(Bitmap::from_raw(bitmap).is_set(5));
@@ -2085,7 +2110,7 @@ mod claim_tests {
             assert_eq!(page_meta_ptr.block_size_raw(), 0);
 
             page_meta_ptr.set_block_size_raw(256);
-            let mut reused = PendingFreshPage::new(backing_nn, 1, MemId::none());
+            let mut reused = PendingFreshPage::<P>::new(backing_nn, 1, MemId::none());
             reused.set_heap_page_bit_for_test(ArenaPagesRef::for_test(arena_pages_nn), 5);
             reused.set_separate_page_meta_for_test(page_meta_ptr);
             drop(reused);
@@ -2109,7 +2134,7 @@ mod claim_tests {
             let backing_nn = NonNull::new_unchecked(backing.as_mut_ptr());
 
             for _ in 0..2 {
-                let mut pending = PendingFreshPage::new(backing_nn, 1, MemId::none());
+                let mut pending = PendingFreshPage::<P>::new(backing_nn, 1, MemId::none());
                 pending.set_heap_page_bit_for_test(ArenaPagesRef::for_test(arena_pages_nn), 5);
                 assert!(Bitmap::from_raw(bitmap).is_set(5));
                 drop(pending);
@@ -2166,7 +2191,7 @@ mod claim_tests {
             let partial = 2 * ARENA_SLICE_SIZE + 4096;
             (*subproc_raw).stats().committed.increase(partial);
 
-            let mut pending = PendingFreshPage::new(
+            let mut pending = PendingFreshPage::<P>::new(
                 NonNull::new_unchecked(backing.as_mut_ptr()),
                 4 * ARENA_SLICE_SIZE,
                 memid,
@@ -2192,22 +2217,24 @@ mod claim_tests {
     /// holds whatever other tests in the process have allocated).
     #[test]
     fn arena_pages_past_the_threshold_arm_huge_pages() {
-        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES {
+        if !<P as Pal>::Memory::TRANSPARENT_HUGE_PAGES {
             return;
         }
-        let mut options = crate::allocator::options::OptionOverrides::lock();
-        options.set_enabled(crate::allocator::options::OptionId::AllowThp, true);
+        let mut options = crate::allocator::options::OptionOverrides::lock::<P>();
+        options.set_enabled::<P>(crate::allocator::options::OptionId::AllowThp, true);
         // SAFETY: each block is allocated and freed once on this thread.
         unsafe {
             // Blocks that reuse what other tests freed count for nothing, so keep going.
             let mut blocks = std::vec::Vec::new();
             while !THP_ARMED.load(Ordering::Relaxed) && blocks.len() < 512 {
-                blocks.push(crate::allocator::alloc::malloc(THP_ARENA_THRESHOLD / 8));
+                blocks.push(crate::allocator::alloc::malloc::<P>(
+                    THP_ARENA_THRESHOLD / 8,
+                ));
                 assert!(!blocks.last().unwrap().is_null());
             }
             assert!(THP_ARMED.load(Ordering::Relaxed));
             for p in blocks {
-                crate::allocator::free::free(p);
+                crate::allocator::free::free::<P>(p);
             }
         }
     }
@@ -2218,7 +2245,7 @@ mod claim_tests {
     #[test]
     fn huge_pages_wait_for_memory_in_use() {
         const TEST: &str = "allocator::arena::claim_tests::huge_pages_wait_for_memory_in_use";
-        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES
+        if !<P as Pal>::Memory::TRANSPARENT_HUGE_PAGES
             || !is_child_running(
                 "RIMALLOC_THP_USE_TEST_CHILD",
                 TEST,
@@ -2239,12 +2266,12 @@ mod claim_tests {
                     // SAFETY: each block is freed once, by the thread that allocated it.
                     unsafe {
                         let blocks: [_; BINS] = core::array::from_fn(|i| {
-                            crate::allocator::alloc::malloc(bin_block_size(i + 1))
+                            crate::allocator::alloc::malloc::<P>(bin_block_size(i + 1))
                         });
                         assert!(blocks.iter().all(|p| !p.is_null()));
                         all_hold.wait();
                         for p in blocks {
-                            crate::allocator::free::free(p);
+                            crate::allocator::free::free::<P>(p);
                         }
                     }
                 });
@@ -2258,12 +2285,12 @@ mod claim_tests {
         // SAFETY: each block is freed once on this thread.
         unsafe {
             let blocks: std::vec::Vec<_> = (0..bytes / 1024)
-                .map(|_| crate::allocator::alloc::malloc(1024))
+                .map(|_| crate::allocator::alloc::malloc::<P>(1024))
                 .collect();
             assert!(blocks.iter().all(|p| !p.is_null()));
             assert!(THP_ARMED.load(Ordering::Relaxed));
             for p in blocks {
-                crate::allocator::free::free(p);
+                crate::allocator::free::free::<P>(p);
             }
         }
     }
@@ -2286,7 +2313,7 @@ mod claim_tests {
     #[test]
     fn arena_metadata_counts_as_used() {
         // SAFETY: the block is freed once.
-        unsafe { crate::allocator::free::free(crate::allocator::alloc::malloc(1)) };
+        unsafe { crate::allocator::free::free::<P>(crate::allocator::alloc::malloc::<P>(1)) };
         let subproc = crate::allocator::init::current_subproc();
         let count = subproc.arena_count(Ordering::Acquire);
         assert!(count > 0);
@@ -2300,7 +2327,7 @@ mod claim_tests {
     fn thp_armed_waits_for_allow_thp_and_arms_when_enabled() {
         const TEST: &str =
             "allocator::arena::claim_tests::thp_armed_waits_for_allow_thp_and_arms_when_enabled";
-        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES
+        if !<P as Pal>::Memory::TRANSPARENT_HUGE_PAGES
             || !is_child_running(
                 "RIMALLOC_THP_LATCH_TEST_CHILD",
                 TEST,
@@ -2310,19 +2337,19 @@ mod claim_tests {
             return;
         }
 
-        options::init();
-        assert!(!options::thp_policy().is_enabled());
+        options::init::<P>();
+        assert!(!options::thp_policy::<P>().is_enabled());
         assert!(!THP_ARMED.load(Ordering::Acquire));
 
         // Ensure at least one real arena exists before crossing the threshold
-        // so `arm_thp_arenas()` invokes `pal::thp_enable` on a live mapping.
+        // so `arm_thp_arenas()` invokes `P::Memory::thp_enable` on a live mapping.
         let layout = core::alloc::Layout::from_size_align(64, 8).unwrap();
         let block = crate::Rimalloc.allocate(layout).unwrap();
         let subproc = crate::allocator::init::current_subproc();
         assert!(subproc.arena_count(Ordering::Acquire) > 0);
 
         // Crossing the threshold while `allow_thp == 0` must not latch `THP_ARMED`.
-        subproc.thp_bytes_used(THP_ARENA_THRESHOLD);
+        subproc.thp_bytes_used::<P>(THP_ARENA_THRESHOLD);
         assert!(!THP_ARMED.load(Ordering::Acquire));
 
         // Enabling THP afterwards must arm immediately because arena usage
@@ -2442,11 +2469,11 @@ mod claim_tests {
             // NUMA-sharded `abandoned_count` avoids scanning Node 2 when only Node 0
             // has abandoned pages, while still spotting foreign pages on fallback.
             let bin = crate::allocator::scalar::Bin::new(1).unwrap();
-            assert!(!heap_ref.has_abandoned(bin, NumaNode::Node(2), MatchNuma::new(true)));
+            assert!(!heap_ref.has_abandoned::<P>(bin, NumaNode::Node(2), MatchNuma::new(true)));
             heap_ref.inc_abandoned_count(bin, NumaNode::Node(0));
-            assert!(heap_ref.has_abandoned(bin, NumaNode::Node(0), MatchNuma::new(true)));
-            assert!(!heap_ref.has_abandoned(bin, NumaNode::Node(2), MatchNuma::new(true)));
-            assert!(heap_ref.has_abandoned(bin, NumaNode::Node(2), MatchNuma::new(false)));
+            assert!(heap_ref.has_abandoned::<P>(bin, NumaNode::Node(0), MatchNuma::new(true)));
+            assert!(!heap_ref.has_abandoned::<P>(bin, NumaNode::Node(2), MatchNuma::new(true)));
+            assert!(heap_ref.has_abandoned::<P>(bin, NumaNode::Node(2), MatchNuma::new(false)));
             heap_ref.dec_abandoned_count(bin, NumaNode::Node(0));
             assert_eq!(heap_ref.abandoned_total(bin), 0);
 
@@ -2489,7 +2516,7 @@ mod claim_tests {
 
             // Local-only allocation for Node 2 claims from Arena 1 (Node 2), NOT Arena 0 (Node 0).
             let (_, alloc_n2) = heap_ref
-                .try_alloc_arena(
+                .try_alloc_arena::<P>(
                     one,
                     true,
                     true,
@@ -2505,7 +2532,7 @@ mod claim_tests {
             //   reclaim foreign abandoned pages before carving fresh foreign slices).
             assert!(
                 heap_ref
-                    .try_alloc_arena(
+                    .try_alloc_arena::<P>(
                         one,
                         true,
                         true,
@@ -2517,7 +2544,7 @@ mod claim_tests {
             );
             // - `AnyArenaAndOs` gracefully falls back to Arena 0 (Node 0) instead of OOM.
             let (_, fallback_n2) = heap_ref
-                .try_alloc_arena(
+                .try_alloc_arena::<P>(
                     one,
                     true,
                     true,
@@ -2530,7 +2557,7 @@ mod claim_tests {
 
             // Allocation for Node 0 always claims from Arena 0 (Node 0).
             let (_, alloc_n0) = heap_ref
-                .try_alloc_arena(
+                .try_alloc_arena::<P>(
                     one,
                     true,
                     true,

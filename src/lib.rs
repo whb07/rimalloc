@@ -178,7 +178,7 @@ pub mod __artifact {
     /// Reports a Rust panic as a failed internal assertion and ends the
     /// process.
     pub fn panic() -> ! {
-        crate::internal::assert_fail_impl("panic", "rust", 0)
+        crate::allocator::options::assert_fail::<crate::pal::ActivePal>("panic", "rust", 0, None)
     }
 }
 
@@ -189,6 +189,8 @@ pub mod __artifact {
 pub mod __capi {
     use core::ffi::c_void;
     use core::ptr;
+
+    use crate::pal::ActivePal as P;
 
     #[repr(C)]
     #[derive(Debug)]
@@ -226,7 +228,7 @@ pub mod __capi {
         let Some(align) = valid_align(align) else {
             return ptr::null_mut();
         };
-        unsafe { crate::safe::alloc_routed::<*mut c_void>(heap, size, align, zero) }
+        unsafe { crate::safe::alloc_routed::<P, *mut c_void>(heap, size, align, zero) }
     }
 
     #[inline]
@@ -236,7 +238,7 @@ pub mod __capi {
         };
         let ptr_aligned = (p.addr() & (align - 1)) == 0;
         unsafe {
-            crate::safe::realloc_in(
+            crate::safe::realloc_in::<P>(
                 heap,
                 p.cast(),
                 new_size,
@@ -251,59 +253,51 @@ pub mod __capi {
 
     /// # Safety
     /// Returned pointer must be released through `free` or `free_sized`.
-    #[inline]
     pub unsafe fn alloc(size: usize, align: usize) -> *mut c_void {
         unsafe { alloc_in(None, size, align, false) }
     }
 
     /// # Safety
     /// Returned pointer must be released through `free` or `free_sized`.
-    #[inline]
     pub unsafe fn zalloc(size: usize, align: usize) -> *mut c_void {
         unsafe { alloc_in(None, size, align, true) }
     }
 
     /// # Safety
     /// `p` must be null or a live allocation returned by this allocator.
-    #[inline]
     pub unsafe fn realloc(p: *mut c_void, new_size: usize, align: usize) -> *mut c_void {
         unsafe { realloc_in(None, p, new_size, align) }
     }
 
     /// # Safety
     /// `p` must be null or a live allocation returned by this allocator.
-    #[inline]
     pub unsafe fn free(p: *mut c_void) {
-        unsafe { crate::allocator::free::free(p) }
+        unsafe { crate::allocator::free::free::<P>(p) }
     }
 
     /// # Safety
     /// `p` must be null or a live allocation returned by this allocator with
     /// matching `size` and `align`.
-    #[inline]
     pub unsafe fn free_sized(p: *mut c_void, size: usize, align: usize) {
-        unsafe { crate::allocator::free::free_size_aligned(p, size, align.max(1)) }
+        unsafe { crate::allocator::free::free_size_aligned::<P>(p, size, align.max(1)) }
     }
 
     /// # Safety
     /// `p` must be null or a live allocation returned by this allocator.
-    #[inline]
     pub unsafe fn usable_size(p: *const c_void) -> usize {
-        unsafe { crate::allocator::free::usable_size(p) }
+        unsafe { crate::allocator::free::usable_size::<P>(p) }
     }
 
     /// # Safety
     /// `p` may be null or arbitrary.
-    #[inline]
     pub unsafe fn owns(p: *const c_void) -> bool {
-        unsafe { crate::allocator::heap::check_owned(p) }
+        unsafe { crate::allocator::heap::check_owned::<P>(p) }
     }
 
     /// # Safety
     /// Must not race with allocator teardown.
-    #[inline]
     pub unsafe fn collect(force: bool) {
-        unsafe { crate::allocator::thread_heap::collect(force) }
+        unsafe { crate::allocator::thread_heap::collect::<P>(force) }
     }
 
     impl From<crate::Stats> for RawStats {
@@ -323,7 +317,6 @@ pub mod __capi {
 
     /// # Safety
     /// `out` may be null (returns false) or point to writable `RawStats`.
-    #[inline]
     pub unsafe fn stats(out: *mut RawStats) -> bool {
         if out.is_null() {
             return false;
@@ -334,17 +327,17 @@ pub mod __capi {
 
     /// # Safety
     /// Must not race with allocator teardown.
-    #[inline]
     pub unsafe fn heap_new() -> *mut RawHeap {
-        unsafe { crate::allocator::heap::create().cast::<RawHeap>() }
+        unsafe { crate::allocator::heap::create::<P>().cast::<RawHeap>() }
     }
 
     /// # Safety
     /// `heap` must be null or a live heap returned by `heap_new`, with no
     /// concurrent operations on `heap`.
-    #[inline]
     pub unsafe fn heap_destroy(heap: *mut RawHeap) {
-        unsafe { crate::allocator::heap::destroy(heap.cast::<crate::allocator::heap::HeapMeta>()) }
+        unsafe {
+            crate::allocator::heap::destroy::<P>(heap.cast::<crate::allocator::heap::HeapMeta>())
+        }
     }
 
     /// # Safety
@@ -357,7 +350,6 @@ pub mod __capi {
 
     /// # Safety
     /// `heap` must be null or a live heap returned by `heap_new`.
-    #[inline]
     pub unsafe fn heap_alloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
         match unsafe { heap_ref(heap) } {
             Some(heap) => unsafe { alloc_in(Some(heap), size, align, false) },
@@ -367,7 +359,6 @@ pub mod __capi {
 
     /// # Safety
     /// `heap` must be null or a live heap returned by `heap_new`.
-    #[inline]
     pub unsafe fn heap_zalloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
         match unsafe { heap_ref(heap) } {
             Some(heap) => unsafe { alloc_in(Some(heap), size, align, true) },
@@ -378,7 +369,6 @@ pub mod __capi {
     /// # Safety
     /// `heap` must be null or a live heap returned by `heap_new`, and `p` must
     /// be null or a live allocation from that heap.
-    #[inline]
     pub unsafe fn heap_realloc(
         heap: *mut RawHeap,
         p: *mut c_void,
@@ -408,11 +398,49 @@ mod safe;
 #[doc(hidden)]
 #[allow(missing_docs, missing_debug_implementations)]
 pub mod __bench {
-    pub use crate::allocator::alloc::aligned::{
-        alloc_aligned, realloc_aligned, zalloc_aligned,
-    };
-    pub use crate::allocator::alloc::{malloc, realloc, zalloc};
-    pub use crate::allocator::free::free;
+    use core::ffi::c_void;
+
+    use crate::pal::ActivePal as P;
+
+    #[inline(always)]
+    pub fn malloc(size: usize) -> *mut c_void {
+        crate::allocator::alloc::malloc::<P>(size)
+    }
+
+    #[inline(always)]
+    pub fn zalloc(size: usize) -> *mut c_void {
+        crate::allocator::alloc::zalloc::<P>(size)
+    }
+
+    #[inline(always)]
+    pub unsafe fn realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
+        unsafe { crate::allocator::alloc::realloc::<P>(p, newsize) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn alloc_aligned(size: usize, alignment: usize) -> *mut c_void {
+        unsafe { crate::allocator::alloc::aligned::alloc_aligned::<P>(size, alignment) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn zalloc_aligned(size: usize, alignment: usize) -> *mut c_void {
+        unsafe { crate::allocator::alloc::aligned::zalloc_aligned::<P>(size, alignment) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn realloc_aligned(
+        p: *mut c_void,
+        newsize: usize,
+        alignment: usize,
+    ) -> *mut c_void {
+        unsafe { crate::allocator::alloc::aligned::realloc_aligned::<P>(p, newsize, alignment) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn free(p: *mut c_void) {
+        unsafe { crate::allocator::free::free::<P>(p) }
+    }
+
     #[cfg(feature = "bench-diagnostics")]
     pub use crate::allocator::bench_diagnostics::{
         rimalloc_bench_page_batch_fixture_destroy, rimalloc_bench_page_batch_fixture_new,

@@ -1,6 +1,7 @@
 //! Exported C ABI shims for benchmark diagnostics and fixtures.
 
 use crate::allocator::free::free;
+use crate::pal::ActivePal as P;
 use core::ffi::{c_char, c_void};
 use core::fmt;
 use core::ptr;
@@ -15,7 +16,7 @@ pub extern "C" fn rimalloc_bench_page_batch_fixture_new(
     len: usize,
     destination_len: usize,
 ) -> *mut c_void {
-    unsafe { PageBatchBenchFixture::allocate(kind, len, destination_len).cast() }
+    unsafe { PageBatchBenchFixture::<P>::allocate(kind, len, destination_len).cast() }
 }
 
 /// Restore an opaque fixture outside the benchmark timed region.
@@ -25,7 +26,7 @@ pub extern "C" fn rimalloc_bench_page_batch_fixture_new(
 /// and operations on a non-null handle must be serialized.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rimalloc_bench_page_batch_fixture_prepare(fixture: *mut c_void) -> bool {
-    let Some(fixture) = (unsafe { fixture.cast::<PageBatchBenchFixture>().as_ref() }) else {
+    let Some(fixture) = (unsafe { fixture.cast::<PageBatchBenchFixture<P>>().as_ref() }) else {
         return false;
     };
     unsafe { fixture.prepare() };
@@ -39,7 +40,7 @@ pub unsafe extern "C" fn rimalloc_bench_page_batch_fixture_prepare(fixture: *mut
 /// the same fixture.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rimalloc_bench_page_batch_fixture_run(fixture: *mut c_void) -> bool {
-    let Some(fixture) = (unsafe { fixture.cast::<PageBatchBenchFixture>().as_ref() }) else {
+    let Some(fixture) = (unsafe { fixture.cast::<PageBatchBenchFixture<P>>().as_ref() }) else {
         return false;
     };
     unsafe { fixture.run() }
@@ -52,13 +53,13 @@ pub unsafe extern "C" fn rimalloc_bench_page_batch_fixture_run(fixture: *mut c_v
 /// non-null handle is destroyed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rimalloc_bench_page_batch_fixture_destroy(fixture: *mut c_void) {
-    let fixture = fixture.cast::<PageBatchBenchFixture>();
+    let fixture = fixture.cast::<PageBatchBenchFixture<P>>();
     if fixture.is_null() {
         return;
     }
     unsafe {
         ptr::drop_in_place(fixture);
-        free(fixture.cast());
+        free::<P>(fixture.cast());
     }
 }
 
@@ -77,7 +78,7 @@ pub unsafe extern "C" fn rimalloc_bench_page_occupancy(
     if used_bytes_out.is_null() || capacity_bytes_out.is_null() {
         return false;
     }
-    let (used_bytes, capacity_bytes) = page_occupancy();
+    let (used_bytes, capacity_bytes) = page_occupancy::<P>();
     unsafe {
         used_bytes_out.write(used_bytes);
         capacity_bytes_out.write(capacity_bytes);

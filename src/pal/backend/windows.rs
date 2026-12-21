@@ -168,8 +168,8 @@ unsafe impl contract::Memory for Os {
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
         let size = req.size.get();
         let flags = match req.commit {
-            crate::pal::CommitMode::Commit => sys::MEM_RESERVE | sys::MEM_COMMIT,
-            crate::pal::CommitMode::ReserveOnly => sys::MEM_RESERVE,
+            contract::CommitMode::Commit => sys::MEM_RESERVE | sys::MEM_COMMIT,
+            contract::CommitMode::ReserveOnly => sys::MEM_RESERVE,
         };
         let alloc_at = |addr: *mut c_void, numa_node: Option<u8>| -> Option<NonNull<u8>> {
             let p = match numa_node {
@@ -638,7 +638,9 @@ unsafe extern "system" fn loader_detach(module: *mut c_void, reason: u32, _reser
             sys::DLL_PROCESS_DETACH if !module_is_dll(module.cast_const()) => {
                 crate::pal::process_detach();
             }
-            sys::DLL_THREAD_DETACH => crate::allocator::init::thread_done(ptr::null_mut()),
+            sys::DLL_THREAD_DETACH => {
+                crate::allocator::init::thread_done::<HostPal>(ptr::null_mut())
+            }
             _ => {}
         }
     }

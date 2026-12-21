@@ -1,11 +1,12 @@
 //! Allocator synchronization primitives, fork gate, and atomic helpers.
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::alloc_debug_assert;
-use crate::pal::{self, ActivePal, LockWord, Pal, RawLock as _};
+use crate::pal::{LockWord, Pal, RawLock as _, Services as _, Threads as _, Tls as _};
 
 /// Interior-mutable static cell for process-lifetime allocator singletons.
 ///
@@ -66,24 +67,24 @@ impl AllocLock {
     }
 
     #[inline]
-    pub(crate) fn lock(&self) -> AllocLockGuard<'_> {
-        let _fork_gate = ForkGateGuard::enter();
-        <<ActivePal as Pal>::Lock>::lock(&self.word);
+    pub(crate) fn lock<P: Pal>(&self) -> AllocLockGuard<'_, P> {
+        let _fork_gate = ForkGateGuard::enter::<P>();
+        <P::Lock>::lock(&self.word);
         AllocLockGuard {
             lock: self,
             _fork_gate,
-            _not_send: core::marker::PhantomData,
+            _pal: PhantomData,
         }
     }
 
     #[inline]
-    pub(crate) fn try_lock(&self) -> Option<AllocLockGuard<'_>> {
-        let _fork_gate = ForkGateGuard::try_enter()?;
-        if <<ActivePal as Pal>::Lock>::try_lock(&self.word) {
+    pub(crate) fn try_lock<P: Pal>(&self) -> Option<AllocLockGuard<'_, P>> {
+        let _fork_gate = ForkGateGuard::try_enter::<P>()?;
+        if <P::Lock>::try_lock(&self.word) {
             Some(AllocLockGuard {
                 lock: self,
                 _fork_gate,
-                _not_send: core::marker::PhantomData,
+                _pal: PhantomData,
             })
         } else {
             None
@@ -101,19 +102,19 @@ impl Default for AllocLock {
 ///
 /// `!Send + !Sync` so locks cannot be unlocked on a thread other than the one
 /// that acquired them.
-pub(crate) struct AllocLockGuard<'a> {
+pub(crate) struct AllocLockGuard<'a, P: Pal> {
     lock: &'a AllocLock,
     _fork_gate: ForkGateGuard,
-    _not_send: core::marker::PhantomData<*const ()>,
+    _pal: PhantomData<*mut P>,
 }
 
-impl Drop for AllocLockGuard<'_> {
+impl<P: Pal> Drop for AllocLockGuard<'_, P> {
     #[inline]
     fn drop(&mut self) {
         // SAFETY: `self` holds exclusive ownership of `self.lock`. Rust drops
         // struct fields after `Drop::drop`, so `self.lock` is unlocked before
         // `_fork_gate` exits `FORK_GATE`.
-        unsafe { <<ActivePal as Pal>::Lock>::unlock(&self.lock.word) };
+        unsafe { <P::Lock>::unlock(&self.lock.word) };
     }
 }
 
@@ -144,8 +145,8 @@ impl<T> AllocMutex<T> {
     }
 
     #[inline]
-    pub(crate) fn lock(&self) -> AllocMutexGuard<'_, T> {
-        let _guard = self.lock.lock();
+    pub(crate) fn lock<P: Pal>(&self) -> AllocMutexGuard<'_, T, P> {
+        let _guard = self.lock.lock::<P>();
         AllocMutexGuard {
             _guard,
             data: self.data.get(),
@@ -154,8 +155,8 @@ impl<T> AllocMutex<T> {
 
     /// Takes the lock if it is free right now.
     #[inline]
-    pub(crate) fn try_lock(&self) -> Option<AllocMutexGuard<'_, T>> {
-        let _guard = self.lock.try_lock()?;
+    pub(crate) fn try_lock<P: Pal>(&self) -> Option<AllocMutexGuard<'_, T, P>> {
+        let _guard = self.lock.try_lock::<P>()?;
         Some(AllocMutexGuard {
             _guard,
             data: self.data.get(),
@@ -163,12 +164,12 @@ impl<T> AllocMutex<T> {
     }
 }
 
-pub(crate) struct AllocMutexGuard<'a, T> {
-    _guard: AllocLockGuard<'a>,
+pub(crate) struct AllocMutexGuard<'a, T, P: Pal> {
+    _guard: AllocLockGuard<'a, P>,
     data: *mut T,
 }
 
-impl<T> Deref for AllocMutexGuard<'_, T> {
+impl<T, P: Pal> Deref for AllocMutexGuard<'_, T, P> {
     type Target = T;
 
     #[inline(always)]
@@ -178,7 +179,7 @@ impl<T> Deref for AllocMutexGuard<'_, T> {
     }
 }
 
-impl<T> DerefMut for AllocMutexGuard<'_, T> {
+impl<T, P: Pal> DerefMut for AllocMutexGuard<'_, T, P> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: `_guard` provides exclusive access for `'a`.
@@ -252,22 +253,22 @@ impl ReentrantOnce {
     /// Runs `f` at most once across all threads. Reentrant calls on the
     /// initializing thread return immediately without blocking.
     #[inline]
-    pub(crate) fn call_once(&self, f: impl FnOnce()) {
+    pub(crate) fn call_once<P: Pal>(&self, f: impl FnOnce()) {
         if self.is_done() {
             return;
         }
-        self.call_once_slow(f);
+        self.call_once_slow::<P>(f);
     }
 
     #[cold]
     #[inline(never)]
-    fn call_once_slow(&self, f: impl FnOnce()) {
-        let current_tid = pal::thread_id().get();
+    fn call_once_slow<P: Pal>(&self, f: impl FnOnce()) {
+        let current_tid = P::Tls::thread_id().get();
         let once_tid = self.tid.load(Ordering::Acquire);
         if once_tid == 1 || once_tid == current_tid {
             return;
         }
-        let guard = self.lock.lock();
+        let guard = self.lock.lock::<P>();
         if self
             .tid
             .compare_exchange(0, current_tid, Ordering::AcqRel, Ordering::Acquire)
@@ -276,12 +277,12 @@ impl ReentrantOnce {
             return;
         }
 
-        struct CompleteOnDrop<'a> {
+        struct CompleteOnDrop<'a, P: Pal> {
             tid: &'a AtomicUsize,
             completed: bool,
-            _guard: AllocLockGuard<'a>,
+            _guard: AllocLockGuard<'a, P>,
         }
-        impl Drop for CompleteOnDrop<'_> {
+        impl<P: Pal> Drop for CompleteOnDrop<'_, P> {
             fn drop(&mut self) {
                 self.tid
                     .store(usize::from(self.completed), Ordering::Release);
@@ -316,7 +317,9 @@ impl ReentrantOnce {
 #[repr(C, align(128))]
 struct ForkGateShard(AtomicUsize);
 
-const FORK_GATE_SHARD_BITS: u32 = if pal::HAS_FORK { 6 } else { 0 };
+// A static cannot depend on the platform type, so its size depends on the target:
+// without an OS there is nothing to fork, and one shard saves memory.
+const FORK_GATE_SHARD_BITS: u32 = if cfg!(target_os = "none") { 0 } else { 6 };
 static FORK_GATE: [ForkGateShard; 1 << FORK_GATE_SHARD_BITS] =
     [const { ForkGateShard(AtomicUsize::new(0)) }; 1 << FORK_GATE_SHARD_BITS];
 static FORK_OWNER: AtomicUsize = AtomicUsize::new(0);
@@ -335,27 +338,29 @@ fn fork_gate_shard(tid: usize) -> &'static AtomicUsize {
 ///
 /// The private field means only [`Self::try_enter`] can make one: dropping a
 /// guard that never entered would underflow a shard into its closed state and
-/// make every later `AllocLock::lock` on it spin forever.
-pub(crate) struct ForkGateGuard(&'static AtomicUsize);
+/// make every later `AllocLock::lock` on it spin forever. `None` on platforms
+/// without [`Services::HAS_FORK`](crate::pal::Services::HAS_FORK), which enter
+/// no shard.
+pub(crate) struct ForkGateGuard(Option<&'static AtomicUsize>);
 
 impl ForkGateGuard {
     /// Enters the gate, waiting out a fork in progress on another thread.
     #[inline]
-    pub(crate) fn enter() -> Self {
+    pub(crate) fn enter<P: Pal>() -> Self {
         loop {
-            if let Some(guard) = Self::try_enter() {
+            if let Some(guard) = Self::try_enter::<P>() {
                 return guard;
             }
-            crate::pal::thread_yield();
+            P::Threads::yield_now();
         }
     }
 
     #[inline]
-    pub(crate) fn try_enter() -> Option<Self> {
-        if !pal::HAS_FORK {
-            return Some(Self(&FORK_GATE[0].0));
+    pub(crate) fn try_enter<P: Pal>() -> Option<Self> {
+        if !P::Services::HAS_FORK {
+            return Some(Self(None));
         }
-        let tid = pal::thread_id().get();
+        let tid = P::Tls::thread_id().get();
         let shard = fork_gate_shard(tid);
         let mut state = shard.load(Ordering::Relaxed);
         loop {
@@ -368,7 +373,7 @@ impl ForkGateGuard {
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Some(Self(shard)),
+                Ok(_) => return Some(Self(Some(shard))),
                 Err(current) => state = current,
             }
         }
@@ -378,10 +383,10 @@ impl ForkGateGuard {
 impl Drop for ForkGateGuard {
     #[inline]
     fn drop(&mut self) {
-        if !pal::HAS_FORK {
+        let Some(shard) = self.0 else {
             return;
-        }
-        let prev = self.0.fetch_sub(1, Ordering::Release);
+        };
+        let prev = shard.fetch_sub(1, Ordering::Release);
         alloc_debug_assert!((prev & !FORK_GATE_CLOSED) > 0);
     }
 }
@@ -389,8 +394,8 @@ impl Drop for ForkGateGuard {
 /// `pthread_atfork` / Darwin zone `force_lock` prepare handler: waits until no
 /// thread holds an allocator lock, then keeps other threads from taking one
 /// until the fork completes.
-pub(crate) extern "C" fn fork_prepare() {
-    let tid = pal::thread_id().get();
+pub(crate) extern "C" fn fork_prepare<P: Pal>() {
+    let tid = P::Tls::thread_id().get();
     // Serialize concurrent `fork()` callers before publishing ownership so a
     // second forking thread cannot overwrite `FORK_OWNER` while the first holds
     // the closed gate.
@@ -398,7 +403,7 @@ pub(crate) extern "C" fn fork_prepare() {
         .compare_exchange_weak(0, tid, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        crate::pal::thread_yield();
+        P::Threads::yield_now();
     }
     // A thread kept out of a closed shard holds no entry, so it cannot be what
     // an entry in a later shard waits for.
@@ -408,7 +413,7 @@ pub(crate) extern "C" fn fork_prepare() {
             .compare_exchange_weak(0, FORK_GATE_CLOSED, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
-            crate::pal::thread_yield();
+            P::Threads::yield_now();
         }
     }
 }
@@ -425,6 +430,7 @@ pub(crate) extern "C" fn fork_reopen() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type P = crate::pal::ActivePal;
 
     #[test]
     fn atomic_try_lock_acquires_once_and_releases_on_drop() {
@@ -442,17 +448,17 @@ mod tests {
         let mut runs = 0usize;
         assert!(!once.is_done());
 
-        once.call_once(|| {
+        once.call_once::<P>(|| {
             runs += 1;
             // Same-thread reentrant call must return immediately without deadlocking.
-            once.call_once(|| {
+            once.call_once::<P>(|| {
                 runs += 100;
             });
         });
 
         assert!(once.is_done());
         assert_eq!(runs, 1);
-        once.call_once(|| {
+        once.call_once::<P>(|| {
             runs += 10;
         });
         assert_eq!(runs, 1);
@@ -461,17 +467,17 @@ mod tests {
     #[test]
     fn alloc_lock_and_mutex_acquire_and_release_on_drop() {
         let lock = AllocLock::new();
-        let guard = lock.lock();
-        assert!(lock.try_lock().is_none());
+        let guard = lock.lock::<P>();
+        assert!(lock.try_lock::<P>().is_none());
         drop(guard);
-        let guard = lock.try_lock().expect("lock released on drop");
+        let guard = lock.try_lock::<P>().expect("lock released on drop");
         drop(guard);
 
         let mutex = AllocMutex::new(41usize);
         {
-            let mut value = mutex.lock();
+            let mut value = mutex.lock::<P>();
             *value += 1;
         }
-        assert_eq!(*mutex.lock(), 42);
+        assert_eq!(*mutex.lock::<P>(), 42);
     }
 }

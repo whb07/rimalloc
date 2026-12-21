@@ -7,6 +7,7 @@ use crate::allocator::config::PADDING_ENABLED;
 use crate::allocator::free;
 use crate::allocator::scalar::RequestedSize;
 use crate::internal::{TRACK_ENABLED, alloc_debug_assert};
+use crate::pal::Pal;
 
 #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
 unsafe extern "C" {
@@ -104,11 +105,11 @@ pub(crate) unsafe fn mem_noaccess<T>(p: *const T, size: usize) {
 /// `p` may be null. A non-null pointer must refer to a live allocation whose
 /// usable size is at least `reqsize`.
 #[inline]
-pub(crate) unsafe fn malloc<T>(p: *const T, reqsize: usize, zero: bool) {
+pub(crate) unsafe fn malloc<P: Pal, T>(p: *const T, reqsize: usize, zero: bool) {
     if p.is_null() || (!cfg!(debug_assertions) && !TRACK_ENABLED) {
         return;
     }
-    let usable = unsafe { free::usable_size(p.cast()) };
+    let usable = unsafe { free::usable_size::<P>(p.cast()) };
     if PADDING_ENABLED {
         alloc_debug_assert!(
             usable == reqsize || (reqsize == 0 && usable >= RequestedSize::MIN_ZERO_SIZE)

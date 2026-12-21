@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+use core::marker::PhantomData;
 use core::{fmt, str};
 
 use crate::allocator::config::STATS_ENABLED;
@@ -11,21 +12,23 @@ use crate::allocator::page::{
     LARGE_MAX_OBJ_SIZE, MEDIUM_MAX_OBJ_SIZE, SMALL_MAX_OBJ_SIZE, bin_block_size,
 };
 use crate::internal::stack_str::StackStr;
+use crate::pal::Pal;
 
 use super::process_info;
 use super::{BIN_HUGE, LocalStats, StatCount, StatCounter};
 
 /// Collects the statistics text and hands it to the diagnostic output a line
 /// at a time.
-struct LineOut {
+struct LineOut<P: Pal> {
     buf: [u8; 256],
     used: usize,
+    _pal: PhantomData<P>,
 }
 
-impl LineOut {
+impl<P: Pal> LineOut<P> {
     fn flush(&mut self) {
         if let Ok(line) = str::from_utf8(&self.buf[..self.used]) {
-            write_diagnostic_message(None, line);
+            write_diagnostic_message::<P>(None, line);
         }
         self.used = 0;
     }
@@ -35,7 +38,7 @@ impl LineOut {
     }
 }
 
-impl fmt::Write for LineOut {
+impl<P: Pal> fmt::Write for LineOut<P> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for &byte in text.as_bytes() {
             if self.used >= self.buf.len() {
@@ -113,7 +116,7 @@ fn format_amount(mut n: i64, scale: AmountScale) -> StackStr<32> {
     }
 }
 
-fn print_amount(n: i64, scale: AmountScale, out: &mut LineOut, padded: bool) {
+fn print_amount<P: Pal>(n: i64, scale: AmountScale, out: &mut LineOut<P>, padded: bool) {
     let rendered = format_amount(n, scale);
     let rendered = rendered.as_str();
     if padded {
@@ -123,11 +126,11 @@ fn print_amount(n: i64, scale: AmountScale, out: &mut LineOut, padded: bool) {
     }
 }
 
-fn stat_print_ex(
+fn stat_print_ex<P: Pal>(
     stat: &StatCount,
     msg: &str,
     unit: StatUnit,
-    out: &mut LineOut,
+    out: &mut LineOut<P>,
     notok: Option<&str>,
 ) {
     out.print(format_args!("  {msg:<10}:"));
@@ -164,30 +167,30 @@ fn stat_print_ex(
     }
 }
 
-fn stat_print(stat: &StatCount, msg: &str, unit: StatUnit, out: &mut LineOut) {
+fn stat_print<P: Pal>(stat: &StatCount, msg: &str, unit: StatUnit, out: &mut LineOut<P>) {
     stat_print_ex(stat, msg, unit, out, None);
 }
 
-fn stat_total_print(stat: &StatCount, msg: &str, scale: AmountScale, out: &mut LineOut) {
+fn stat_total_print<P: Pal>(stat: &StatCount, msg: &str, scale: AmountScale, out: &mut LineOut<P>) {
     out.print(format_args!("  {msg:<10}:"));
     out.print(format_args!("{:>12}", " "));
     print_amount(stat.total, scale, out, true);
     out.print(format_args!("\n"));
 }
 
-fn stat_counter_print(stat: &StatCounter, msg: &str, out: &mut LineOut) {
+fn stat_counter_print<P: Pal>(stat: &StatCounter, msg: &str, out: &mut LineOut<P>) {
     out.print(format_args!("  {msg:<10}:"));
     print_amount(stat.total, AmountScale::Count, out, true);
     out.print(format_args!("\n"));
 }
 
-fn stat_counter_print_size(stat: &StatCounter, msg: &str, out: &mut LineOut) {
+fn stat_counter_print_size<P: Pal>(stat: &StatCounter, msg: &str, out: &mut LineOut<P>) {
     out.print(format_args!("  {msg:<10}:"));
     print_amount(stat.total, AmountScale::Bytes(1), out, true);
     out.print(format_args!("\n"));
 }
 
-fn stat_average_print(count: i64, total: i64, msg: &str, out: &mut LineOut) {
+fn stat_average_print<P: Pal>(count: i64, total: i64, msg: &str, out: &mut LineOut<P>) {
     let avg_tens = if count == 0 { 0 } else { total * 10 / count };
     let avg_whole = avg_tens / 10;
     let avg_frac1 = avg_tens % 10;
@@ -196,14 +199,14 @@ fn stat_average_print(count: i64, total: i64, msg: &str, out: &mut LineOut) {
     ));
 }
 
-fn print_header(name: &str, out: &mut LineOut) {
+fn print_header<P: Pal>(name: &str, out: &mut LineOut<P>) {
     out.print(format_args!(
         " {name:<11} {:>11} {:>11} {:>11} {:>11} {:>11}\n",
         "peak   ", "total   ", "current   ", "block   ", "total#   "
     ));
 }
 
-fn stats_print_bins(bins: &[StatCount], out: &mut LineOut) {
+fn stats_print_bins<P: Pal>(bins: &[StatCount], out: &mut LineOut<P>) {
     let mut found = false;
     for (bin, stat) in bins.iter().enumerate().take(BIN_HUGE + 1) {
         if stat.total > 0 {
@@ -227,10 +230,11 @@ fn stats_print_bins(bins: &[StatCount], out: &mut LineOut) {
     }
 }
 
-pub(super) fn print(stats: &LocalStats) {
-    let out = &mut LineOut {
+pub(super) fn print<P: Pal>(stats: &LocalStats) {
+    let out = &mut LineOut::<P> {
         buf: [0; 256],
         used: 0,
+        _pal: PhantomData,
     };
 
     out.print(format_args!("subproc 0\n"));
@@ -322,15 +326,15 @@ pub(super) fn print(stats: &LocalStats) {
         out.print(format_args!(
             "  {:<10}: {:>5}\n",
             "numa nodes",
-            usize::from(os::numa_node_count())
+            usize::from(os::numa_node_count::<P>())
         ));
         process_info_print_out(out);
     }
     out.print(format_args!("\n"));
 }
 
-fn process_info_print_out(out: &mut LineOut) {
-    let info = process_info();
+fn process_info_print_out<P: Pal>(out: &mut LineOut<P>) {
+    let info = process_info::<P>();
     let elapsed_msecs = info.elapsed_msecs();
     let user_msecs = info.user_msecs();
     let system_msecs = info.system_msecs();

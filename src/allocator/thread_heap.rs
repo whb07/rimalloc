@@ -29,7 +29,7 @@ use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::intrusive::{IntrusiveLinks, IntrusiveList, Link};
 use crate::internal::random::RandomCtx;
-use crate::pal::memcpy_fast;
+use crate::pal::{Pal, Services as _, Threads as _, Tls as _, memcpy_fast};
 
 /// Per-thread local data. Once a TLD is published only its thread-heap list
 /// (under its lock) and, for the main thread's, `thread_id` change, so a live
@@ -108,17 +108,17 @@ impl Tld {
     }
 
     /// A freshly allocated TLD for the calling thread.
-    pub(crate) fn new_for_thread(
+    pub(crate) fn new_for_thread<P: Pal>(
         thread_seq: usize,
         subproc: &'static Subproc,
         memid: MemId,
     ) -> Self {
         Self {
-            thread_id: AtomicUsize::new(crate::pal::thread_id().get()),
+            thread_id: AtomicUsize::new(P::Tls::thread_id().get()),
             thread_seq,
             subproc: Some(NonNull::from(subproc)),
             theaps: AllocMutex::new(IntrusiveList::new()),
-            is_in_threadpool: crate::pal::thread_is_in_threadpool(),
+            is_in_threadpool: P::Threads::is_in_threadpool(),
             memid,
         }
     }
@@ -674,8 +674,8 @@ impl<'t> HeapToken<'t> {
     }
 
     /// [`ThreadHeapPtr::collect`] through this token.
-    pub(crate) fn collect(&mut self, force: bool) {
-        self.collect_local(CollectMode::from_force(force));
+    pub(crate) fn collect<P: Pal>(&mut self, force: bool) {
+        self.collect_local::<P>(CollectMode::from_force(force));
     }
 }
 
@@ -845,13 +845,13 @@ impl Tld {
     ///
     /// # Safety
     /// `theap` must be initialized with clear TLD-list links.
-    unsafe fn push_theap_front_and_split_random(
+    unsafe fn push_theap_front_and_split_random<P: Pal>(
         &self,
         theap: ThreadHeapPtr,
         nonce: u64,
     ) -> Option<RandomCtx> {
         unsafe {
-            let mut theaps = self.thread_heaps_list().lock();
+            let mut theaps = self.thread_heaps_list().lock::<P>();
             let prev = theaps.push_front(theap.as_non_null())?;
             // SAFETY: the held lock keeps `prev`, an initialized thread heap of
             // this TLD, from being unlinked or freed.
@@ -863,12 +863,12 @@ impl Tld {
 impl HeapMeta {
     /// # Safety
     /// `theap` must be initialized with clear heap-list links.
-    unsafe fn push_theap_front(&self, theap: ThreadHeapPtr) {
+    unsafe fn push_theap_front<P: Pal>(&self, theap: ThreadHeapPtr) {
         // SAFETY: the caller's contract.
         unsafe {
             let _ = self
                 .thread_heaps_list()
-                .lock()
+                .lock::<P>()
                 .push_front(theap.as_non_null());
         }
     }
@@ -989,18 +989,18 @@ impl ThreadHeapPtr {
 
 /// Collect one page of the current thread's heap: gather its free lists,
 /// then release it if every block is free, or abandon it when asked to.
-fn collect_page(local_page: LocalPage<'_>, collect: CollectMode) {
-    local_page.collect_free_lists(collect >= CollectMode::Force);
+fn collect_page<P: Pal>(local_page: LocalPage<'_>, collect: CollectMode) {
+    local_page.collect_free_lists::<P>(collect >= CollectMode::Force);
     let page_ptr = local_page.held();
 
     if page_ptr.all_free() {
         // Forced collection does not read the retirement countdown.
         let release = collect >= CollectMode::Force || page_ptr.retire_expire().is_none();
-        if release && local_page.classify().try_release().is_err() {
+        if release && local_page.classify().try_release::<P>().is_err() {
             alloc_debug_assert!(false);
         }
     } else if collect == CollectMode::Abandon {
-        let _ = local_page.classify().abandon(false);
+        let _ = local_page.classify().abandon::<P>(false);
     }
 }
 
@@ -1024,11 +1024,11 @@ impl HeapToken<'_> {
         }
     }
 
-    fn collect_local(&mut self, collect: CollectMode) {
+    fn collect_local<P: Pal>(&mut self, collect: CollectMode) {
         let force = collect >= CollectMode::Force;
-        self.collect_retired_pages(force);
+        self.collect_retired_pages::<P>(force);
         self.for_each_page(collect != CollectMode::Normal, |page| {
-            collect_page(page, collect);
+            collect_page::<P>(page, collect);
         });
 
         let purge_mode = if collect == CollectMode::Force {
@@ -1041,7 +1041,7 @@ impl HeapToken<'_> {
         } else {
             VisitScope::Partial
         };
-        self.tld().collect_arenas(purge_mode, visit_scope);
+        self.tld().collect_arenas::<P>(purge_mode, visit_scope);
         // Arena collection first, then the stats merge, which resets the
         // thread's counters.
         if let Some(heap) = self.heap() {
@@ -1063,7 +1063,7 @@ impl ThreadHeapLocal<'_> {
 
 impl ThreadHeapPtr {
     #[inline]
-    unsafe fn collect_with_mode(self, collect: CollectMode) {
+    unsafe fn collect_with_mode<P: Pal>(self, collect: CollectMode) {
         let scope = ThreadScope::new();
         // SAFETY: the caller keeps this thread heap live and stable while its
         // initialized state is read under local or exclusive teardown ownership.
@@ -1074,7 +1074,7 @@ impl ThreadHeapPtr {
         // local for this operation, and the collection core's lifecycle and
         // callback requirements hold for the selected mode.
         let mut token = unsafe { HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, self)) };
-        token.collect_local(collect);
+        token.collect_local::<P>(collect);
     }
 
     /// # Safety
@@ -1085,8 +1085,8 @@ impl ThreadHeapPtr {
     /// deferred-free callback state must satisfy `ThreadHeapLocal::collect_local` for the
     /// call. No concurrent destroy or queue relinking is permitted; protocol remote
     /// frees remain allowed.
-    pub(crate) unsafe fn collect(self, force: bool) {
-        unsafe { self.collect_with_mode(CollectMode::from_force(force)) };
+    pub(crate) unsafe fn collect<P: Pal>(self, force: bool) {
+        unsafe { self.collect_with_mode::<P>(CollectMode::from_force(force)) };
     }
 
     /// Seed this thread heap's PRNG directly from the platform entropy source
@@ -1095,14 +1095,14 @@ impl ThreadHeapPtr {
     /// # Safety
     /// `self` must identify a live thread heap whose `random` field is
     /// exclusively mutable.
-    pub(crate) unsafe fn init_random_fresh(self) {
+    pub(crate) unsafe fn init_random_fresh<P: Pal>(self) {
         let random = unsafe { &mut *self.as_ref().random_ptr() };
-        if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
-            if !random.init() {
-                warning_message(format_args!("unable to use secure randomness\n"));
+        if P::Services::RANDOM_BUF_DURING_HEAP_INIT {
+            if !random.init::<P>() {
+                warning_message::<P>(format_args!("unable to use secure randomness\n"));
             }
         } else {
-            random.init_weak();
+            random.init_weak::<P>();
         }
     }
 
@@ -1119,7 +1119,7 @@ impl ThreadHeapPtr {
     /// diagnostic or guarded callbacks and opaque arguments must be valid for any
     /// synchronous invocation, exclude incompatible reentry, and must not unwind.
     #[inline]
-    unsafe fn init(self, heap: HeapPtr, tld: TldPtr, memid: MemId) {
+    unsafe fn init<P: Pal>(self, heap: HeapPtr, tld: TldPtr, memid: MemId) {
         // SAFETY: the caller exclusively owns this exact writable allocation. Copy
         // the initialized empty template, then record its backing MemId and initial
         // owner/refcount fields in the original order.
@@ -1142,7 +1142,7 @@ impl ThreadHeapPtr {
             // unpublished; its policy fields are exclusively writable, and option
             // storage plus any diagnostic callback/argument remain valid and
             // non-unwinding for this synchronous snapshot.
-            self.init_options();
+            self.init_options::<P>();
             if tld.as_ref().is_in_threadpool() {
                 self.as_ref()
                     .set_page_full_retain(self.as_ref().page_full_retain().for_thread_pool());
@@ -1153,7 +1153,10 @@ impl ThreadHeapPtr {
         // clear template links. Splitting the former head's RNG under the TLD list lock
         // prevents a concurrent `heap::destroy` from freeing that head before the split.
         let nonce = unsafe { self.as_ref().random_ptr() }.addr() as u64;
-        let split_random = unsafe { tld.as_ref().push_theap_front_and_split_random(self, nonce) };
+        let split_random = unsafe {
+            tld.as_ref()
+                .push_theap_front_and_split_random::<P>(self, nonce)
+        };
 
         // SAFETY: after TLD publication the caller still excludes concurrent use.
         // Subprocess/configuration state stay live while random, guarded state, and
@@ -1162,19 +1165,19 @@ impl ThreadHeapPtr {
             if let Some(random) = split_random {
                 *self.as_ref().random_ptr() = random;
             } else {
-                self.init_random_fresh();
+                self.init_random_fresh::<P>();
             }
             // SAFETY: the initialized current-thread heap remains exclusively owned
             // during publication setup; guarded fields/random state are mutable,
             // option storage and diagnostics are valid and non-unwinding, and
             // incompatible reentry is excluded.
-            self.init_guarded();
+            self.init_guarded::<P>();
             subproc_stats().theaps.increase(1);
         }
 
         // SAFETY: initialization and accounting are complete; the caller owns the
         // live heap list and `self` has clear heap-list links for final publication.
-        unsafe { heap.as_ref().push_theap_front(self) };
+        unsafe { heap.as_ref().push_theap_front::<P>(self) };
     }
 
     /// Add one live reference to refcounted thread-heap metadata.
@@ -1204,7 +1207,7 @@ impl ThreadHeapPtr {
     /// valid references. The caller must not access `self` after this call because
     /// it may free the backing.
     #[inline(always)]
-    pub(crate) unsafe fn decref(self) {
+    pub(crate) unsafe fn decref<P: Pal>(self) {
         // SAFETY: the owned live reference keeps the initialized MemId field
         // readable and stable through this single raw snapshot.
         let memid = unsafe { self.as_ref().memid() };
@@ -1226,7 +1229,7 @@ impl ThreadHeapPtr {
         // the pre-decrement MemId snapshot. Do not access `self` afterward.
         unsafe {
             subproc_stats().theaps.decrease(1);
-            meta::free(self.as_ptr().cast(), size_of::<ThreadHeap>(), memid);
+            meta::free::<P>(self.as_ptr().cast(), size_of::<ThreadHeap>(), memid);
         }
     }
 
@@ -1245,7 +1248,7 @@ impl ThreadHeapPtr {
     /// Both the heap and TLD thread-heap list locks must be held during an
     /// exclusive heap-teardown epoch on `heap`, and `DrainedHeap::destroy_pages` must
     /// process `heap`'s arena and `os_abandoned_pages` lists immediately afterward.
-    unsafe fn detach_pages_for_teardown(self, heap_ptr: HeapPtr) {
+    unsafe fn detach_pages_for_teardown<P: Pal>(self, heap_ptr: HeapPtr) {
         let theap = self.as_ptr();
         unsafe {
             self.as_ref().fill_direct_pages(
@@ -1272,7 +1275,7 @@ impl ThreadHeapPtr {
                         usize::from(page.reserved().get()),
                     );
                     if !page_ptr.as_live().memid().is_arena() {
-                        heap_ptr.as_ref().push_os_abandoned(page_ptr);
+                        heap_ptr.as_ref().push_os_abandoned::<P>(page_ptr);
                     }
                 }
             }
@@ -1295,7 +1298,7 @@ impl ThreadHeapPtr {
     /// incompatible reentry, and must not unwind. After terminal decref no field
     /// of `self` may be accessed.
     #[inline(never)]
-    unsafe fn free(self, held: HeldList<'_>) -> DetachOutcome {
+    unsafe fn free<P: Pal>(self, held: HeldList<'_>) -> DetachOutcome {
         // SAFETY: the caller holds one of the two teardown list locks and keeps
         // metadata live; a null `heap` field indicates an uninitialized or
         // already-detached thread heap.
@@ -1313,22 +1316,24 @@ impl ThreadHeapPtr {
                 alloc_debug_assert!(unsafe { self.as_ref().page_count() == 0 });
                 // SAFETY: the caller's TLD list lock keeps `initial_heap` live.
                 let Some(mut heap_list) =
-                    (unsafe { initial_heap.as_ref().thread_heaps_list() }).try_lock()
+                    (unsafe { initial_heap.as_ref().thread_heaps_list() }).try_lock::<P>()
                 else {
                     return DetachOutcome::Contended;
                 };
-                unsafe { self.detach_locked(&mut heap_list, tld_list) }
+                unsafe { self.detach_locked::<P>(&mut heap_list, tld_list) }
             }
             HeldList::Heap(heap_list) => {
                 // SAFETY: the caller's heap list lock keeps any linked TLD live.
                 let Some(tld) = (unsafe { self.as_ref().tld() }) else {
                     return DetachOutcome::AlreadyDetached;
                 };
-                let Some(mut tld_list) = (unsafe { tld.as_ref() }).thread_heaps_list().try_lock()
+                let Some(mut tld_list) = (unsafe { tld.as_ref() })
+                    .thread_heaps_list()
+                    .try_lock::<P>()
                 else {
                     return DetachOutcome::Contended;
                 };
-                unsafe { self.detach_locked(heap_list, &mut tld_list) }
+                unsafe { self.detach_locked::<P>(heap_list, &mut tld_list) }
             }
         };
 
@@ -1336,7 +1341,7 @@ impl ThreadHeapPtr {
             // SAFETY: all metadata reads and list mutations are complete. Consume
             // the final reference under the backing/MemId release contract; do not
             // access `self` after this call.
-            unsafe { self.decref() };
+            unsafe { self.decref::<P>() };
         }
         outcome
     }
@@ -1347,7 +1352,7 @@ impl ThreadHeapPtr {
     /// # Safety
     /// `heap_list` and `tld_list` must be the locked lists of `self`'s heap and
     /// TLD, which `self` is linked into; the rest is [`Self::free`]'s contract.
-    unsafe fn detach_locked(
+    unsafe fn detach_locked<P: Pal>(
         self,
         heap_list: &mut IntrusiveList<HeapThreadLinks>,
         tld_list: &mut IntrusiveList<TldThreadLinks>,
@@ -1356,7 +1361,7 @@ impl ThreadHeapPtr {
         if let Some(heap_ptr) = unsafe { self.as_ref().heap() }
             && unsafe { self.as_ref().page_count() > 0 }
         {
-            unsafe { self.detach_pages_for_teardown(heap_ptr) };
+            unsafe { self.detach_pages_for_teardown::<P>(heap_ptr) };
         }
 
         // SAFETY: the heap pointer field is live atomic storage. The AcqRel
@@ -1381,9 +1386,9 @@ impl ThreadHeapPtr {
 ///
 /// Must be called only after allocator process/thread initialization has made
 /// the default thread heap accessible.
-pub(crate) unsafe fn collect(force: bool) {
+pub(crate) unsafe fn collect<P: Pal>(force: bool) {
     unsafe {
-        default_theap().collect(force);
+        default_theap::<P>().collect::<P>(force);
     }
 }
 
@@ -1393,11 +1398,11 @@ impl HeapRef<'_> {
     /// # Safety
     /// No token or page proof of that thread heap may be live on this thread,
     /// and the callbacks collection reaches must remain valid and not unwind.
-    pub(crate) unsafe fn collect(self, force: bool) {
-        if let Some(theap) = self.theap() {
+    pub(crate) unsafe fn collect<P: Pal>(self, force: bool) {
+        if let Some(theap) = self.theap::<P>() {
             // SAFETY: the lookup returns the calling thread's live thread heap;
             // the rest is the caller's contract.
-            unsafe { theap.collect(force) };
+            unsafe { theap.collect::<P>(force) };
         }
     }
 }
@@ -1409,9 +1414,9 @@ impl HeapPtr {
     /// `self` must remain live with initialized thread-heap list, lock, statistics,
     /// and list nodes during an exclusive heap delete/destroy epoch (no new thread
     /// heap may attach and no competing teardown or list relink may occur).
-    pub(crate) unsafe fn drain_theaps(self) {
+    pub(crate) unsafe fn drain_theaps<P: Pal>(self) {
         unsafe {
-            drain_theaps_with_retry(
+            drain_theaps_with_retry::<P, _>(
                 self.as_ref().thread_heaps_list(),
                 &self.as_ref().stats().heaps_delete_wait,
             );
@@ -1432,11 +1437,11 @@ impl HeapPtr {
 /// incompatible reentry, and must not unwind. On failure nothing is published;
 /// on success the returned pointer is the newly initialized, linked thread heap.
 #[inline(never)]
-pub(crate) unsafe fn create_theap(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHeapPtr> {
+pub(crate) unsafe fn create_theap<P: Pal>(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHeapPtr> {
     // SAFETY: the live metadata allocator and callbacks return zeroed backing
     // for the requested object together with its ownership MemId.
-    let Some(alloc) = (unsafe { meta::zalloc(size_of::<ThreadHeap>()) }) else {
-        error_message(
+    let Some(alloc) = (unsafe { meta::zalloc::<P>(size_of::<ThreadHeap>()) }) else {
+        error_message::<P>(
             DiagnosticError::OutOfMemory,
             format_args!("unable to allocate theap meta-data\n"),
         );
@@ -1447,7 +1452,7 @@ pub(crate) unsafe fn create_theap(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHe
     // SAFETY: successful allocation returned live aligned writable backing and
     // matching MemId for initialization and list publication.
     unsafe {
-        theap.init(heap, tld, alloc.memid);
+        theap.init::<P>(heap, tld, alloc.memid);
     }
     Some(theap)
 }
@@ -1500,19 +1505,20 @@ impl ThreadHeapList for TldThreadLinks {
 /// # Safety
 /// `list` must be a live teardown list, and the contract of
 /// [`ThreadHeapPtr::free`] must hold for every thread heap linked into it.
-unsafe fn drain_theaps_with_retry<L: ThreadHeapList>(
+unsafe fn drain_theaps_with_retry<P: Pal, L: ThreadHeapList>(
     list: &AllocMutex<IntrusiveList<L>>,
     wait_stat: &AtomicStatCounter,
 ) {
     loop {
         let all_freed = {
-            let mut theaps = list.lock();
+            let mut theaps = list.lock::<P>();
             let mut all_freed = true;
             let mut next = theaps.head();
             while let Some(node) = next {
                 // Read the link first: freeing unlinks and releases `node`.
                 next = unsafe { theaps.next(node) };
-                match unsafe { ThreadHeapPtr::from_non_null(node).free(L::held(&mut theaps)) } {
+                match unsafe { ThreadHeapPtr::from_non_null(node).free::<P>(L::held(&mut theaps)) }
+                {
                     DetachOutcome::Freed => {}
                     DetachOutcome::Contended => all_freed = false,
                     // Retrying cannot change it; the emptiness check below reports
@@ -1530,7 +1536,7 @@ unsafe fn drain_theaps_with_retry<L: ThreadHeapList>(
             break;
         }
         wait_stat.increase(1);
-        crate::pal::thread_yield();
+        P::Threads::yield_now();
     }
 }
 
@@ -1541,22 +1547,22 @@ impl TldPtr {
     /// # Safety
     /// `self` must belong to the current thread during exclusive thread teardown,
     /// with its non-null subprocess association and all linked thread heaps live.
-    pub(crate) unsafe fn abandon_and_drain_theaps(self) {
+    pub(crate) unsafe fn abandon_and_drain_theaps<P: Pal>(self) {
         // SAFETY: the TLD outlives this call: its thread frees it afterwards.
         let tld = unsafe { self.as_ref() };
         // SAFETY: exclusive thread teardown lets this thread abandon all pages of
         // its linked thread heaps while holding its thread-heap list lock; abandonment
         // preserves `tnext` links.
         unsafe {
-            let theaps = tld.thread_heaps_list().lock();
+            let theaps = tld.thread_heaps_list().lock::<P>();
             for theap in theaps.iter().map(ThreadHeapPtr::from_non_null) {
-                theap.collect_with_mode(CollectMode::Abandon);
+                theap.collect_with_mode::<P>(CollectMode::Abandon);
                 alloc_debug_assert!(theap.as_ref().page_count() == 0);
             }
         }
 
         unsafe {
-            drain_theaps_with_retry(
+            drain_theaps_with_retry::<P, _>(
                 tld.thread_heaps_list(),
                 &tld.subproc().stats().heaps_delete_wait,
             );

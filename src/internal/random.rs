@@ -3,6 +3,7 @@
 use core::num::NonZeroUsize;
 
 use super::alloc_debug_assert;
+use crate::pal::{Pal, Services as _};
 
 const CHACHA_ROUNDS: usize = 20;
 const SIGMA: [u32; 4] = [
@@ -99,11 +100,11 @@ impl RandomCtx {
     }
 
     #[inline]
-    fn init_with_mode(&mut self, use_weak: bool) -> bool {
+    fn init_with_mode<P: Pal>(&mut self, use_weak: bool) -> bool {
         let mut key = [0u8; 32];
-        let used_secure = !use_weak && crate::pal::random_buf(&mut key);
+        let used_secure = !use_weak && P::Services::random_buf(&mut key);
         if !used_secure {
-            let mut x = os_random_weak();
+            let mut x = os_random_weak::<P>();
             for chunk in key.chunks_exact_mut(4) {
                 x = shuffle(x);
                 chunk.copy_from_slice(&(x as u32).to_le_bytes());
@@ -121,22 +122,22 @@ impl RandomCtx {
     /// Seeds this generator from the platform entropy source (falling back to weak seeding).
     /// Returns `true` when platform entropy succeeded and `false` if it fell back to weak seeding.
     #[inline(never)]
-    pub(crate) fn init(&mut self) -> bool {
-        self.init_with_mode(false)
+    pub(crate) fn init<P: Pal>(&mut self) -> bool {
+        self.init_with_mode::<P>(false)
     }
 
     /// Seeds this generator using only weak non-blocking entropy.
     #[inline(never)]
-    pub(crate) fn init_weak(&mut self) {
-        let _ = self.init_with_mode(true);
+    pub(crate) fn init_weak<P: Pal>(&mut self) {
+        let _ = self.init_with_mode::<P>(true);
     }
 
     /// Upgrades a weak generator using platform entropy when available.
     /// Returns `true` if already strong or upgraded cleanly, and `false` on weak fallback.
     #[inline(never)]
-    pub(crate) fn reinit_if_weak(&mut self) -> bool {
+    pub(crate) fn reinit_if_weak<P: Pal>(&mut self) -> bool {
         if self.weak {
-            self.init_with_mode(false)
+            self.init_with_mode::<P>(false)
         } else {
             true
         }
@@ -202,8 +203,9 @@ pub(crate) fn shuffle(mut x: usize) -> usize {
 
 /// Generates a non-zero weak seed from code address and monotonic clock.
 #[inline(never)]
-fn os_random_weak() -> usize {
-    let mut x = (os_random_weak as *const () as usize) ^ (crate::pal::clock_now() as usize);
+fn os_random_weak<P: Pal>() -> usize {
+    let clock = P::Services::clock_now_ms().unwrap_or(0) as usize;
+    let mut x = (os_random_weak::<P> as *const () as usize) ^ clock;
     let max = ((x ^ (x >> 17)) & 0x0F) + 1;
     let mut i = 0usize;
     while i < max || x == 0 {
@@ -216,9 +218,12 @@ fn os_random_weak() -> usize {
 
 #[cfg(test)]
 mod tests {
+    use crate::pal::{Pal, Services as _};
+    type P = crate::pal::ActivePal;
+
     #[test]
     fn primitive_random_buffer_accepts_empty_slice_without_platform_access() {
         let mut empty = [];
-        assert!(crate::pal::random_buf(&mut empty));
+        assert!(<P as Pal>::Services::random_buf(&mut empty));
     }
 }

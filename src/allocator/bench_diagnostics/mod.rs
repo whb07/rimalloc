@@ -11,6 +11,7 @@ use crate::allocator::page::{
     bin_block_size,
 };
 use crate::allocator::stats;
+use crate::pal::Pal;
 
 mod ffi;
 mod fixture;
@@ -141,9 +142,9 @@ fn reset_counters() {
     }
 }
 
-fn page_occupancy() -> (usize, usize) {
-    thread_init();
-    let stats = stats::subproc_snapshot();
+fn page_occupancy<P: Pal>() -> (usize, usize) {
+    thread_init::<P>();
+    let stats = stats::subproc_snapshot::<P>();
     let mut used_bytes = 0usize;
     let mut capacity_bytes = 0usize;
     for bin in 0..BIN_HUGE {
@@ -357,14 +358,18 @@ pub(crate) mod test_support {
     }
 
     pub(super) fn enabled() -> bool {
-        ENABLED_THREAD.load(Ordering::Relaxed) == crate::pal::thread_id().get()
+        ENABLED_THREAD.load(Ordering::Relaxed)
+            == crate::allocator::init::thread_id::<crate::pal::ActivePal>().get()
     }
 
     pub(crate) fn lock() -> Guard {
         let lock = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ENABLED_THREAD.store(crate::pal::thread_id().get(), Ordering::Relaxed);
+        ENABLED_THREAD.store(
+            crate::allocator::init::thread_id::<crate::pal::ActivePal>().get(),
+            Ordering::Relaxed,
+        );
         Guard { _lock: lock }
     }
 }

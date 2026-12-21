@@ -15,7 +15,7 @@ use crate::allocator::config::{
     THREADID_ABANDONED_MAPPED,
 };
 use crate::allocator::heap::{HeapMeta, HeapPtr};
-use crate::allocator::init::heap_main;
+use crate::allocator::init::heap_main_ptr;
 use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::page::access::{HeldPage, PageRef};
@@ -546,7 +546,7 @@ impl SharedPage {
     /// stores none).
     #[inline]
     pub(crate) fn heap(&self) -> HeapPtr {
-        self.explicit_heap().unwrap_or_else(|| heap_main().ptr())
+        self.explicit_heap().unwrap_or_else(heap_main_ptr)
     }
 
     /// The block-area start as stored. Free-list decoding derives each link's

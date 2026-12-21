@@ -420,7 +420,8 @@ pub mod api {
 
     use super::{
         ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, CARVE, CONTEXT_EXIT_SLOT, HooksContext, HooksLockGuard,
-        REGION_LOCK, ThreadContextSource as _, address_base, address_span, config, has_os_alloc,
+        HostPal, REGION_LOCK, ThreadContextSource as _, address_base, address_span, config,
+        has_os_alloc,
     };
 
     pub use crate::pal::parts::{SingleThreaded, ThreadContext};
@@ -682,7 +683,7 @@ pub mod api {
     pub fn init() {
         // SAFETY: process initialization runs once and is safe to request
         // from any thread.
-        unsafe { crate::allocator::init::process_init() };
+        unsafe { crate::allocator::init::process_init::<HostPal>() };
     }
 
     /// Attempts a lock-free, non-blocking allocation strictly from the calling
@@ -709,7 +710,7 @@ pub mod api {
     #[must_use]
     pub unsafe fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
         // SAFETY: caller upholds exclusive access to the calling context.
-        unsafe { crate::allocator::alloc::try_alloc_local_fast(layout, false) }
+        unsafe { crate::allocator::alloc::try_alloc_local_fast::<HostPal>(layout, false) }
     }
 
     /// Zero-initialized variant of [`try_alloc_atomic`].
@@ -721,7 +722,7 @@ pub mod api {
     #[must_use]
     pub unsafe fn try_alloc_zeroed_atomic(layout: Layout) -> Option<NonNull<u8>> {
         // SAFETY: caller upholds exclusive access to the calling context.
-        unsafe { crate::allocator::alloc::try_alloc_local_fast(layout, true) }
+        unsafe { crate::allocator::alloc::try_alloc_local_fast::<HostPal>(layout, true) }
     }
 
     /// Attempts a lock-free, non-blocking free of `ptr` without taking any
@@ -744,7 +745,7 @@ pub mod api {
     #[must_use]
     pub unsafe fn try_free_atomic(ptr: NonNull<u8>) -> bool {
         // SAFETY: caller upholds liveness of `ptr` and context exclusivity.
-        unsafe { crate::allocator::free::try_free_atomic(ptr) }
+        unsafe { crate::allocator::free::try_free_atomic::<HostPal>(ptr) }
     }
 
     /// Donates `len` bytes at `start` to the allocator, forever.
@@ -792,7 +793,7 @@ pub mod api {
         // Refuse a region that is too small before anything is put in it.
         let reserve = if fixed_region {
             // SAFETY: `init` set up the platform's memory configuration.
-            crate::allocator::page_map::reserve_bound(end - begin)
+            crate::allocator::page_map::reserve_bound::<HostPal>(end - begin)
         } else {
             0
         };
@@ -810,15 +811,16 @@ pub mod api {
         let carve_scope = fixed_region.then(|| CARVE.enter(start, end, is_zero));
         // SAFETY: the process is initialized, the caller owns the range, and
         // the lock keeps other threads from creating the page map.
-        let mapped =
-            unsafe { crate::allocator::page_map::ensure_range(start.as_ptr(), end - begin) };
+        let mapped = unsafe {
+            crate::allocator::page_map::ensure_range::<HostPal>(start.as_ptr(), end - begin)
+        };
         let arena_begin = carve_scope.map_or(begin, super::CarveScope::finish);
 
         // One arena has a largest size, so a larger region becomes several. A
         // tail too small to be an arena is left unused.
         mapped
             && aligned_arena_begin(arena_begin).is_some_and(|mut arena_begin| {
-                let max_arena = crate::allocator::arena::max_slice_count()
+                let max_arena = crate::allocator::arena::max_slice_count::<HostPal>()
                     * crate::allocator::arena::ARENA_SLICE_SIZE;
                 loop {
                     let len = (arena_end - arena_begin).min(max_arena);
@@ -826,7 +828,7 @@ pub mod api {
                     // range, which the page map now covers. It is pinned: the
                     // allocator never decommits or returns it.
                     if !unsafe {
-                        crate::allocator::arena::manage_os_memory(
+                        crate::allocator::arena::manage_os_memory::<HostPal>(
                             start.as_ptr().with_addr(arena_begin),
                             len,
                             is_zero,
@@ -857,7 +859,7 @@ pub mod api {
             .cast::<crate::allocator::thread_heap::ThreadHeap>();
         if !theap.is_null() {
             // SAFETY: `theap` is the heap this thread armed, still live.
-            unsafe { crate::allocator::init::thread_done(theap) };
+            unsafe { crate::allocator::init::thread_done::<HostPal>(theap) };
         }
         ctx.clear();
     }

@@ -90,8 +90,8 @@ fn os_backed_pages_are_unmapped_when_freed() {
             Rimalloc.deallocate(block, over_aligned);
         }
 
-        let mut options = OptionOverrides::lock();
-        options.set_enabled(OptionId::DisallowArenaAlloc, true);
+        let mut options = OptionOverrides::lock::<crate::pal::ActivePal>();
+        options.set_enabled::<crate::pal::ActivePal>(OptionId::DisallowArenaAlloc, true);
         let blocks = fill(8, 2048);
         // SAFETY: each block is freed once.
         unsafe { check_and_free(&blocks, 2048, 0, 1) };

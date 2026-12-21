@@ -7,6 +7,7 @@ use crate::allocator::page::{AtomicPageThreadId, PageFlags, PageOwnerId, PageThr
 use crate::allocator::scalar::DirectBin;
 use crate::allocator::thread_heap::ThreadHeap;
 use crate::allocator::thread_heap::{ThreadHeapPtr, ThreadScope};
+use crate::pal::ActivePal as P;
 use core::cell::Cell;
 use core::{mem::MaybeUninit, ptr, ptr::NonNull};
 
@@ -69,7 +70,7 @@ fn active_available_and_pop_free_block_update_page_state() {
         let available = active
             .try_available()
             .expect("non-null free head is available");
-        let (allocated, active_again) = available.pop_free_block();
+        let (allocated, active_again) = available.pop_free_block::<P>();
         assert_eq!(allocated.as_ptr().as_ptr(), ptr::addr_of_mut!(block));
         assert_eq!(active_again.page().as_ptr(), raw);
         assert!((*raw).free.get().is_none());
@@ -102,14 +103,14 @@ fn owner_push_free_block_updates_free_list_zero_flag_and_used_count() {
         assert_eq!((*raw).used.get(), 0);
         assert_eq!((*raw).free.get(), NonNull::new(block_ptr.as_ptr()));
         assert!(!(*raw).free_is_zero.get());
-        assert!(crate::allocator::block::block_next(page_ptr, block_ptr).is_null());
+        assert!(crate::allocator::block::block_next::<P>(page_ptr, block_ptr).is_null());
     }
 }
 
 #[test]
 fn recycled_available_publication_updates_coupled_page_fields() {
     let flags = PageFlags::new(0).expect("zero page flags are valid");
-    let local_thread = crate::pal::thread_id();
+    let local_thread = crate::allocator::init::thread_id::<P>();
 
     let mut local_page = MaybeUninit::<Page>::zeroed();
     let mut local_block = Block::default();
@@ -167,7 +168,7 @@ fn recycled_available_publication_updates_coupled_page_fields() {
 #[test]
 fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
     let flags = PageFlags::new(0).expect("zero page flags are valid");
-    let local_thread = crate::pal::thread_id();
+    let local_thread = crate::allocator::init::thread_id::<P>();
     let local_id = PageThreadId::from_parts(PageOwnerId::Thread(local_thread), flags).raw();
     let unowned = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned);
 
@@ -245,7 +246,7 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
     let mut raw_page = MaybeUninit::<Page>::zeroed();
     let mut block = Block::default();
     let flags = PageFlags::new(0).expect("zero page flags are valid");
-    let local_thread = crate::pal::thread_id();
+    let local_thread = crate::allocator::init::thread_id::<P>();
     let local_id = PageThreadId::from_parts(PageOwnerId::Thread(local_thread), flags).raw();
     let unowned = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned);
 
@@ -282,7 +283,7 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
 #[test]
 fn all_free_preserves_page_identity() {
     let flags = PageFlags::new(0).expect("zero page flags are valid");
-    let current = crate::pal::thread_id();
+    let current = crate::allocator::init::thread_id::<P>();
     let owner = PageThreadId::from_parts(PageOwnerId::Thread(current), flags).raw();
     // SAFETY: the stack-local page is current-thread owned and initialized with the exact used
     // states needed to exercise the all-free refinement both ways.
@@ -325,7 +326,7 @@ fn abandon_and_reclaim_transitions_preserve_page_identity() {
 
 #[test]
 fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
-    let current = crate::pal::thread_id();
+    let current = crate::allocator::init::thread_id::<P>();
     let local = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::new(0).unwrap());
     let full = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::IN_FULL_QUEUE);
     let mut page = MaybeUninit::<Page>::zeroed();
@@ -368,7 +369,7 @@ fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
 
 #[test]
 fn local_active_classification_refines_all_free_without_duplicating_identity() {
-    let current = crate::pal::thread_id();
+    let current = crate::allocator::init::thread_id::<P>();
     let local = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::new(0).unwrap());
     let full = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::IN_FULL_QUEUE);
     let mut empty_page = MaybeUninit::<Page>::zeroed();

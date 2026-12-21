@@ -31,6 +31,7 @@ use crate::allocator::thread_heap::{
 };
 use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, TRACK_ENABLED, alloc_debug_assert};
+use crate::pal::Pal;
 
 pub(crate) mod aligned;
 mod guarded;
@@ -71,22 +72,22 @@ pub(crate) trait AllocResult: Sized {
     ///
     /// # Safety
     /// Same contract as `malloc_generic`.
-    unsafe fn malloc_generic(theap: ThreadHeapPtr, padded: usize, zero: bool) -> Self;
+    unsafe fn malloc_generic<P: Pal>(theap: ThreadHeapPtr, padded: usize, zero: bool) -> Self;
 
     /// [`theap_alloc`] returning `Self`.
     ///
     /// # Safety
     /// Same contract as `theap_alloc`.
-    unsafe fn theap_alloc(theap: ThreadHeapPtr, size: usize, zero: bool) -> Self;
+    unsafe fn theap_alloc<P: Pal>(theap: ThreadHeapPtr, size: usize, zero: bool) -> Self;
 
     /// [`crate::allocator::alloc::aligned::alloc_aligned_with_usable`] returning `Self`.
     ///
     /// # Safety
     /// Same contract as `alloc_aligned_with_usable`.
     #[inline(always)]
-    unsafe fn alloc_aligned(size: usize, alignment: usize, zero: bool) -> Self {
+    unsafe fn alloc_aligned<P: Pal>(size: usize, alignment: usize, zero: bool) -> Self {
         // SAFETY: forwarded from the caller.
-        Self::from_block(unsafe { aligned::alloc_aligned_with_usable(size, alignment, zero) })
+        Self::from_block(unsafe { aligned::alloc_aligned_with_usable::<P>(size, alignment, zero) })
     }
 }
 
@@ -102,15 +103,15 @@ impl AllocResult for Option<AllocatedBlock> {
     }
 
     #[inline(always)]
-    unsafe fn malloc_generic(theap: ThreadHeapPtr, padded: usize, zero: bool) -> Self {
+    unsafe fn malloc_generic<P: Pal>(theap: ThreadHeapPtr, padded: usize, zero: bool) -> Self {
         // SAFETY: forwarded from the caller.
-        unsafe { malloc_generic(Some(theap), padded, zero) }
+        unsafe { malloc_generic::<P>(Some(theap), padded, zero) }
     }
 
     #[inline(always)]
-    unsafe fn theap_alloc(theap: ThreadHeapPtr, size: usize, zero: bool) -> Self {
+    unsafe fn theap_alloc<P: Pal>(theap: ThreadHeapPtr, size: usize, zero: bool) -> Self {
         // SAFETY: forwarded from the caller.
-        unsafe { theap_alloc(theap, size, zero) }
+        unsafe { theap_alloc::<P>(theap, size, zero) }
     }
 }
 
@@ -126,21 +127,21 @@ impl AllocResult for *mut c_void {
     }
 
     #[inline(always)]
-    unsafe fn malloc_generic(theap: ThreadHeapPtr, padded: usize, zero: bool) -> Self {
+    unsafe fn malloc_generic<P: Pal>(theap: ThreadHeapPtr, padded: usize, zero: bool) -> Self {
         // SAFETY: forwarded from the caller.
-        unsafe { theap.malloc_generic_raw(padded, zero) }
+        unsafe { theap.malloc_generic_raw::<P>(padded, zero) }
     }
 
     #[inline(always)]
-    unsafe fn theap_alloc(theap: ThreadHeapPtr, size: usize, zero: bool) -> Self {
+    unsafe fn theap_alloc<P: Pal>(theap: ThreadHeapPtr, size: usize, zero: bool) -> Self {
         // SAFETY: forwarded from the caller.
-        unsafe { theap.alloc_raw(size, zero) }
+        unsafe { theap.alloc_raw::<P>(size, zero) }
     }
 
     #[inline(always)]
-    unsafe fn alloc_aligned(size: usize, alignment: usize, zero: bool) -> Self {
+    unsafe fn alloc_aligned<P: Pal>(size: usize, alignment: usize, zero: bool) -> Self {
         // SAFETY: forwarded from the caller.
-        unsafe { aligned::alloc_aligned_raw(size, alignment, zero) }
+        unsafe { aligned::alloc_aligned_raw::<P>(size, alignment, zero) }
     }
 }
 
@@ -155,7 +156,7 @@ impl ThreadHeapLocal<'_> {
     /// The popped block's full usable range and padding tail must be writable within
     /// the live page backing.
     #[inline]
-    pub(crate) unsafe fn alloc_from_page(
+    pub(crate) unsafe fn alloc_from_page<P: Pal>(
         self,
         available: AvailablePage<'_>,
         padded: PaddedSize,
@@ -171,7 +172,7 @@ impl ThreadHeapLocal<'_> {
             alloc_debug_assert!(ptr_is_aligned(held.slice_start(), DEFAULT_OS_PAGE_SIZE));
             alloc_debug_assert!(
                 // SAFETY: the page's block area is registered while the page lives.
-                unsafe { page_map::lookup(held.start().as_ptr()) == Some(page_ptr) }
+                unsafe { page_map::lookup::<P, _>(held.start().as_ptr()) == Some(page_ptr) }
             );
 
             // SAFETY: `available` witnesses a nonempty initialized free list whose
@@ -182,12 +183,12 @@ impl ThreadHeapLocal<'_> {
                     &&
                     // SAFETY: the nonnull free-list head belongs to this live page;
                     // this assertion-only lookup verifies the caller-provided witness.
-                    unsafe { page_map::lookup(block) == Some(page_ptr) }
+                    unsafe { page_map::lookup::<P, _>(block) == Some(page_ptr) }
             );
             block_size
         };
 
-        let (allocated, active) = available.pop_free_block();
+        let (allocated, active) = available.pop_free_block::<P>();
         let page = active.held();
         let block_ptr = allocated.into_ptr();
         let block = block_ptr.as_ptr();
@@ -201,7 +202,7 @@ impl ThreadHeapLocal<'_> {
                     ||
                     // SAFETY: any remaining free-list head belongs to the same live
                     // page; this assertion-only lookup verifies that invariant.
-                    unsafe { page_map::lookup(free) == Some(page_ptr) }
+                    unsafe { page_map::lookup::<P, _>(free) == Some(page_ptr) }
             );
             alloc_debug_assert!(
                 block_size < MAX_ALIGN_SIZE || ptr_is_aligned(block, MAX_ALIGN_SIZE)
@@ -249,7 +250,7 @@ impl ThreadHeapLocal<'_> {
                 if TRACK_ENABLED && PADDING_ENABLED && bsize > req_size {
                     tracking::mem_undefined(block.cast::<u8>().add(req_size), bsize - req_size);
                 }
-                let zeroed_ptr = crate::pal::memzero_fast(block.cast::<u8>(), bsize);
+                let zeroed_ptr = crate::pal::memzero_fast::<P>(block.cast::<u8>(), bsize);
                 if TRACK_ENABLED && PADDING_ENABLED && bsize > req_size {
                     tracking::mem_noaccess(zeroed_ptr.add(req_size), bsize - req_size);
                 }
@@ -307,7 +308,7 @@ impl ThreadHeapLocal<'_> {
 
 impl HeapToken<'_> {
     /// Allocates through the generic page path (or a guarded page).
-    fn alloc_generic(
+    fn alloc_generic<P: Pal>(
         &mut self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
@@ -315,7 +316,7 @@ impl HeapToken<'_> {
         let size = layout.requested().get();
         let zero = layout.zeroed().as_bool();
         alloc_debug_assert!(
-            self.tld().thread_id() == 0 || self.tld().thread_id() == current_thread_id()
+            self.tld().thread_id() == 0 || self.tld().thread_id() == current_thread_id::<P>()
         );
 
         if GUARDED_MODE
@@ -324,22 +325,22 @@ impl HeapToken<'_> {
             // live current-thread heap; `layout` supplies the validated effective size.
             && self.probe().should_guard(layout.effective())
         {
-            return self.alloc_guarded(size, zero);
+            return self.alloc_guarded::<P>(size, zero);
         }
 
-        let block = self.malloc_generic_request(layout, huge_alignment);
+        let block = self.malloc_generic_request::<P>(layout, huge_alignment);
         // SAFETY: generic allocation returns None or a live allocation covering the
         // requested size; the tracking backend remains valid and cannot
         // incompatibly reenter or unwind.
         if let Some(block) = block {
-            unsafe { tracking::malloc(block.as_ptr(), size, zero) };
+            unsafe { tracking::malloc::<P, _>(block.as_ptr(), size, zero) };
         }
         block
     }
 
     /// Allocates a checked request: small ones from the direct pages, the rest
     /// (and anything needing a huge alignment) through the generic path.
-    pub(super) fn alloc_request(
+    pub(super) fn alloc_request<P: Pal>(
         mut self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
@@ -348,9 +349,9 @@ impl HeapToken<'_> {
         let size = requested.get();
         if size <= SMALL_SIZE_MAX && huge_alignment.is_none() {
             // SAFETY: an initialized heap is a valid probe, and the request is small.
-            unsafe { self.probe().alloc_small(requested, layout.zeroed()) }
+            unsafe { self.probe().alloc_small::<P, _>(requested, layout.zeroed()) }
         } else {
-            self.alloc_generic(layout, huge_alignment)
+            self.alloc_generic::<P>(layout, huge_alignment)
         }
     }
 }
@@ -366,8 +367,8 @@ impl SharedPage {
 
 #[cold]
 #[inline(never)]
-fn report_alloc_overflow(size: usize) {
-    error_message(
+fn report_alloc_overflow<P: Pal>(size: usize) {
+    error_message::<P>(
         DiagnosticError::Overflow,
         format_args!("allocation request is too large ({size} bytes)\n"),
     );
@@ -380,15 +381,18 @@ fn report_alloc_overflow(size: usize) {
 ))]
 #[cold]
 #[inline(never)]
-pub(crate) fn report_calloc_mul_overflow(count: usize, size: usize) {
-    error_message(
+pub(crate) fn report_calloc_mul_overflow<P: Pal>(count: usize, size: usize) {
+    error_message::<P>(
         DiagnosticError::Overflow,
         format_args!("allocation request is too large ({count} * {size} bytes)\n"),
     );
 }
 
 /// The layout request for `size` bytes, or `None` after reporting a size that cannot be allocated.
-pub(super) fn malloc_layout_or_report(size: usize, zeroed: Zeroed) -> Option<LayoutRequest> {
+pub(super) fn malloc_layout_or_report<P: Pal>(
+    size: usize,
+    zeroed: Zeroed,
+) -> Option<LayoutRequest> {
     let layout = match zeroed {
         Zeroed::No => LayoutRequest::malloc(size),
         Zeroed::Yes => LayoutRequest::zalloc(size),
@@ -396,7 +400,7 @@ pub(super) fn malloc_layout_or_report(size: usize, zeroed: Zeroed) -> Option<Lay
     match layout {
         Ok(layout) => Some(layout),
         Err(_) => {
-            report_alloc_overflow(size);
+            report_alloc_overflow::<P>(size);
             None
         }
     }
@@ -420,14 +424,14 @@ impl ThreadHeapProbe<'_> {
     /// synchronous invocation, must not incompatibly reenter this heap's local
     /// allocation state, and must not unwind.
     #[inline(always)]
-    unsafe fn alloc_small<R: AllocResult>(self, size: RequestedSize, zeroed: Zeroed) -> R {
+    unsafe fn alloc_small<P: Pal, R: AllocResult>(self, size: RequestedSize, zeroed: Zeroed) -> R {
         let mut size = size.get();
         alloc_debug_assert!(size <= SMALL_SIZE_MAX);
         if cfg!(debug_assertions) {
             // SAFETY: the caller keeps the current-thread heap and its TLD live and
             // stable; preserve the original thread-id check.
             unsafe {
-                let tid = current_thread_id();
+                let tid = current_thread_id::<P>();
                 let owner_tid = self.tld_local().as_ref().thread_id();
                 alloc_debug_assert!(owner_tid == 0 || owner_tid == tid);
             }
@@ -451,7 +455,7 @@ impl ThreadHeapProbe<'_> {
             // SAFETY: forwarded from this function's contract: the current thread's heap, with
             // no token or page proof of it live.
             let mut token = unsafe { HeapToken::new(local) };
-            return R::from_block(token.alloc_guarded(size, zero));
+            return R::from_block(token.alloc_guarded::<P>(size, zero));
         }
 
         // Compute the padded size once via the typed `PaddedSize` boundary so both
@@ -479,7 +483,7 @@ impl ThreadHeapProbe<'_> {
             // SAFETY: `available` came from this heap's direct cache for `padded`;
             // its page/free-list metadata remains valid through this terminal fast allocation.
             R::from_block(Some(unsafe {
-                local.alloc_from_page(available, padded, zeroed)
+                local.alloc_from_page::<P>(available, padded, zeroed)
             }))
         } else {
             // SAFETY: `padded` was derived from the normalized logical request and
@@ -487,12 +491,12 @@ impl ThreadHeapProbe<'_> {
             // zeroing policy and no huge alignment. The caller keeps the heap (or
             // sentinel), its queues, backing state, stats, and synchronous allocator
             // callbacks valid and locally exclusive.
-            unsafe { R::malloc_generic(self.ptr(), padded.get(), zero) }
+            unsafe { R::malloc_generic::<P>(self.ptr(), padded.get(), zero) }
         };
         // SAFETY: either allocation arm returns null or a live allocation covering
         // the original request; the tracking backend remains valid and cannot
         // incompatibly reenter or unwind.
-        unsafe { tracking::malloc(block.as_c_void(), requested_size, zero) };
+        unsafe { tracking::malloc::<P, _>(block.as_c_void(), requested_size, zero) };
         block
     }
 }
@@ -505,7 +509,7 @@ impl ThreadHeapPtr {
     /// # Safety
     /// Same contract as `theap_alloc`.
     #[inline(always)]
-    unsafe fn alloc_fast<R: AllocResult>(self, size: usize, zero: bool) -> R {
+    unsafe fn alloc_fast<P: Pal, R: AllocResult>(self, size: usize, zero: bool) -> R {
         let scope = ThreadScope::new();
         if size <= SMALL_SIZE_MAX {
             // The only uninitialized heap allowed here is `THEAP_EMPTY`, which the
@@ -519,7 +523,7 @@ impl ThreadHeapPtr {
             // sentinel, which a probe accepts; the request is bounded.
             return unsafe {
                 ThreadHeapProbe::new_unchecked(&scope, self)
-                    .alloc_small(RequestedSize::new(size), Zeroed::from_bool(zero))
+                    .alloc_small::<P, R>(RequestedSize::new(size), Zeroed::from_bool(zero))
             };
         }
         // Above the small sizes, go straight to the generic path, as C's `mi_malloc`
@@ -529,10 +533,10 @@ impl ThreadHeapPtr {
         if !PADDING_ENABLED && !GUARDED_MODE && !TRACK_ENABLED {
             // SAFETY: forwarded from this function's contract; with no padding the
             // padded size is the requested one.
-            return unsafe { R::malloc_generic(self, size, zero) };
+            return unsafe { R::malloc_generic::<P>(self, size, zero) };
         }
         // SAFETY: forwarded from this function's contract.
-        unsafe { R::theap_alloc(self, size, zero) }
+        unsafe { R::theap_alloc::<P>(self, size, zero) }
     }
 
     /// # Safety
@@ -549,22 +553,22 @@ impl ThreadHeapPtr {
     /// and must not unwind. When a request is small (`size <= SMALL_SIZE_MAX`),
     /// `huge_alignment` must be `None`.
     #[inline(always)]
-    pub(crate) unsafe fn alloc_ex(
+    pub(crate) unsafe fn alloc_ex<P: Pal>(
         self,
         size: usize,
         zero: bool,
         huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
         let scope = ThreadScope::new();
-        let layout = malloc_layout_or_report(size, Zeroed::from_bool(zero))?;
+        let layout = malloc_layout_or_report::<P>(size, Zeroed::from_bool(zero))?;
         // SAFETY: the caller limits `self` to resolver-accepted states, keeps its
         // metadata readable through its probe, and permits current-thread
         // initialization and default-heap lookup.
-        let theap = unsafe { resolve_theap_or_default(Some(self)) }?;
+        let theap = unsafe { resolve_theap_or_default::<P>(Some(self)) }?;
         // SAFETY: resolution returns the current thread's initialized heap, and the
         // caller holds no token or page proof of it.
         let token = unsafe { HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, theap)) };
-        token.alloc_request(layout, huge_alignment)
+        token.alloc_request::<P>(layout, huge_alignment)
     }
 
     /// [`theap_alloc`] for entry points that return a bare pointer; see
@@ -573,9 +577,9 @@ impl ThreadHeapPtr {
     /// # Safety
     /// Same contract as `theap_alloc`.
     #[inline(never)]
-    pub(crate) unsafe fn alloc_raw(self, size: usize, zero: bool) -> *mut c_void {
+    pub(crate) unsafe fn alloc_raw<P: Pal>(self, size: usize, zero: bool) -> *mut c_void {
         // SAFETY: forwarded from this function's contract.
-        unsafe { self.alloc_ex(size, zero, None) }
+        unsafe { self.alloc_ex::<P>(size, zero, None) }
             .map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
     }
 }
@@ -594,7 +598,7 @@ impl ThreadHeapPtr {
 /// (no concurrent re-entry onto the same thread context). Returned pointers
 /// must be freed through this allocator.
 #[inline]
-pub(crate) unsafe fn try_alloc_local_fast(
+pub(crate) unsafe fn try_alloc_local_fast<P: Pal>(
     layout: core::alloc::Layout,
     zero: bool,
 ) -> Option<core::ptr::NonNull<u8>> {
@@ -612,7 +616,7 @@ pub(crate) unsafe fn try_alloc_local_fast(
     // Uninitialized/empty/wrong sentinels point every `pages_free_direct` slot
     // at `PAGE_EMPTY` (`free == null`), so `ThreadHeapProbe::available_small_page`
     // returns `None` without any atomic Acquire load.
-    let theap_ptr = unsafe { default_theap() };
+    let theap_ptr = unsafe { default_theap::<P>() };
     // SAFETY: `0 < effective <= SMALL_SIZE_MAX`, so adding padding is non-zero and cannot overflow.
     let padded_lookup = unsafe { RequestedSize::new(effective).padded_unchecked() };
     // SAFETY: `theap_ptr` is either an initialized local thread heap or a static
@@ -634,9 +638,9 @@ pub(crate) unsafe fn try_alloc_local_fast(
     // SAFETY: `available` witnesses a non-empty local free list with block size
     // `>= padded_lookup >= padded_req`, and the head block satisfies `align`.
     let block =
-        unsafe { local_theap.alloc_from_page(available, padded_req, Zeroed::from_bool(zero)) };
+        unsafe { local_theap.alloc_from_page::<P>(available, padded_req, Zeroed::from_bool(zero)) };
     // SAFETY: `block` is the live allocation just popped from the local free list.
-    unsafe { tracking::malloc(block.as_c_void(), size, zero) };
+    unsafe { tracking::malloc::<P, _>(block.as_c_void(), size, zero) };
     Some(block.ptr)
 }
 
@@ -656,25 +660,25 @@ pub(crate) unsafe fn try_alloc_local_fast(
 /// synchronously must remain valid, must not incompatibly reenter local heap
 /// state, and must not unwind.
 #[inline(never)]
-pub(crate) unsafe fn theap_alloc(
+pub(crate) unsafe fn theap_alloc<P: Pal>(
     theap: ThreadHeapPtr,
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
-    unsafe { theap.alloc_ex(size, zero, None) }
+    unsafe { theap.alloc_ex::<P>(size, zero, None) }
 }
 
 #[cfg(any(test, rimalloc_export_msvc_aliases))]
-pub(crate) fn calloc_layout_or_report(count: usize, size: usize) -> Option<LayoutRequest> {
+pub(crate) fn calloc_layout_or_report<P: Pal>(count: usize, size: usize) -> Option<LayoutRequest> {
     let total = if count == 1 {
         size
     } else if let Some(total) = count.checked_mul(size) {
         total
     } else {
-        report_calloc_mul_overflow(count, size);
+        report_calloc_mul_overflow::<P>(count, size);
         return None;
     };
-    malloc_layout_or_report(total, Zeroed::Yes)
+    malloc_layout_or_report::<P>(total, Zeroed::Yes)
 }
 
 /// Allocate `size` bytes from the current thread's default heap.
@@ -687,8 +691,8 @@ pub(crate) fn calloc_layout_or_report(count: usize, size: usize) -> Option<Layou
     rimalloc_osx_interpose
 ))]
 #[inline]
-pub fn malloc(size: usize) -> *mut c_void {
-    unsafe { default_theap().alloc_fast(size, false) }
+pub fn malloc<P: Pal>(size: usize) -> *mut c_void {
+    unsafe { default_theap::<P>().alloc_fast::<P, _>(size, false) }
 }
 
 /// Allocate and zero `size` bytes from the current thread's default heap.
@@ -701,8 +705,8 @@ pub fn malloc(size: usize) -> *mut c_void {
     rimalloc_osx_interpose
 ))]
 #[inline]
-pub fn zalloc(size: usize) -> *mut c_void {
-    unsafe { default_theap().alloc_fast(size, true) }
+pub fn zalloc<P: Pal>(size: usize) -> *mut c_void {
+    unsafe { default_theap::<P>().alloc_fast::<P, _>(size, true) }
 }
 
 /// Allocate and zero the checked product of `count * size` bytes from the
@@ -710,11 +714,11 @@ pub fn zalloc(size: usize) -> *mut c_void {
 ///
 /// A nonnull result is allocator-owned and may be released with `free`.
 #[cfg(test)]
-pub(crate) fn calloc(count: usize, size: usize) -> *mut c_void {
-    let Some(layout) = calloc_layout_or_report(count, size) else {
+pub(crate) fn calloc<P: Pal>(count: usize, size: usize) -> *mut c_void {
+    let Some(layout) = calloc_layout_or_report::<P>(count, size) else {
         return ptr::null_mut();
     };
-    unsafe { default_theap().alloc_fast(layout.requested().get(), true) }
+    unsafe { default_theap::<P>().alloc_fast::<P, _>(layout.requested().get(), true) }
 }
 
 /// Internal default-heap fast-path allocation. With `R = Option<AllocatedBlock>`
@@ -724,8 +728,8 @@ pub(crate) fn calloc(count: usize, size: usize) -> *mut c_void {
 /// # Safety
 /// Caller must release any returned pointer through this allocator.
 #[inline]
-pub(crate) unsafe fn alloc_with_usable<R: AllocResult>(size: usize, zero: bool) -> R {
-    unsafe { default_theap().alloc_fast(size, zero) }
+pub(crate) unsafe fn alloc_with_usable<P: Pal, R: AllocResult>(size: usize, zero: bool) -> R {
+    unsafe { default_theap::<P>().alloc_fast::<P, R>(size, zero) }
 }
 
 impl HeapRef<'_> {
@@ -736,14 +740,14 @@ impl HeapRef<'_> {
     /// No token or page proof of this heap's thread heap may be live on the
     /// calling thread.
     #[inline]
-    pub(crate) unsafe fn alloc_with_usable(
+    pub(crate) unsafe fn alloc_with_usable<P: Pal>(
         self,
         size: usize,
         zero: bool,
     ) -> Option<AllocatedBlock> {
-        let theap = self.theap()?;
+        let theap = self.theap::<P>()?;
         // SAFETY: the lookup returns the calling thread's live thread heap; the
         // rest is the caller's contract.
-        unsafe { theap.alloc_fast(size, zero) }
+        unsafe { theap.alloc_fast::<P, _>(size, zero) }
     }
 }

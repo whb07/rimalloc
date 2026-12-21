@@ -2,6 +2,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
 
 use super::{AllocError, Config, Heap, Rimalloc, Stats};
+use crate::pal::{ActivePal as P, Memory as _, Pal};
 
 #[test]
 fn rimalloc_allocate_grow_shrink_and_zeroed() {
@@ -85,7 +86,7 @@ fn isolated_heap_bulk_destroy() {
 
 #[test]
 fn stats_and_config_smoke() {
-    let _options = crate::allocator::options::OptionOverrides::lock();
+    let _options = crate::allocator::options::OptionOverrides::lock::<P>();
     let probe_layout = Layout::from_size_align(32, 8).unwrap();
     let probe = Rimalloc.allocate(probe_layout).unwrap();
     let stats = Stats::capture();
@@ -154,12 +155,12 @@ fn stats_capture_does_not_initialize_fresh_thread() {
         // allocate through rimalloc before the closure runs; explicitly
         // tear down the thread's allocator state so we always test the
         // uninitialized -> `Stats::capture()` -> still uninitialized path.
-        unsafe { crate::allocator::init::thread_done(core::ptr::null_mut()) };
-        assert!(!unsafe { crate::allocator::init::thread_is_initialized() });
+        unsafe { crate::allocator::init::thread_done::<P>(core::ptr::null_mut()) };
+        assert!(!unsafe { crate::allocator::init::thread_is_initialized::<P>() });
         let stats = Stats::capture();
         assert!(stats.peak_reserved_bytes >= stats.reserved_bytes);
         assert!(stats.peak_committed_bytes >= stats.committed_bytes);
-        assert!(!unsafe { crate::allocator::init::thread_is_initialized() });
+        assert!(!unsafe { crate::allocator::init::thread_is_initialized::<P>() });
     })
     .join()
     .unwrap();
@@ -167,7 +168,7 @@ fn stats_capture_does_not_initialize_fresh_thread() {
 
 #[test]
 fn config_setters_and_reserve_os_memory_bounds() {
-    let _options = crate::allocator::options::OptionOverrides::lock();
+    let _options = crate::allocator::options::OptionOverrides::lock::<P>();
     // Reserve rejects zero and overflow without panicking.
     assert_eq!(Config::reserve_os_memory(0, false, false), Err(AllocError));
     assert_eq!(
@@ -190,12 +191,12 @@ fn config_setters_and_reserve_os_memory_bounds() {
 
     let prev_eager = Config::eager_commit();
     Config::set_eager_commit(!prev_eager);
-    if crate::allocator::os::can_decommit() && crate::pal::HAS_VIRTUAL_RESERVE {
+    if crate::allocator::os::can_decommit::<P>() && <P as Pal>::Memory::HAS_VIRTUAL_RESERVE {
         assert_eq!(Config::eager_commit(), !prev_eager);
     } else {
         assert!(Config::eager_commit());
         assert_eq!(
-            crate::allocator::options::arena_eager_commit().is_enabled(|| false),
+            crate::allocator::options::arena_eager_commit::<P>().is_enabled(|| false),
             !prev_eager
         );
     }
@@ -534,7 +535,7 @@ fn usable_size_dangling_zst_returns_zero_safely() {
     for align in [1usize, 8, 16, 4096] {
         let dangling = super::dangling_for(Layout::from_size_align(0, align).unwrap());
         assert_eq!(
-            unsafe { crate::allocator::free::usable_size(dangling.as_ptr().cast()) },
+            unsafe { crate::allocator::free::usable_size::<P>(dangling.as_ptr().cast()) },
             0
         );
     }
@@ -582,7 +583,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
 
     // 2. Direct over-aligned OS alloc + free (`align > 64 KiB` slice size)
     // and offset-aligned OS alloc + free must leave zero committed drift.
-    if crate::pal::os_alloc_available() {
+    if <P as Pal>::Memory::os_alloc_available_runtime() {
         let over_os = Layout::from_size_align(512 * 1024, 256 * 1024).unwrap();
         // Warm any immortal page-map submap and purge the initial small
         // warmup page before capturing the steady-state baseline.
@@ -598,7 +599,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
             unsafe { Rimalloc.deallocate(block.cast(), over_os) };
         }
         unsafe {
-            let alloc = crate::allocator::os::alloc_aligned_at_offset(
+            let alloc = crate::allocator::os::alloc_aligned_at_offset::<P>(
                 256 * 1024,
                 128 * 1024,
                 64 * 1024,
@@ -607,7 +608,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
                 crate::allocator::scalar::NumaNode::Any,
             )
             .expect("offset OS allocation should succeed");
-            crate::allocator::os::free(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
+            crate::allocator::os::free::<P>(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
         }
         Rimalloc.collect(true);
         // A fresh OS mapping in a 512 MiB region the page map has not covered
@@ -633,8 +634,12 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
     // The block's range mixes a slice purged above with slices never used
     // before, which are counted on first use.
     #[cfg(not(rimalloc_pal = "hooks"))]
-    if crate::allocator::os::can_decommit() {
-        let purged_bytes = || crate::allocator::stats::subproc_snapshot().purged.total;
+    if crate::allocator::os::can_decommit::<P>() {
+        let purged_bytes = || {
+            crate::allocator::stats::subproc_snapshot::<P>()
+                .purged
+                .total
+        };
         Rimalloc.collect(true);
         let idle = Stats::capture().committed_bytes;
         let page_map_idle = crate::allocator::page_map::committed_bytes();
@@ -674,7 +679,8 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         // Lowering a long positive delay to a short positive delay tightens
         // already-scheduled arena deadlines so `collect(false)` drains once
         // the shorter delay elapses.
-        if crate::pal::clock_now_ms().is_some() {
+        use crate::pal::Services as _;
+        if <P as Pal>::Services::clock_now_ms().is_some() {
             Config::set_purge_delay_ms(60_000);
             let block2 = Rimalloc.allocate(big).unwrap();
             unsafe {
@@ -689,8 +695,8 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
                 "60s purge delay must not drain immediately"
             );
             Config::set_purge_delay_ms(1);
-            let tightened_at = crate::pal::clock_now_ms().unwrap();
-            while crate::pal::clock_now_ms().is_some_and(|now| now <= tightened_at + 2) {
+            let tightened_at = <P as Pal>::Services::clock_now_ms().unwrap();
+            while <P as Pal>::Services::clock_now_ms().is_some_and(|now| now <= tightened_at + 2) {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             Rimalloc.collect(false);

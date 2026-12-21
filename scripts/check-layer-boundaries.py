@@ -18,6 +18,7 @@ ALLOWED_SAFE_BACKENDS = {
     "allocator::options",
     "allocator::stats",
     "allocator::thread_heap",
+    "pal",
 }
 
 OWNING_BACKEND_ROOTS = {"allocator", "internal", "pal", "raw"}
@@ -303,9 +304,33 @@ def check_platform_seam(src_files: list[tuple[str, str]]) -> None:
 # Tests change process-global options through `OptionOverrides`, which serializes
 # them and restores the options; a bare setter races with every other test.
 BARE_OPTION_SETTER = re.compile(
-    r"\bOptionId::[A-Za-z0-9_]+\s*\.\s*(?:set|set_enabled|enable|disable)\s*\("
+    r"\bOptionId::[A-Za-z0-9_]+\s*\.\s*(?:set|set_enabled|enable|disable)\s*(?:::<[^>]+>)?\s*\("
 )
 OPTIONS_MODULE = "src/allocator/options"
+
+# Core allocator / internal production code must remain generic over `P: Pal`
+# and never bind a concrete platform (`HostPal`, `ActivePal`, `backend::`).
+# `bench_diagnostics/ffi.rs` is the sole temporary C-FFI exception until Phase 4
+# splits `rimalloc-core` from the hosted crate.
+CORE_PAL_CONCRETE = re.compile(r"\b(?:HostPal|ActivePal)\b|\bbackend::")
+CORE_PAL_EXEMPT = {"src/allocator/bench_diagnostics/ffi.rs"}
+
+
+def check_core_pal_genericity(src_files: list[tuple[str, str]]) -> None:
+    offenders = []
+    for rel, prod_text in src_files:
+        if not rel.startswith(("src/allocator/", "src/internal/")) or rel in CORE_PAL_EXEMPT:
+            continue
+        code = strip_strings_and_comments(prod_text)
+        hits = sorted(set(CORE_PAL_CONCRETE.findall(code)))
+        if hits:
+            offenders.append(f"{rel}: {', '.join(hits)}")
+    require(
+        not offenders,
+        "core production code must stay generic over `P: Pal` (no HostPal/ActivePal/backend::):\n  "
+        + "\n  ".join(offenders),
+    )
+    print("ok: core production code is fully generic over `P: Pal`")
 
 
 def bare_option_setters_in_tests(rel: str, text: str) -> int:
@@ -376,6 +401,7 @@ def main() -> int:
         "ok: safe facade imports only the supported backend API roots"
     )
     check_platform_seam(src_files)
+    check_core_pal_genericity(src_files)
     check_dead_code_suppressions([*src_files, *capi_files])
     check_test_option_setters()
     return 0

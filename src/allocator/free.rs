@@ -25,7 +25,7 @@ use crate::allocator::config::{
     DEBUG_FREED_BYTE, ENCODE_FREELIST, INTPTR_SIZE, LARGE_MAX_OBJ_SIZE, MIB, PADDING_ENABLED,
     STATS_ENABLED,
 };
-use crate::allocator::init::default_theap;
+use crate::allocator::init::{default_theap, thread_id};
 use crate::allocator::layout::AllocatedBlock;
 use crate::allocator::options::{self, error_message};
 use crate::allocator::os;
@@ -40,7 +40,7 @@ use crate::allocator::ptr::UserPtr;
 use crate::allocator::scalar::{DiagnosticError, UsableSize};
 use crate::allocator::tracking;
 use crate::internal::{DEBUG_MODE, GUARDED_MODE, SECURE_MODE, TRACK_ENABLED, alloc_debug_assert};
-use crate::pal;
+use crate::pal::{self, Memory as _, Pal};
 
 use padding::DecodedPadding;
 
@@ -59,21 +59,21 @@ pub(super) const fn block_offset(diff: usize, block_size: usize) -> usize {
 impl HeldPage<'_> {
     /// Whether `elem` is on the list that starts at `list`, which must be the
     /// head of one of this page's own lists.
-    fn free_list_contains(self, list: Option<BlockPtr>, elem: BlockPtr) -> bool {
+    fn free_list_contains<P: Pal>(self, list: Option<BlockPtr>, elem: BlockPtr) -> bool {
         // SAFETY: the holder alone relinks the page's available and local
         // lists, and a remote list only grows at its head: links already
         // published are not rewritten. `elem` is only compared.
-        unsafe { EncodedBlockIter::new(self.ptr(), list) }.any(|block| block == elem)
+        unsafe { EncodedBlockIter::<P>::new(self.ptr(), list) }.any(|block| block == elem)
     }
 
     /// Whether `block` is on one of this page's free lists, with a report if so.
-    fn scan_lists_for_double_free(self, block: BlockPtr) -> bool {
-        if self.free_list_contains(self.free().head(), block)
-            || self.free_list_contains(self.local_free().head(), block)
-            || self.free_list_contains(self.thread_free_head(), block)
+    fn scan_lists_for_double_free<P: Pal>(self, block: BlockPtr) -> bool {
+        if self.free_list_contains::<P>(self.free().head(), block)
+            || self.free_list_contains::<P>(self.local_free().head(), block)
+            || self.free_list_contains::<P>(self.thread_free_head(), block)
         {
             let block_size = self.block_size().get();
-            error_message(
+            error_message::<P>(
                 DiagnosticError::Recoverable,
                 format_args!(
                     "double free detected of block {:p} with size {block_size}\n",
@@ -87,7 +87,7 @@ impl HeldPage<'_> {
 
     /// Whether `block` appears on one of this page's free lists, without
     /// emitting diagnostic output (for lock-free `try_free_atomic`).
-    fn is_probable_double_free(self, block: LiveBlock<'_>) -> bool {
+    fn is_probable_double_free<P: Pal>(self, block: LiveBlock<'_>) -> bool {
         if !ENCODE_FREELIST || (!SECURE_MODE && !DEBUG_MODE) {
             return false;
         }
@@ -102,15 +102,15 @@ impl HeldPage<'_> {
                 return false;
             }
         }
-        self.free_list_contains(self.free().head(), block)
-            || self.free_list_contains(self.local_free().head(), block)
-            || self.free_list_contains(self.thread_free_head(), block)
+        self.free_list_contains::<P>(self.free().head(), block)
+            || self.free_list_contains::<P>(self.local_free().head(), block)
+            || self.free_list_contains::<P>(self.thread_free_head(), block)
     }
 
     /// Whether `block`, which its owner says it is freeing, is in fact already
     /// free. Checked only when free lists are encoded: a block whose first word
     /// decodes to a pointer into this page is looked up in the page's lists.
-    fn check_double_free(self, block: LiveBlock<'_>) -> bool {
+    fn check_double_free<P: Pal>(self, block: LiveBlock<'_>) -> bool {
         if !ENCODE_FREELIST || (!SECURE_MODE && !DEBUG_MODE) {
             return false;
         }
@@ -126,7 +126,7 @@ impl HeldPage<'_> {
                 return false;
             }
         }
-        self.scan_lists_for_double_free(block)
+        self.scan_lists_for_double_free::<P>(block)
     }
 }
 
@@ -148,11 +148,11 @@ impl LivePtr<'_> {
 impl LiveBlock<'_> {
     /// The usable size of the allocation, excluding its padding or its
     /// trailing guard page as applicable.
-    pub(crate) fn usable_size(self) -> UsableSize {
+    pub(crate) fn usable_size<P: Pal>(self) -> UsableSize {
         let page = self.page();
         if self.is_guarded() {
             let bsize = page.block_size().get();
-            let os_page_size = os::page_size();
+            let os_page_size = os::page_size::<P>();
             return UsableSize::new(bsize.saturating_sub(os_page_size));
         }
         if !PADDING_ENABLED {
@@ -172,20 +172,20 @@ impl LiveBlock<'_> {
     /// Run padding validation, free-stat accounting, and sanitizer tracking on
     /// a block that is being freed.
     #[inline(always)]
-    fn account_and_track_free(self) {
+    fn account_and_track_free<P: Pal>(self) {
         if !self.is_guarded() {
-            self.check_padding();
+            self.check_padding::<P>();
         }
-        self.account_and_track_free_unchecked_padding();
+        self.account_and_track_free_unchecked_padding::<P>();
     }
 
     /// Run free-stat accounting and sanitizer tracking on a block whose
     /// padding has already been checked (or is guarded).
     #[inline(always)]
-    fn account_and_track_free_unchecked_padding(self) {
-        self.page().record_free_stat();
+    fn account_and_track_free_unchecked_padding<P: Pal>(self) {
+        self.page().record_free_stat::<P>();
         if TRACK_ENABLED {
-            let usable = self.usable_size().get();
+            let usable = self.usable_size::<P>().get();
             let poison_size = self.page().block_size().get();
             // SAFETY: the block's own bytes, which its owner is giving back.
             unsafe {
@@ -196,7 +196,10 @@ impl LiveBlock<'_> {
     }
 }
 
-fn record_free_stat_sizes(bsize: UsableSize, page_block_size: crate::allocator::scalar::BlockSize) {
+fn record_free_stat_sizes<P: Pal>(
+    bsize: UsableSize,
+    page_block_size: crate::allocator::scalar::BlockSize,
+) {
     if !STATS_ENABLED {
         return;
     }
@@ -204,7 +207,7 @@ fn record_free_stat_sizes(bsize: UsableSize, page_block_size: crate::allocator::
     // SAFETY: the slot holds the calling thread's default thread heap or
     // the empty sentinel, both readable; an initialized one is this
     // thread's, and only this thread touches its statistics.
-    let theap = unsafe { default_theap() };
+    let theap = unsafe { default_theap::<P>() };
     if !unsafe { theap.as_ref().is_initialized() } {
         return;
     }
@@ -223,11 +226,11 @@ fn record_free_stat_sizes(bsize: UsableSize, page_block_size: crate::allocator::
 impl PageRef<'_> {
     /// Take one freed block of this page out of the calling thread's
     /// statistics.
-    fn record_free_stat(self) {
+    fn record_free_stat<P: Pal>(self) {
         if !STATS_ENABLED {
             return;
         }
-        record_free_stat_sizes(self.usable_block_size(), self.block_size());
+        record_free_stat_sizes::<P>(self.usable_block_size(), self.block_size());
     }
 }
 
@@ -254,14 +257,14 @@ impl<'h> LocalPage<'h> {
     /// `route_free` without spilling callee-saved registers.
     #[cold]
     #[inline(never)]
-    fn free_block_empty(self) {
+    fn free_block_empty<P: Pal>(self) {
         match self.classify() {
             LocalClass::Full(full_page) => {
                 let Ok(all_free) = full_page.try_mark_all_free() else {
                     alloc_debug_assert!(false);
                     return;
                 };
-                let _ = all_free.free_from_full();
+                let _ = all_free.free_from_full::<P>();
             }
             LocalClass::Active(active) => {
                 if active.held().retire_expire().is_some() {
@@ -271,7 +274,7 @@ impl<'h> LocalPage<'h> {
                     alloc_debug_assert!(false);
                     return;
                 };
-                all_free.retire();
+                all_free.retire::<P>();
             }
         }
     }
@@ -282,7 +285,7 @@ impl<'h> LocalPage<'h> {
     /// `block_wrapper` must be a currently allocated block of this page that
     /// nothing else frees or reallocates.
     #[inline(always)]
-    unsafe fn free_block(self, block_wrapper: BlockForFree, mode: LocalFreeMode) {
+    unsafe fn free_block<P: Pal>(self, block_wrapper: BlockForFree, mode: LocalFreeMode) {
         let page_ptr = self.held();
         let block_ptr = block_wrapper.block();
         let block = block_ptr.as_ptr();
@@ -291,15 +294,15 @@ impl<'h> LocalPage<'h> {
 
         // SAFETY: the caller's contract.
         let live = unsafe { LiveBlock::new_unchecked(page_ptr.live(), block_ptr, was_guarded) };
-        if page_ptr.check_double_free(live) {
+        if page_ptr.check_double_free::<P>(live) {
             return;
         }
-        live.account_and_track_free();
+        live.account_and_track_free::<P>();
         if !TRACK_ENABLED && DEBUG_MODE && !was_guarded {
             let block_size = page_ptr.block_size().get();
             // SAFETY: the block's own bytes, which its owner is giving back.
             unsafe {
-                pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, block_size);
+                pal::memset_fast::<P>(block.cast::<u8>(), DEBUG_FREED_BYTE, block_size);
             }
         }
 
@@ -307,7 +310,7 @@ impl<'h> LocalPage<'h> {
         // the page's free list.
         let (used, local_page) = unsafe { self.push_free_block(block_wrapper.into_free_block()) };
         if used.get() == 0 {
-            local_page.free_block_empty();
+            local_page.free_block_empty::<P>();
         } else if check_full && let LocalClass::Full(full_page) = local_page.classify() {
             let _ = full_page.move_from_full_queue();
         }
@@ -329,7 +332,7 @@ impl ForeignPage {
     // save registers on every free, the local ones too.
     #[cfg_attr(not(rimalloc_atomic_calls), inline)]
     #[cfg_attr(rimalloc_atomic_calls, inline(never))]
-    pub(crate) unsafe fn free_block(self, block_wrapper: BlockForFree) {
+    pub(crate) unsafe fn free_block<P: Pal>(self, block_wrapper: BlockForFree) {
         let page_ptr = self.page_ref();
         let bp = block_wrapper.block();
         let block = bp.as_ptr();
@@ -337,12 +340,12 @@ impl ForeignPage {
 
         // SAFETY: the caller's contract.
         let live = unsafe { LiveBlock::new_unchecked(page_ptr, bp, was_guarded) };
-        live.account_and_track_free();
+        live.account_and_track_free::<P>();
         if !TRACK_ENABLED && DEBUG_MODE && !was_guarded {
-            let dbgsize = live.usable_size().get().min(MIB);
+            let dbgsize = live.usable_size::<P>().get().min(MIB);
             // SAFETY: the block's own bytes, which its owner is giving back.
             unsafe {
-                pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, dbgsize);
+                pal::memset_fast::<P>(block.cast::<u8>(), DEBUG_FREED_BYTE, dbgsize);
             }
         }
 
@@ -355,7 +358,7 @@ impl ForeignPage {
                 alloc_debug_assert!(owned.held().is_abandoned());
                 // SAFETY: `head` is the link this push published, and the
                 // caller's contract covers a reclaim into this thread's heap.
-                unsafe { owned.collect_after_remote_free(head).discard() };
+                unsafe { owned.collect_after_remote_free::<P>(head).discard() };
             }
         }
     }
@@ -405,7 +408,7 @@ impl<'a> LivePtr<'a> {
 impl<'a> LocatedPtr<'a> {
     /// Make a guarded allocation's guard page writable again before the block
     /// is freed. Does nothing for one that is not guarded.
-    fn unguard(&self) {
+    fn unguard<P: Pal>(&self) {
         if !GUARDED_MODE || !self.is_guarded() {
             return;
         }
@@ -421,7 +424,7 @@ impl<'a> LocatedPtr<'a> {
         }
 
         let bsize = page.block_size().get();
-        let psize = os::page_size();
+        let psize = os::page_size::<P>();
         alloc_debug_assert!(bsize > psize);
         if page.memid().is_pinned() {
             return;
@@ -433,23 +436,23 @@ impl<'a> LocatedPtr<'a> {
         if gpage.addr().is_multiple_of(psize) {
             // Best effort, as in mimalloc: a failure is reported as a warning.
             // SAFETY: the guard page is mapped, and part of the allocation.
-            let _ = unsafe { os::unprotect(gpage, psize) };
+            let _ = unsafe { os::unprotect::<P>(gpage, psize) };
         }
     }
 
     /// The allocation, ready to be freed: its guard page, if it has one,
     /// writable again.
     #[inline]
-    fn prepare_free(self) -> ValidatedFree<'a> {
-        self.unguard();
+    fn prepare_free<P: Pal>(self) -> ValidatedFree<'a> {
+        self.unguard::<P>();
         // SAFETY: unguarded just above.
         unsafe { ValidatedFree::new_unchecked(self.live_block()) }
     }
 
     /// The usable size of the allocation from this pointer on.
     #[inline(always)]
-    pub(crate) fn usable_size(self) -> UsableSize {
-        let size = self.live_block().usable_size();
+    pub(crate) fn usable_size<P: Pal>(self) -> UsableSize {
+        let size = self.live_block().usable_size::<P>();
         let adjust = self.offset().0;
         if adjust == 0 {
             return size;
@@ -466,13 +469,13 @@ impl<'a> LocatedPtr<'a> {
 /// `PagePtr`'s use. In unchecked configurations, `user` must instead belong to a live allocator
 /// allocation whose published page-map entry, page metadata, and backing remain live and stable
 /// through the returned `PagePtr`'s use.
-unsafe fn lookup_pointer_page(user: UserPtr) -> Option<PagePtr> {
+unsafe fn lookup_pointer_page<P: Pal>(user: UserPtr) -> Option<PagePtr> {
     let p = user.as_ptr();
     if DEBUG_MODE || cfg!(feature = "secure") {
         // SAFETY: the allocator page map is initialized and stable against teardown. The registered
         // lookup accepts an arbitrary nonnull address and returns a live page registration, if any;
         // that page's backing and area metadata remain readable while containment is checked.
-        let page = unsafe { page_map::lookup_registered(p) }?;
+        let page = unsafe { page_map::lookup_registered::<P, _>(p) }?;
         let contains = unsafe {
             page.as_live()
                 .area()
@@ -482,7 +485,7 @@ unsafe fn lookup_pointer_page(user: UserPtr) -> Option<PagePtr> {
     } else {
         // SAFETY: unchecked configurations require `user` to belong to a live allocator allocation;
         // its page-map entry and page metadata remain published and stable through the returned use.
-        unsafe { page_map::lookup(p) }
+        unsafe { page_map::lookup::<P, _>(p) }
     }
 }
 
@@ -492,7 +495,7 @@ unsafe fn lookup_pointer_page(user: UserPtr) -> Option<PagePtr> {
 /// As for those entry points: `page` and `p` are a live allocation and its
 /// page, which the caller is freeing.
 #[inline(always)]
-unsafe fn validate_generic_free<'a>(page: *mut Page, p: *mut c_void) -> ValidatedFree<'a> {
+unsafe fn validate_generic_free<'a, P: Pal>(page: *mut Page, p: *mut c_void) -> ValidatedFree<'a> {
     alloc_debug_assert!(!p.is_null() && !page.is_null());
     // SAFETY: the caller's contract; both pointers are non-null.
     let live = unsafe {
@@ -501,7 +504,7 @@ unsafe fn validate_generic_free<'a>(page: *mut Page, p: *mut c_void) -> Validate
             UserPtr::new_unchecked(p.cast::<u8>()),
         )
     };
-    live.locate_for_free().prepare_free()
+    live.locate_for_free().prepare_free::<P>()
 }
 
 /// # Safety
@@ -515,16 +518,18 @@ unsafe fn validate_generic_free<'a>(page: *mut Page, p: *mut c_void) -> Validate
 #[cold]
 #[inline(never)]
 // `raw::libc_unix` names this function as an assembly operand in fast-malloc builds.
-pub(crate) unsafe fn free_generic_local(page: *mut Page, p: *mut c_void) {
+pub(crate) unsafe fn free_generic_local<P: Pal>(page: *mut Page, p: *mut c_void) {
     // SAFETY: forwarded from this function's contract.
-    let validated = unsafe { validate_generic_free(page, p) };
+    let validated = unsafe { validate_generic_free::<P>(page, p) };
 
     // SAFETY: the assembly selects this entry only after classifying `page`
     // as the current thread's.
     let page_wrapper = unsafe { LocalPage::new_unchecked(validated.page().ptr()) };
 
     // SAFETY: the block is the validated one of this page.
-    unsafe { page_wrapper.free_block(validated.into_block(), LocalFreeMode::TrackAndCheckFull) };
+    unsafe {
+        page_wrapper.free_block::<P>(validated.into_block(), LocalFreeMode::TrackAndCheckFull)
+    };
 }
 
 /// # Safety
@@ -538,9 +543,9 @@ pub(crate) unsafe fn free_generic_local(page: *mut Page, p: *mut c_void) {
 #[cold]
 #[inline(never)]
 // `raw::libc_unix` names this function as an assembly operand in fast-malloc builds.
-pub(crate) unsafe fn free_generic_remote(page: *mut Page, p: *mut c_void) {
+pub(crate) unsafe fn free_generic_remote<P: Pal>(page: *mut Page, p: *mut c_void) {
     // SAFETY: forwarded from this function's contract.
-    let validated = unsafe { validate_generic_free(page, p) };
+    let validated = unsafe { validate_generic_free::<P>(page, p) };
 
     // SAFETY: the assembly selects this entry only after classifying `page`
     // as another thread's or abandoned.
@@ -548,7 +553,7 @@ pub(crate) unsafe fn free_generic_remote(page: *mut Page, p: *mut c_void) {
 
     // SAFETY: the block is the validated one of this page, and the entry
     // point's contract covers a reclaim into this thread's heap.
-    unsafe { page_wrapper.free_block(validated.into_block()) };
+    unsafe { page_wrapper.free_block::<P>(validated.into_block()) };
 }
 
 /// # Safety
@@ -564,7 +569,10 @@ pub(crate) unsafe fn free_generic_remote(page: *mut Page, p: *mut c_void) {
 /// Registered diagnostic callbacks and their opaque arguments must remain valid
 /// for synchronous invocation, must not incompatibly reenter pointer validation,
 /// and must not unwind.
-pub(crate) unsafe fn validate_pointer<'a>(p: *mut c_void, msg: &'static str) -> PointerLookup<'a> {
+pub(crate) unsafe fn validate_pointer<'a, P: Pal>(
+    p: *mut c_void,
+    msg: &'static str,
+) -> PointerLookup<'a> {
     if p.is_null() {
         return PointerLookup::Null;
     }
@@ -575,11 +583,11 @@ pub(crate) unsafe fn validate_pointer<'a>(p: *mut c_void, msg: &'static str) -> 
     // SAFETY: the allocator page map is initialized and stable against
     // teardown. In unchecked configurations the caller supplies a live
     // allocator pointer; registered configurations validate arbitrary input.
-    let registered_page = unsafe { lookup_pointer_page(user_ptr) };
+    let registered_page = unsafe { lookup_pointer_page::<P>(user_ptr) };
 
     let Some(page_ptr) = registered_page else {
         if DEBUG_MODE || cfg!(feature = "secure") {
-            error_message(
+            error_message::<P>(
                 DiagnosticError::InvalidInput,
                 format_args!("{msg}: invalid pointer: {p:p}\n"),
             );
@@ -590,9 +598,9 @@ pub(crate) unsafe fn validate_pointer<'a>(p: *mut c_void, msg: &'static str) -> 
     if (DEBUG_MODE || cfg!(feature = "secure"))
         && !p.addr().is_multiple_of(INTPTR_SIZE)
         && !unsafe { page_ptr.as_live().has_interior_pointers() }
-        && !options::guarded_precise()
+        && !options::guarded_precise::<P>()
     {
-        error_message(
+        error_message::<P>(
             DiagnosticError::InvalidInput,
             format_args!("{msg}: invalid (unaligned) pointer: {p:p}\n"),
         );
@@ -608,11 +616,11 @@ pub(crate) unsafe fn validate_pointer<'a>(p: *mut c_void, msg: &'static str) -> 
 impl<'a> PointerLookup<'a> {
     /// A valid pointer's allocation, ready to be freed.
     #[inline(always)]
-    fn prepare_free(self) -> Option<ValidatedFree<'a>> {
+    fn prepare_free<P: Pal>(self) -> Option<ValidatedFree<'a>> {
         let PointerLookup::Valid(located) = self else {
             return None;
         };
-        Some(located.prepare_free())
+        Some(located.prepare_free::<P>())
     }
 }
 
@@ -623,11 +631,11 @@ impl ValidatedFree<'_> {
     /// The calling thread must not be inside another allocator operation: the
     /// free may change a page of this thread's heap.
     #[inline(always)]
-    unsafe fn free(self) {
+    unsafe fn free<P: Pal>(self) {
         // SAFETY: the primitive returns the executing thread id, and the validated page's owner word
         // remains live and protocol-stable while it is loaded and classified exactly once.
         let route = unsafe {
-            let current_tid = pal::thread_id();
+            let current_tid = thread_id::<P>();
             self.page().ptr().snapshot_free_route(current_tid)
         };
 
@@ -635,11 +643,11 @@ impl ValidatedFree<'_> {
             FreeRouteSnapshot::LocalFast(local_page) => {
                 // SAFETY: the route snapshot proves current-thread ownership; the caller supplies
                 // exclusive local free-list/accounting mutation and stable allocation metadata.
-                unsafe { local_page.free_block(self.into_block(), LocalFreeMode::TrackOnly) };
+                unsafe { local_page.free_block::<P>(self.into_block(), LocalFreeMode::TrackOnly) };
             }
             // SAFETY: `route` was sampled from `self.page` in the same stable owner epoch, and the
             // caller supplies the matching local-exclusive or remote-atomic mutation obligations.
-            route => unsafe { self.free_slow(route) },
+            route => unsafe { self.free_slow::<P>(route) },
         }
     }
 
@@ -650,7 +658,7 @@ impl ValidatedFree<'_> {
     /// from this allocation's page.
     #[cold]
     #[inline(never)]
-    unsafe fn free_slow(self, route: FreeRouteSnapshot<'_>) {
+    unsafe fn free_slow<P: Pal>(self, route: FreeRouteSnapshot<'_>) {
         let block = self.into_block();
         // `self` was produced by `validate_pointer`, which already derived the
         // interior-corrected block and resolved guard state. Route the typed witness
@@ -661,13 +669,13 @@ impl ValidatedFree<'_> {
             FreeRouteSnapshot::LocalFast(local_page) => {
                 // SAFETY: this matching route proves current-thread ownership, and the caller supplies
                 // exclusive local free-list/accounting mutation for the validated block.
-                unsafe { local_page.free_block(block, LocalFreeMode::TrackOnly) };
+                unsafe { local_page.free_block::<P>(block, LocalFreeMode::TrackOnly) };
             }
             FreeRouteSnapshot::LocalSlow(local_page) => {
                 // Local page with flags set (e.g. in the full queue): check for unfull.
                 // SAFETY: this matching route proves current-thread ownership, and the caller supplies
                 // exclusive local free-list, full-queue, and accounting mutation.
-                unsafe { local_page.free_block(block, LocalFreeMode::TrackAndCheckFull) };
+                unsafe { local_page.free_block::<P>(block, LocalFreeMode::TrackAndCheckFull) };
             }
             FreeRouteSnapshot::ForeignPlain(foreign_page)
             | FreeRouteSnapshot::ForeignSlow(foreign_page) => {
@@ -676,7 +684,7 @@ impl ValidatedFree<'_> {
                 // the block; `ForeignPage::free_block` does not branch on page flags.
                 // SAFETY: the matching foreign route and caller contract keep the page live while the
                 // block is published through its atomic remote-free protocol.
-                unsafe { foreign_page.free_block(block) };
+                unsafe { foreign_page.free_block::<P>(block) };
             }
             FreeRouteSnapshot::Abandoned(abandoned_page) => {
                 // Negative control for the trace replay: free one block of an abandoned page as if
@@ -687,18 +695,18 @@ impl ValidatedFree<'_> {
                         unsafe { LocalPage::new_unchecked(abandoned_page.page_ref().ptr()) };
                     if local.held().used().get() > 2 && crate::allocator::model_trace::mutate_once()
                     {
-                        unsafe { local.free_block(block, LocalFreeMode::TrackOnly) };
+                        unsafe { local.free_block::<P>(block, LocalFreeMode::TrackOnly) };
                         return;
                     }
                 }
                 // SAFETY: the matching abandoned route keeps the page/arena ownership epoch live while
                 // the block is published and any protocol reclamation is attempted.
-                unsafe { abandoned_page.remote_free_page().free_block(block) };
+                unsafe { abandoned_page.remote_free_page().free_block::<P>(block) };
             }
             FreeRouteSnapshot::AbandonedMapped(abandoned_page) => {
                 // SAFETY: the matching mapped-abandoned route keeps page-map/backing ownership live
                 // while the block is published and any protocol reclamation is attempted.
-                unsafe { abandoned_page.remote_free_page().free_block(block) };
+                unsafe { abandoned_page.remote_free_page().free_block::<P>(block) };
             }
         }
     }
@@ -726,10 +734,10 @@ impl ValidatedFree<'_> {
 /// hold exclusive access to its own thread/CPU heap (no concurrent re-entry
 /// onto the same thread context).
 #[inline]
-pub(crate) unsafe fn try_free_atomic(ptr: core::ptr::NonNull<u8>) -> bool {
+pub(crate) unsafe fn try_free_atomic<P: Pal>(ptr: core::ptr::NonNull<u8>) -> bool {
     let p = ptr.as_ptr().cast::<c_void>();
     // SAFETY: Acquire lookup tolerates any address with zero locks or OS calls.
-    let Some(page_ptr) = (unsafe { page_map::lookup_registered(p) }) else {
+    let Some(page_ptr) = (unsafe { page_map::lookup_registered::<P, _>(p) }) else {
         return false;
     };
     // SAFETY: caller proves `ptr` is a live allocation in `page_ptr`.
@@ -755,8 +763,8 @@ pub(crate) unsafe fn try_free_atomic(ptr: core::ptr::NonNull<u8>) -> bool {
         return false;
     }
 
-    // SAFETY: `page_ptr` is live and `pal::thread_id()` returns the current context's ID.
-    let route = unsafe { page_ptr.snapshot_free_route(pal::thread_id()) };
+    // SAFETY: `page_ptr` is live and `thread_id::<P>()` returns the current context's ID.
+    let route = unsafe { page_ptr.snapshot_free_route(thread_id::<P>()) };
     match route {
         FreeRouteSnapshot::LocalFast(local_page) => {
             let held = local_page.held();
@@ -765,15 +773,19 @@ pub(crate) unsafe fn try_free_atomic(ptr: core::ptr::NonNull<u8>) -> bool {
             }
             // SAFETY: `block` is a live non-guarded block of `held`.
             let live = unsafe { LiveBlock::new_unchecked(held.live(), block, false) };
-            if !live.verify_padding_ok() || held.is_probable_double_free(live) {
+            if !live.verify_padding_ok() || held.is_probable_double_free::<P>(live) {
                 return false;
             }
-            live.account_and_track_free_unchecked_padding();
+            live.account_and_track_free_unchecked_padding::<P>();
             if !TRACK_ENABLED && DEBUG_MODE {
                 let block_size = held.block_size().get();
                 // SAFETY: the block belongs to this owner and is being freed.
                 unsafe {
-                    pal::memset_fast(block.as_ptr().cast::<u8>(), DEBUG_FREED_BYTE, block_size);
+                    pal::memset_fast::<P>(
+                        block.as_ptr().cast::<u8>(),
+                        DEBUG_FREED_BYTE,
+                        block_size,
+                    );
                 }
             }
             // SAFETY: `block` is a validated block of `local_page`, and
@@ -798,7 +810,7 @@ pub(crate) unsafe fn try_free_atomic(ptr: core::ptr::NonNull<u8>) -> bool {
             // CAS only publishes when `OWNED_BIT == 1` (never claims).
             let pushed = unsafe { foreign_page.try_push_remote_free_owned_once(block) };
             if pushed && let Some((usable, block_size)) = stat_sizes {
-                record_free_stat_sizes(usable, block_size);
+                record_free_stat_sizes::<P>(usable, block_size);
             }
             pushed
         }
@@ -822,17 +834,17 @@ fn free_fast_path_enabled() -> bool {
 /// Current-thread local state must be exclusively mutable; foreign publication may occur only via
 /// allocator atomics. Registered callbacks and opaque arguments must be synchronously valid, exclude
 /// incompatible reentry, and must not unwind.
-unsafe fn free_fast_try(p: *mut c_void) -> bool {
+unsafe fn free_fast_try<P: Pal>(p: *mut c_void) -> bool {
     if !free_fast_path_enabled() {
         return false;
     }
 
     // SAFETY: the caller supplies a live allocator pointer, so the page map publishes its page.
-    let Some(page_ptr) = (unsafe { page_map::lookup(p) }) else {
+    let Some(page_ptr) = (unsafe { page_map::lookup::<P, _>(p) }) else {
         return false;
     };
     // SAFETY: forwarded from this function's contract for the page just looked up.
-    unsafe { free_fast_page(p, page_ptr) };
+    unsafe { free_fast_page::<P>(p, page_ptr) };
     true
 }
 
@@ -840,34 +852,34 @@ unsafe fn free_fast_try(p: *mut c_void) -> bool {
 /// # Safety
 /// Same contract as `free_fast_try` in its enabled configuration, with `page_ptr` the registered
 /// page that contains `p`.
-unsafe fn free_fast_page(p: *mut c_void, page_ptr: PagePtr) {
+unsafe fn free_fast_page<P: Pal>(p: *mut c_void, page_ptr: PagePtr) {
     // SAFETY: the caller supplies one live block-start allocation and stable page-map/backing/owner
     // epoch. The release configuration excludes guarded, padded, and diagnostic pointer adjustment;
     // local mutation is exclusive and foreign publication uses the page's atomic protocol.
     unsafe {
-        let current = pal::thread_id();
+        let current = thread_id::<P>();
         match page_ptr.snapshot_free_route(current) {
             FreeRouteSnapshot::LocalFast(local_page) => {
                 let block = BlockForFree::from_block_start_unchecked(
                     page_ptr.as_live().start().block_at(p.addr()),
                 );
-                local_page.free_block(block, LocalFreeMode::TrackOnly);
+                local_page.free_block::<P>(block, LocalFreeMode::TrackOnly);
             }
             FreeRouteSnapshot::ForeignPlain(foreign_page) => {
                 let block = BlockForFree::from_block_start_unchecked(
                     page_ptr.as_live().start().block_at(p.addr()),
                 );
-                foreign_page.free_block(block);
+                foreign_page.free_block::<P>(block);
             }
             // As C `free`: flagged pages take the generic paths with the page in hand. This
             // configuration has no guard, padding, or pointer checks to add to that validation.
             FreeRouteSnapshot::LocalSlow(_) => {
-                free_generic_local(page_ptr.as_ptr(), p);
+                free_generic_local::<P>(page_ptr.as_ptr(), p);
             }
             FreeRouteSnapshot::ForeignSlow(_)
             | FreeRouteSnapshot::Abandoned(_)
             | FreeRouteSnapshot::AbandonedMapped(_) => {
-                free_generic_remote(page_ptr.as_ptr(), p);
+                free_generic_remote::<P>(page_ptr.as_ptr(), p);
             }
         }
     }
@@ -881,9 +893,9 @@ unsafe fn free_fast_page(p: *mut c_void, page_ptr: PagePtr) {
 /// owner mutation. Local state must be exclusively mutable by the current thread; remote publication
 /// may occur only through allocator atomics. Registered callbacks and opaque arguments must be
 /// synchronously valid, exclude incompatible reentry, and must not unwind.
-pub(crate) unsafe fn route_free(p: *mut c_void) {
+pub(crate) unsafe fn route_free<P: Pal>(p: *mut c_void) {
     // SAFETY: forwarded from this function's contract.
-    unsafe { route_free_inline(p) }
+    unsafe { route_free_inline::<P>(p) }
 }
 
 /// [`route_free`]'s body, for an export that is the whole of `free`: inlined,
@@ -892,20 +904,20 @@ pub(crate) unsafe fn route_free(p: *mut c_void) {
 /// # Safety
 /// As for [`route_free`].
 #[inline(always)]
-pub(crate) unsafe fn route_free_inline(p: *mut c_void) {
+pub(crate) unsafe fn route_free_inline<P: Pal>(p: *mut c_void) {
     // The page map finds no page for null, as C's does, so null needs no test
     // here; it reaches `route_free_validated`, which returns. A map with an
     // address base has no location for null at all.
-    if pal::HAS_ADDRESS_BASE && p.is_null() {
+    if P::Memory::ADDRESS_BASE && p.is_null() {
         return;
     }
     // SAFETY: the caller supplies the live allocation/page/owner epoch required by the coherent
     // fast classification-and-free attempt.
-    if unsafe { free_fast_try(p) } {
+    if unsafe { free_fast_try::<P>(p) } {
         return;
     }
     // SAFETY: forwarded from this function's contract.
-    unsafe { route_free_validated(p, "free") };
+    unsafe { route_free_validated::<P>(p, "free") };
 }
 
 /// Frees `p` when it lies in a page registered with this allocator and reports whether it did.
@@ -916,18 +928,18 @@ pub(crate) unsafe fn route_free_inline(p: *mut c_void) {
 /// # Safety
 /// `p` may be null or arbitrary. A pointer in a registered page must satisfy `route_free`.
 #[cfg(rimalloc_osx_interpose)]
-pub(crate) unsafe fn free_if_owned(p: *mut c_void) -> bool {
+pub(crate) unsafe fn free_if_owned<P: Pal>(p: *mut c_void) -> bool {
     // SAFETY: the registered lookup accepts arbitrary addresses.
-    let Some(page) = (unsafe { page_map::lookup_registered(p) }) else {
+    let Some(page) = (unsafe { page_map::lookup_registered::<P, _>(p) }) else {
         return false;
     };
     // SAFETY: a registered page holds only this allocator's blocks, so the caller's contract makes
     // `p` a live allocation of that page.
     unsafe {
         if free_fast_path_enabled() {
-            free_fast_page(p, page);
+            free_fast_page::<P>(p, page);
         } else {
-            route_free_validated(p, "free");
+            route_free_validated::<P>(p, "free");
         }
     }
     true
@@ -945,9 +957,9 @@ pub(crate) unsafe fn free_if_owned(p: *mut c_void) -> bool {
 /// reallocates that allocation at the same time, the reads race its writes,
 /// as they do in mimalloc.
 #[cfg(any(rimalloc_osx_interpose, all(test, not(miri))))]
-unsafe fn macos_classify_allocation(p: *const c_void) -> Option<usize> {
+unsafe fn macos_classify_allocation<P: Pal>(p: *const c_void) -> Option<usize> {
     // SAFETY: the registered lookup accepts arbitrary addresses.
-    let page = unsafe { page_map::lookup_registered(p) }?;
+    let page = unsafe { page_map::lookup_registered::<P, _>(p) }?;
     // SAFETY: the caller keeps a registered page live; its capacity is read as
     // the C allocator does, possibly racing its owner.
     let (area, block_size, capacity) = unsafe {
@@ -971,7 +983,7 @@ unsafe fn macos_classify_allocation(p: *const c_void) -> Option<usize> {
     // or reallocated by another thread the two reads below race (above).
     let live =
         unsafe { LivePtr::new_unchecked(page, UserPtr::new_unchecked(p.cast::<u8>().cast_mut())) };
-    let (block, usable) = live.block_and_usable_size();
+    let (block, usable) = live.block_and_usable_size::<P>();
     if !live.page().has_interior_pointers() && block.as_ptr().cast_const() != p.cast() {
         return None;
     }
@@ -986,9 +998,9 @@ unsafe fn macos_classify_allocation(p: *const c_void) -> Option<usize> {
 /// # Safety
 /// `p` may be null or arbitrary; registered pages must not be released concurrently.
 #[cfg(rimalloc_osx_interpose)]
-pub(crate) unsafe fn allocation_size(p: *const c_void) -> usize {
+pub(crate) unsafe fn allocation_size<P: Pal>(p: *const c_void) -> usize {
     // SAFETY: forwarded from this function's contract.
-    unsafe { macos_classify_allocation(p).unwrap_or(0) }
+    unsafe { macos_classify_allocation::<P>(p).unwrap_or(0) }
 }
 
 /// Returns true when `p` identifies an owned allocation (including zero-usable-size
@@ -997,24 +1009,24 @@ pub(crate) unsafe fn allocation_size(p: *const c_void) -> usize {
 /// # Safety
 /// `p` may be null or arbitrary; registered pages must not be released concurrently.
 #[cfg(rimalloc_osx_interpose)]
-pub(crate) unsafe fn allocation_is_owned(p: *const c_void) -> bool {
+pub(crate) unsafe fn allocation_is_owned<P: Pal>(p: *const c_void) -> bool {
     // SAFETY: forwarded from this function's contract.
-    unsafe { macos_classify_allocation(p).is_some() }
+    unsafe { macos_classify_allocation::<P>(p).is_some() }
 }
 
 #[cold]
 #[inline(never)]
 /// # Safety
 /// Same contract as `route_free` for a nonnull `p`.
-unsafe fn route_free_validated(p: *mut c_void, msg: &'static str) {
+unsafe fn route_free_validated<P: Pal>(p: *mut c_void, msg: &'static str) {
     // SAFETY: the caller supplies the live pointer, page-map/backing stability, diagnostic text, and
     // callback validity required to classify `p` without racing free/realloc or teardown.
-    let lookup = unsafe { validate_pointer(p, msg) };
-    let validated = lookup.prepare_free();
+    let lookup = unsafe { validate_pointer::<P>(p, msg) };
+    let validated = lookup.prepare_free::<P>();
     if let Some(validated) = validated {
         // SAFETY: the caller supplies the allocation/owner epoch through the terminal local or
         // remote mutation.
-        unsafe { validated.free() };
+        unsafe { validated.free::<P>() };
     }
 }
 
@@ -1031,7 +1043,7 @@ unsafe fn route_free_validated(p: *mut c_void, msg: &'static str) {
 /// it. Registered diagnostic callbacks and their opaque arguments must remain
 /// valid for synchronous invocation, must not incompatibly reenter pointer
 /// validation, and must not unwind.
-unsafe fn route_usable_size(p: *const c_void, msg: &'static str) -> usize {
+unsafe fn route_usable_size<P: Pal>(p: *const c_void, msg: &'static str) -> usize {
     if p.is_null() {
         return 0;
     }
@@ -1039,7 +1051,7 @@ unsafe fn route_usable_size(p: *const c_void, msg: &'static str) -> usize {
         // Use `page_map::lookup_registered` so uninitialized page maps or dangling
         // ZST pointers return `0` safely rather than dereferencing a null
         // page-map/submap slot.
-        let Some(page) = (unsafe { page_map::lookup_registered(p) }) else {
+        let Some(page) = (unsafe { page_map::lookup_registered::<P, _>(p) }) else {
             return 0;
         };
         // SAFETY: the caller's contract: `p` is a live allocation of the
@@ -1047,14 +1059,14 @@ unsafe fn route_usable_size(p: *const c_void, msg: &'static str) -> usize {
         let live = unsafe {
             LivePtr::new_unchecked(page, UserPtr::new_unchecked(p.cast::<u8>().cast_mut()))
         };
-        return live.usable_size().get();
+        return live.usable_size::<P>().get();
     }
     // SAFETY: the caller provides the conditional live-allocation and
     // diagnostic-string obligations required by pointer validation; page-map
     // and allocation metadata remain stable throughout this query.
-    let lookup = unsafe { validate_pointer(p.cast_mut(), msg) };
+    let lookup = unsafe { validate_pointer::<P>(p.cast_mut(), msg) };
     match lookup {
-        PointerLookup::Valid(located) => located.usable_size().get(),
+        PointerLookup::Valid(located) => located.usable_size::<P>().get(),
         _ => 0,
     }
 }
@@ -1062,21 +1074,21 @@ unsafe fn route_usable_size(p: *const c_void, msg: &'static str) -> usize {
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator and not yet freed.
 #[inline]
-pub unsafe fn free(p: *mut c_void) {
+pub unsafe fn free<P: Pal>(p: *mut c_void) {
     unsafe {
-        route_free(p);
+        route_free::<P>(p);
     }
 }
 
 #[cfg(rimalloc_c_malloc_fast)]
 #[cold]
 #[inline(never)]
-pub(crate) unsafe fn try_collect_remote_free_list(page: *mut Page, mt_free: *mut Block) {
+pub(crate) unsafe fn try_collect_remote_free_list<P: Pal>(page: *mut Page, mt_free: *mut Block) {
     unsafe {
         alloc_debug_assert!(!page.is_null());
         alloc_debug_assert!(!mt_free.is_null());
         OwnedAbandonedPage::new_unchecked(PagePtr::new_unchecked(page))
-            .collect_after_remote_free(PublishedRemoteHead::from_raw_compat(
+            .collect_after_remote_free::<P>(PublishedRemoteHead::from_raw_compat(
                 BlockPtr::new_unchecked(mt_free),
             ))
             .discard();
@@ -1088,13 +1100,14 @@ impl LivePtr<'_> {
     /// pointer to the end of its allocation (`None` if the pointer is past the
     /// usable end).
     #[inline]
-    fn block_and_usable_size(&self) -> (BlockPtr, Option<UsableSize>) {
+    fn block_and_usable_size<P: Pal>(&self) -> (BlockPtr, Option<UsableSize>) {
         let block = self.block_start();
         let user = self.user();
         // SAFETY: the block's first word is part of the live allocation.
         let guarded = unsafe { block.is_guarded(user) };
         // SAFETY: `block` starts the allocation the pointer is in.
-        let size = unsafe { LiveBlock::new_unchecked(self.page(), block, guarded) }.usable_size();
+        let size =
+            unsafe { LiveBlock::new_unchecked(self.page(), block, guarded) }.usable_size::<P>();
         let usable = user
             .as_ptr()
             .addr()
@@ -1104,7 +1117,7 @@ impl LivePtr<'_> {
     }
 
     /// The usable bytes from the pointer to the end of its allocation.
-    pub(crate) fn usable_size(self) -> UsableSize {
+    pub(crate) fn usable_size<P: Pal>(self) -> UsableSize {
         if !self.page().has_interior_pointers() {
             // SAFETY: on a page without interior pointers a live allocation
             // starts at its block, and is not guarded (a guarded allocation
@@ -1116,9 +1129,9 @@ impl LivePtr<'_> {
                     false,
                 )
             };
-            return block.usable_size();
+            return block.usable_size::<P>();
         }
-        match self.block_and_usable_size().1 {
+        match self.block_and_usable_size::<P>().1 {
             Some(usable) => usable,
             None => {
                 alloc_debug_assert!(false);
@@ -1136,54 +1149,54 @@ impl AllocatedBlock {
     /// # Safety
     /// `self` must identify a live allocation just returned by this allocator.
     #[inline]
-    pub(crate) unsafe fn resolve_usable(self) -> usize {
+    pub(crate) unsafe fn resolve_usable<P: Pal>(self) -> usize {
         if !PADDING_ENABLED && !GUARDED_MODE && self.usable != 0 {
             self.usable
         } else {
-            unsafe { usable_size(self.as_c_void()) }
+            unsafe { usable_size::<P>(self.as_c_void()) }
         }
     }
 }
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator.
-pub(crate) unsafe fn usable_size(p: *const c_void) -> usize {
-    unsafe { route_usable_size(p, "usable_size") }
+pub(crate) unsafe fn usable_size<P: Pal>(p: *const c_void) -> usize {
+    unsafe { route_usable_size::<P>(p, "usable_size") }
 }
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator and not yet freed.
 #[inline]
-pub(crate) unsafe fn free_size(p: *mut c_void, size: usize) {
+pub(crate) unsafe fn free_size<P: Pal>(p: *mut c_void, size: usize) {
     unsafe {
         if DEBUG_MODE {
-            let available = route_usable_size(p, "free_size");
+            let available = route_usable_size::<P>(p, "free_size");
             alloc_debug_assert!(p.is_null() || size <= available || available == 0);
         }
-        free(p);
+        free::<P>(p);
     }
 }
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator with the given alignment.
 #[inline]
-pub(crate) unsafe fn free_size_aligned(p: *mut c_void, size: usize, alignment: usize) {
+pub(crate) unsafe fn free_size_aligned<P: Pal>(p: *mut c_void, size: usize, alignment: usize) {
     unsafe {
         alloc_debug_assert!(
             alignment.is_power_of_two() && (p.is_null() || p.addr().is_multiple_of(alignment))
         );
-        free_size(p, size);
+        free_size::<P>(p, size);
     }
 }
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator with the given alignment.
 #[cfg(rimalloc_export_cxx_aliases)]
-pub(crate) unsafe fn free_aligned(p: *mut c_void, alignment: usize) {
+pub(crate) unsafe fn free_aligned<P: Pal>(p: *mut c_void, alignment: usize) {
     unsafe {
         alloc_debug_assert!(
             alignment.is_power_of_two() && (p.is_null() || p.addr().is_multiple_of(alignment))
         );
-        free(p);
+        free::<P>(p);
     }
 }

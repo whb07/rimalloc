@@ -12,6 +12,7 @@
 // `malloc` off that layout (`free` at line offset 32, `malloc` at offset 0).
 #[cfg(all(not(windows), rimalloc_c_malloc_fast))]
 mod c_fast_aliases {
+    use crate::pal::ActivePal as P;
     use core::ffi::c_void;
 
     // The fast x86-64 assembly entry stubs below and in `src/raw/cxx.rs`
@@ -74,7 +75,7 @@ mod c_fast_aliases {
     #[cold]
     #[inline(never)]
     extern "C" fn calloc_overflow_slow() -> *mut c_void {
-        crate::allocator::options::error_message(
+        crate::allocator::options::error_message::<P>(
             crate::allocator::scalar::DiagnosticError::Overflow,
             format_args!("calloc allocation request overflow\n"),
         );
@@ -85,7 +86,7 @@ mod c_fast_aliases {
     #[cold]
     #[inline(never)]
     unsafe extern "C" fn page_retire_c(page: *mut crate::allocator::page::Page) {
-        unsafe { crate::allocator::page::retire_page(page) };
+        unsafe { crate::allocator::page::retire_page::<P>(page) };
     }
 
     #[cold]
@@ -94,7 +95,7 @@ mod c_fast_aliases {
         page: *mut crate::allocator::page::Page,
         mt_free: *mut crate::allocator::block::Block,
     ) {
-        unsafe { crate::allocator::free::try_collect_remote_free_list(page, mt_free) };
+        unsafe { crate::allocator::free::try_collect_remote_free_list::<P>(page, mt_free) };
     }
 
     #[cold]
@@ -103,7 +104,7 @@ mod c_fast_aliases {
         page: *mut crate::allocator::page::Page,
         p: *mut c_void,
     ) {
-        unsafe { crate::allocator::free::free_generic_local(page, p) };
+        unsafe { crate::allocator::free::free_generic_local::<P>(page, p) };
     }
 
     #[cold]
@@ -112,7 +113,7 @@ mod c_fast_aliases {
         page: *mut crate::allocator::page::Page,
         p: *mut c_void,
     ) {
-        unsafe { crate::allocator::free::free_generic_remote(page, p) };
+        unsafe { crate::allocator::free::free_generic_remote::<P>(page, p) };
     }
 
     /// The assembly's allocation miss target. It inlines the generic path's
@@ -125,7 +126,7 @@ mod c_fast_aliases {
         zero: bool,
     ) -> *mut c_void {
         match unsafe {
-            crate::allocator::page::malloc_generic_entry(
+            crate::allocator::page::malloc_generic_entry::<P>(
                 crate::allocator::thread_heap::ThreadHeapPtr::new(theap),
                 size,
                 zero,
@@ -397,7 +398,7 @@ mod unix_alloc {
                 }
                 return newp;
             }
-            let newp = crate::allocator::alloc::realloc_with_usable(
+            let newp = crate::allocator::alloc::realloc_with_usable::<crate::pal::ActivePal>(
                 p,
                 newsize,
                 crate::allocator::layout::Zeroed::No,
@@ -422,7 +423,7 @@ mod unix_alloc {
             if bootstrap::any_live() {
                 return unix_free_bootstrap(p);
             }
-            crate::allocator::free::route_free_inline(p);
+            crate::allocator::free::route_free_inline::<crate::pal::ActivePal>(p);
         }
     }
 
@@ -438,10 +439,13 @@ mod unix_alloc {
     #[inline(never)]
     unsafe fn unix_free_bootstrap(p: *mut c_void) {
         unsafe {
-            if crate::allocator::page_map::lookup_registered(p).is_none() && bootstrap::free(p) {
+            if crate::allocator::page_map::lookup_registered::<crate::pal::ActivePal, _>(p)
+                .is_none()
+                && bootstrap::free(p)
+            {
                 return;
             }
-            crate::allocator::free::free(p);
+            crate::allocator::free::free::<crate::pal::ActivePal>(p);
         }
     }
 
@@ -538,7 +542,7 @@ mod libc_aliases {
             if let Some(size) = crate::raw::bootstrap::usable_size(p) {
                 return size;
             }
-            crate::allocator::free::usable_size(p)
+            crate::allocator::free::usable_size::<crate::pal::ActivePal>(p)
         }
     }
 
@@ -567,7 +571,7 @@ mod libc_aliases {
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "malloc_good_size")]
     pub unsafe extern "C" fn unix_malloc_good_size_export(size: usize) -> usize {
-        crate::allocator::page::bins::rounded_alloc_size(size)
+        crate::allocator::page::bins::rounded_alloc_size::<crate::pal::ActivePal>(size)
     }
 
     /// # Safety
@@ -746,7 +750,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         unsafe {
-            crate::allocator::init::process_init();
+            crate::allocator::init::process_init::<crate::pal::ActivePal>();
 
             let p = bootstrap::malloc(8);
             assert!(!p.is_null());

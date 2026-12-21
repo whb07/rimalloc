@@ -469,9 +469,9 @@ impl<'h, K> QueuedPage<'h, K> {
 
     /// Collect this page's free lists.
     #[inline]
-    pub(crate) fn collect_free_lists(&self, force: bool) {
+    pub(crate) fn collect_free_lists<P: crate::pal::Pal>(&self, force: bool) {
         // SAFETY: a queued page is held by the current thread's heap.
-        unsafe { super::LocalPage::new_unchecked(self.page) }.collect_free_lists(force);
+        unsafe { super::LocalPage::new_unchecked(self.page) }.collect_free_lists::<P>(force);
     }
 }
 

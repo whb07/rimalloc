@@ -20,6 +20,7 @@ use crate::allocator::scalar::{PaddedSize, RequestedSize, UsableSize};
 use crate::allocator::thread_heap::HeapToken;
 use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, align_up, alloc_debug_assert};
+use crate::pal::Pal;
 
 use super::theap_alloc;
 use crate::allocator::free::free;
@@ -41,7 +42,7 @@ impl GuardedBlock {
     /// transition: on an internal size-geometry failure it frees the block exactly once and returns
     /// `None`; otherwise the returned user pointer lies within the block and the caller retains
     /// allocation ownership.
-    unsafe fn guard_ptr(self, obj_size: UsableSize) -> Option<UserPtr> {
+    unsafe fn guard_ptr<P: Pal>(self, obj_size: UsableSize) -> Option<UserPtr> {
         let block = self.block().as_ptr();
         let obj_size = obj_size.get();
         if !GUARDED_MODE {
@@ -51,17 +52,17 @@ impl GuardedBlock {
         }
         // SAFETY: the caller keeps this nonnull block's page metadata live and
         // stable while its page identity is derived (even if full and abandoned).
-        let page = unsafe { page_map::lookup(block).unwrap_unchecked().as_live() };
+        let page = unsafe { page_map::lookup::<P, _>(block).unwrap_unchecked().as_live() };
         page.mark_has_interior_pointers();
         let block_size = page.block_size().get();
         // SAFETY: allocator initialization keeps this nonzero OS-page configuration
         // frozen and readable for the guarded allocation operation.
-        let os_page_size = os::page_size();
+        let os_page_size = os::page_size::<P>();
         alloc_debug_assert!(block_size >= obj_size + os_page_size + size_of::<Block>());
         if block_size < obj_size + os_page_size + size_of::<Block>() {
             // SAFETY: failed geometry consumes this unpublished guarded block by
             // its sole terminal free, with no later block or page access.
-            unsafe { free(block.cast()) };
+            unsafe { free::<P>(block.cast()) };
             return None;
         }
 
@@ -73,14 +74,14 @@ impl GuardedBlock {
         if !page.memid().is_pinned() && ptr_is_aligned(guard_page, os_page_size) {
             // SAFETY: the validated trailing guard page is live, aligned, and
             // suitable for the synchronous OS protection primitive when unpinned.
-            let ok = unsafe { os::protect(guard_page, os_page_size) };
+            let ok = unsafe { os::protect::<P>(guard_page, os_page_size) };
             if !ok {
-                warning_message(format_args!(
+                warning_message::<P>(format_args!(
                     "failed to set a guard page behind an object (object {block:p} of size {block_size})\n"
                 ));
             }
         } else {
-            warning_message(format_args!(
+            warning_message::<P>(format_args!(
                 "unable to set a guard page behind an object due to pinned memory (large OS pages?) (object {block:p} of size {block_size})\n"
             ));
         }
@@ -93,7 +94,7 @@ impl GuardedBlock {
         unsafe {
             let p = block.cast::<u8>().add(offset);
             alloc_debug_assert!(p == guard_page.sub(obj_size));
-            alloc_debug_assert!(page_map::lookup(p) == Some(page.ptr()));
+            alloc_debug_assert!(page_map::lookup::<P, _>(p) == Some(page.ptr()));
             tracking::mem_noaccess(block, offset);
             tracking::mem_undefined(p, obj_size);
             tracking::mem_defined(block, size_of::<Block>());
@@ -103,14 +104,18 @@ impl GuardedBlock {
 }
 
 impl HeapToken<'_> {
-    pub(crate) fn alloc_guarded(&mut self, size: usize, zero: bool) -> Option<AllocatedBlock> {
+    pub(crate) fn alloc_guarded<P: Pal>(
+        &mut self,
+        size: usize,
+        zero: bool,
+    ) -> Option<AllocatedBlock> {
         if !GUARDED_MODE {
             // SAFETY: the caller supplies the supported current-thread heap lifecycle; the
             // disabled guarded path delegates unchanged size/zero policy.
-            return unsafe { theap_alloc(self.ptr(), size, zero) };
+            return unsafe { theap_alloc::<P>(self.ptr(), size, zero) };
         }
         if size >= MAX_ALLOC_SIZE - PADDING_SIZE {
-            error_message(
+            error_message::<P>(
                 DiagnosticError::Overflow,
                 format_args!("(guarded) allocation request is too large ({size} bytes)\n"),
             );
@@ -119,9 +124,9 @@ impl HeapToken<'_> {
 
         // SAFETY: allocator initialization keeps this nonzero OS-page configuration
         // frozen and readable for guarded allocation.
-        let os_page_size = os::page_size();
+        let os_page_size = os::page_size::<P>();
         let effective = size.max(RequestedSize::MIN_ZERO_SIZE);
-        let precise = options::guarded_precise();
+        let precise = options::guarded_precise::<P>();
         let obj_size = if precise {
             effective
         } else {
@@ -137,7 +142,7 @@ impl HeapToken<'_> {
         let layout = unsafe {
             LayoutRequest::from_padded_unchecked(PaddedSize::new_unchecked(req_size), Zeroed::No)
         };
-        let allocated = self.malloc_generic_guarded_request(layout)?;
+        let allocated = self.malloc_generic_guarded_request::<P>(layout)?;
         let block_ptr = BlockPtr::from_non_null(allocated.ptr.cast());
         // SAFETY: exclusive ownership permits this guarded tag publication.
         unsafe { BlockTag::write_guarded_to(block_ptr) };
@@ -145,17 +150,18 @@ impl HeapToken<'_> {
         // establish the helper's geometry contract; it consumes and frees once on
         // rejection, or returns the in-block user address on success.
         let user = unsafe {
-            GuardedBlock::after_guarded_detection(block_ptr).guard_ptr(UsableSize::new(obj_size))
+            GuardedBlock::after_guarded_detection(block_ptr)
+                .guard_ptr::<P>(UsableSize::new(obj_size))
         }?;
         let p = user.as_ptr();
         if zero {
             // SAFETY: successful guarded setup yields `obj_size` writable user
             // bytes before publication.
-            unsafe { crate::pal::memset_fast(p, 0, obj_size) };
+            unsafe { crate::pal::memset_fast::<P>(p, 0, obj_size) };
         }
         // SAFETY: tracking observes the live initialized guarded allocation before
         // it is published to the caller.
-        unsafe { tracking::malloc(p, obj_size, zero) };
+        unsafe { tracking::malloc::<P, _>(p, obj_size, zero) };
         let stats = self.stats();
         stats.malloc_guarded_count.increase(1);
         if STATS_ENABLED {

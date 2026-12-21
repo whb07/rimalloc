@@ -8,6 +8,7 @@ use crate::allocator::page::{
     FreePathKind, FreeRouteSnapshot, Page, PageFlags, PageOwnerId, PagePtr, PageThreadId, ThreadId,
 };
 use crate::allocator::ptr::UserPtr;
+use crate::pal::{ActivePal as P, Memory as _, Pal};
 use core::{mem::MaybeUninit, ptr};
 
 struct FreeFixture {
@@ -73,13 +74,15 @@ impl FreeFixture {
 }
 
 fn current_thread_owner() -> PageOwnerId {
-    PageOwnerId::Thread(ThreadId::new(current_thread_id()).expect("current thread id is valid"))
+    PageOwnerId::Thread(
+        ThreadId::new(current_thread_id::<P>()).expect("current thread id is valid"),
+    )
 }
 
 /// Silences the diagnostics a test provokes on purpose.
 fn quiet_expected_errors() -> crate::allocator::options::OptionOverrides {
-    let mut options = crate::allocator::options::OptionOverrides::lock();
-    options.set_enabled(crate::allocator::options::OptionId::ShowErrors, false);
+    let mut options = crate::allocator::options::OptionOverrides::lock::<P>();
+    options.set_enabled::<P>(crate::allocator::options::OptionId::ShowErrors, false);
     options
 }
 
@@ -88,26 +91,26 @@ fn free_validation_covers_null_invalid_and_bad_alignment() {
     let _quiet_expected_errors = quiet_expected_errors();
     unsafe {
         assert!(matches!(
-            validate_pointer(ptr::null_mut(), "free-test"),
+            validate_pointer::<P>(ptr::null_mut(), "free-test"),
             PointerLookup::Null
         ));
         // With no null test of its own, `free(NULL)` goes through the page
         // lookup and the validated path, which both let it go.
-        route_free(ptr::null_mut());
-        route_free_inline(ptr::null_mut());
+        route_free::<P>(ptr::null_mut());
+        route_free_inline::<P>(ptr::null_mut());
 
         // Addresses outside the heap are only accepted where the page
         // lookup is checked. Other release builds require an allocator
         // pointer, as C does, and fault on anything else.
-        if DEBUG_MODE || cfg!(feature = "secure") || pal::HAS_FOREIGN_POINTERS {
+        if DEBUG_MODE || cfg!(feature = "secure") || <P as Pal>::Memory::FOREIGN_POINTERS {
             let mut aligned_non_heap = 0usize;
             assert!(matches!(
-                validate_pointer(ptr::addr_of_mut!(aligned_non_heap).cast(), "free-test"),
+                validate_pointer::<P>(ptr::addr_of_mut!(aligned_non_heap).cast(), "free-test"),
                 PointerLookup::Invalid
             ));
 
             assert!(matches!(
-                validate_pointer(ptr::dangling_mut::<u8>().cast(), "free-test"),
+                validate_pointer::<P>(ptr::dangling_mut::<u8>().cast(), "free-test"),
                 PointerLookup::Invalid
             ));
         }
@@ -121,7 +124,7 @@ fn guarded_precise_does_not_bypass_alignment_check_outside_guarded_builds() {
         return;
     }
     let _options = quiet_expected_errors();
-    assert!(!crate::allocator::options::guarded_precise());
+    assert!(!crate::allocator::options::guarded_precise::<P>());
     let layout = core::alloc::Layout::from_size_align(64, 8).unwrap();
     let ptr = crate::Rimalloc.allocate(layout).unwrap();
     // SAFETY: `ptr` is a live 64-byte block; `byte_add(1)` stays within the block
@@ -129,7 +132,7 @@ fn guarded_precise_does_not_bypass_alignment_check_outside_guarded_builds() {
     unsafe {
         let unaligned = ptr.as_ptr().cast::<u8>().byte_add(1).cast();
         assert!(matches!(
-            validate_pointer(unaligned, "free-test"),
+            validate_pointer::<P>(unaligned, "free-test"),
             PointerLookup::Invalid
         ));
         crate::Rimalloc.deallocate(ptr.cast(), layout);
@@ -181,19 +184,19 @@ fn free_validation_covers_guarded_pointer_lookup() {
 #[test]
 fn validated_free_of_a_guarded_allocation_marks_its_block_guarded() {
     std::thread::spawn(|| unsafe {
-        crate::allocator::init::thread_init();
-        *crate::allocator::init::default_theap()
+        crate::allocator::init::thread_init::<P>();
+        *crate::allocator::init::default_theap::<P>()
             .as_ref()
             .guarded_ptr() =
             crate::allocator::alloc::GuardedSampler::from_clamped(1, 131_072, 1, 1);
-        let p = crate::allocator::alloc::malloc(3000);
+        let p = crate::allocator::alloc::malloc::<P>(3000);
         assert!(!p.is_null());
 
-        let validated = validate_pointer(p, "free")
-            .prepare_free()
+        let validated = validate_pointer::<P>(p, "free")
+            .prepare_free::<P>()
             .expect("live guarded allocation");
         assert!(validated.block().is_guarded());
-        validated.free();
+        validated.free::<P>();
     })
     .join()
     .unwrap();
@@ -201,13 +204,13 @@ fn validated_free_of_a_guarded_allocation_marks_its_block_guarded() {
 
 #[test]
 fn free_route_covers_local_remote_and_abandoned_owners() {
-    let current = ThreadId::new(current_thread_id()).expect("current thread id is valid");
+    let current = ThreadId::new(current_thread_id::<P>()).expect("current thread id is valid");
 
     let mut local = FreeFixture::new(current_thread_owner(), PageFlags::new(0).unwrap());
     unsafe {
         let validated = LivePtr::new_unchecked(local.page(), local.user(0))
             .locate_for_free()
-            .prepare_free();
+            .prepare_free::<P>();
         assert_eq!(validated.block().block().as_ptr(), local.block(0).as_ptr());
         assert!(matches!(
             local
@@ -233,7 +236,7 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     unsafe {
         let validated = LivePtr::new_unchecked(remote.page(), remote.user(0))
             .locate_for_free()
-            .prepare_free();
+            .prepare_free::<P>();
         assert_eq!(validated.block().block().as_ptr(), remote.block(0).as_ptr());
         assert!(matches!(
             remote
@@ -253,7 +256,7 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     unsafe {
         let validated = LivePtr::new_unchecked(abandoned.page(), abandoned.user(0))
             .locate_for_free()
-            .prepare_free();
+            .prepare_free::<P>();
         assert_eq!(
             validated.block().block().as_ptr(),
             abandoned.block(0).as_ptr()
@@ -273,47 +276,49 @@ fn free_routes_flagged_pages_through_generic_free() {
         // Interior pointers: an over-aligned small allocation lands inside its block.
         let mut aligned = std::vec::Vec::new();
         let interior = loop {
-            let p = alloc_aligned(40, 128);
+            let p = alloc_aligned::<P>(40, 128);
             assert!(!p.is_null());
-            let page = page_map::lookup(p).expect("allocated page");
+            let page = page_map::lookup::<P, _>(p).expect("allocated page");
             if page.as_live().has_interior_pointers() {
                 break p;
             }
             aligned.push(p);
             assert!(aligned.len() < 64, "no interior-pointer page produced");
         };
-        let page = page_map::lookup(interior).expect("interior page");
+        let page = page_map::lookup::<P, _>(interior).expect("interior page");
         let used = page.as_held().used().get();
-        free(interior);
+        free::<P>(interior);
         assert_eq!(page.as_held().used().get(), used - 1);
         for p in aligned {
-            free(p);
+            free::<P>(p);
         }
 
         // A filled page goes to the full queue, waits at the end of its own
         // queue (`page_full_retain`), or is abandoned once other threads exist.
-        let blocks: std::vec::Vec<_> = (0..512).map(|_| malloc(1024)).collect();
-        let page_ptr = page_map::lookup(blocks[0]).expect("allocated page");
+        let blocks: std::vec::Vec<_> = (0..512).map(|_| malloc::<P>(1024)).collect();
+        let page_ptr = page_map::lookup::<P, _>(blocks[0]).expect("allocated page");
         if page_ptr.as_live().is_in_full() {
             let used = page_ptr.as_held().used().get();
-            free(blocks[0]);
+            free::<P>(blocks[0]);
             assert_eq!(page_ptr.as_held().used().get(), used - 1);
             assert!(!page_ptr.as_live().is_in_full());
         } else if page_ptr.as_live().is_abandoned() {
-            free(blocks[0]);
+            free::<P>(blocks[0]);
         } else {
             // Waiting: still this thread's, so the free is a local one.
             let used = page_ptr.as_held().used().get();
-            free(blocks[0]);
+            free::<P>(blocks[0]);
             assert_eq!(page_ptr.as_held().used().get(), used - 1);
         }
         for p in blocks.into_iter().skip(1) {
-            free(p);
+            free::<P>(p);
         }
 
         // Abandoned: the owner thread exits before the free.
-        let p = std::thread::spawn(|| malloc(64) as usize).join().unwrap() as *mut c_void;
-        free(p);
+        let p = std::thread::spawn(|| malloc::<P>(64) as usize)
+            .join()
+            .unwrap() as *mut c_void;
+        free::<P>(p);
     }
 }
 
@@ -325,7 +330,7 @@ fn free_checks_cover_double_free_detection() {
         let page = fixture.page();
         let block = fixture.block(0);
         page.as_held().set_free(AvailableFreeList::from_head(block));
-        assert!(page.as_held().scan_lists_for_double_free(block));
+        assert!(page.as_held().scan_lists_for_double_free::<P>(block));
     }
 }
 
@@ -344,10 +349,13 @@ fn prop_macos_classify_allocation_rejects_interior_and_foreign_ptrs() {
 
     // Null and stack/foreign pointers must always be rejected.
     unsafe {
-        assert_eq!(macos_classify_allocation(ptr::null()), None);
-        assert_eq!(macos_classify_allocation(stack_buf.as_ptr().cast()), None);
+        assert_eq!(macos_classify_allocation::<P>(ptr::null()), None);
         assert_eq!(
-            macos_classify_allocation(stack_buf.as_ptr().add(17).cast()),
+            macos_classify_allocation::<P>(stack_buf.as_ptr().cast()),
+            None
+        );
+        assert_eq!(
+            macos_classify_allocation::<P>(stack_buf.as_ptr().add(17).cast()),
             None
         );
     }
@@ -360,23 +368,23 @@ fn prop_macos_classify_allocation_rejects_interior_and_foreign_ptrs() {
             _ => rng.gen_range(4097..=32_768),
         };
         unsafe {
-            let p = malloc(size);
+            let p = malloc::<P>(size);
             assert!(!p.is_null());
-            let page = page_map::lookup(p).expect("allocated page");
-            let classified = macos_classify_allocation(p);
-            let expected_usable = usable_size(p);
+            let page = page_map::lookup::<P, _>(p).expect("allocated page");
+            let classified = macos_classify_allocation::<P>(p);
+            let expected_usable = usable_size::<P>(p);
             assert_eq!(classified, Some(expected_usable));
 
             if !page.as_live().has_interior_pointers() && expected_usable > 1 {
                 let interior_off = rng.gen_range(1..expected_usable);
                 let interior = p.cast::<u8>().add(interior_off).cast::<c_void>();
                 assert_eq!(
-                    macos_classify_allocation(interior),
+                    macos_classify_allocation::<P>(interior),
                     None,
                     "interior offset {interior_off} in size={size} block was falsely accepted"
                 );
             }
-            free(p);
+            free::<P>(p);
         }
     }
 }
@@ -390,17 +398,17 @@ fn validate_pointer_accepts_odd_offset_aligned_allocation() {
     use crate::allocator::alloc::aligned::alloc_aligned_at;
 
     unsafe {
-        let p = alloc_aligned_at(64, 64, 3);
+        let p = alloc_aligned_at::<P>(64, 64, 3);
         assert!(!p.is_null());
         assert_eq!((p as usize + 3) % 64, 0);
         assert_ne!((p as usize) % core::mem::size_of::<usize>(), 0);
-        assert!(usable_size(p) >= 64);
-        let lookup = validate_pointer(p, "test_offset_aligned");
+        assert!(usable_size::<P>(p) >= 64);
+        let lookup = validate_pointer::<P>(p, "test_offset_aligned");
         assert!(matches!(
             lookup,
             crate::allocator::free::PointerLookup::Valid(_)
         ));
-        free(p);
+        free::<P>(p);
     }
 }
 
@@ -415,7 +423,7 @@ fn cross_thread_free_does_not_adopt_an_abandoned_page_into_an_empty_queue() {
     use crate::allocator::scalar::PageReclaimOnFree;
     use std::sync::mpsc;
     // Keeps the mode as it is while the test runs.
-    let _options = crate::allocator::options::OptionOverrides::lock();
+    let _options = crate::allocator::options::OptionOverrides::lock::<P>();
     if reclaim_on_free_mode() != PageReclaimOnFree::SameThreadOnly {
         return;
     }
@@ -424,12 +432,13 @@ fn cross_thread_free_does_not_adopt_an_abandoned_page_into_an_empty_queue() {
     let owner = std::thread::spawn(move || unsafe {
         // Fill pages of one size until one is abandoned (none is under a
         // configuration that never abandons: then there is nothing to test).
-        let blocks: std::vec::Vec<usize> = (0..64 * 16).map(|_| malloc(1000) as usize).collect();
+        let blocks: std::vec::Vec<usize> =
+            (0..64 * 16).map(|_| malloc::<P>(1000) as usize).collect();
         let on_abandoned: std::vec::Vec<usize> = blocks
             .iter()
             .copied()
             .filter(|&b| {
-                page_map::lookup(b as *mut c_void)
+                page_map::lookup::<P, _>(b as *mut c_void)
                     .unwrap()
                     .as_live()
                     .is_abandoned()
@@ -442,12 +451,12 @@ fn cross_thread_free_does_not_adopt_an_abandoned_page_into_an_empty_queue() {
         freed_rx.recv().unwrap();
         // The page's own thread frees into it: that reclaims it.
         if let [_, second] = on_abandoned[..] {
-            let page = page_map::lookup(second as *mut c_void).unwrap();
-            free(second as *mut c_void);
+            let page = page_map::lookup::<P, _>(second as *mut c_void).unwrap();
+            free::<P>(second as *mut c_void);
             assert!(!page.as_live().is_abandoned());
             assert_eq!(
                 page.as_held().theap(),
-                crate::allocator::init::default_theap()
+                crate::allocator::init::default_theap::<P>()
             );
         }
     });
@@ -458,18 +467,18 @@ fn cross_thread_free_does_not_adopt_an_abandoned_page_into_an_empty_queue() {
     };
     std::thread::spawn(move || unsafe {
         // An initialized thread that holds no page of that size.
-        let other = malloc(64);
+        let other = malloc::<P>(64);
         let p = first as *mut c_void;
-        let page = page_map::lookup(p).unwrap();
-        let me = crate::allocator::init::default_theap();
+        let page = page_map::lookup::<P, _>(p).unwrap();
+        let me = crate::allocator::init::default_theap::<P>();
         let bin = crate::allocator::page::bin_from_block_size(page.as_live().block_size());
         assert_eq!(me.as_ref().page_queue(bin).as_ref().count(), 0);
-        free(p);
+        free::<P>(p);
         assert!(
             page.as_live().is_abandoned(),
             "another thread's free adopted the page"
         );
-        free(other);
+        free::<P>(other);
     })
     .join()
     .unwrap();
@@ -488,23 +497,23 @@ fn cross_thread_reclaim_adopts_an_os_backed_page() {
     use std::vec::Vec;
 
     const SIZE: usize = 2048;
-    let mut options = OptionOverrides::lock();
-    options.set(OptionId::PageReclaimOnFree, 1);
-    options.set_enabled(OptionId::DisallowArenaAlloc, true);
+    let mut options = OptionOverrides::lock::<P>();
+    options.set::<P>(OptionId::PageReclaimOnFree, 1);
+    options.set_enabled::<P>(OptionId::DisallowArenaAlloc, true);
     // A sampled guarded block would not share its page with the other one.
     #[cfg(feature = "guarded")]
-    options.set(OptionId::GuardedSampleRate, 0);
+    options.set::<P>(OptionId::GuardedSampleRate, 0);
 
     // SAFETY: only called on live blocks, whose page stays registered.
-    let page_of = |block: usize| unsafe { page_map::lookup(block as *mut c_void) }.unwrap();
+    let page_of = |block: usize| unsafe { page_map::lookup::<P, _>(block as *mut c_void) }.unwrap();
     // Only a thread that has allocated reclaims.
-    let mine = malloc(SIZE);
+    let mine = malloc::<P>(SIZE);
     // The thread leaves an OS-backed page with most of its blocks free. It may
     // first be given blocks of arena pages that other tests abandoned.
     let blocks = std::thread::spawn(move || {
         let (mut blocks, mut others) = (Vec::new(), Vec::new());
         while blocks.len() < 2 {
-            let block = malloc(SIZE) as usize;
+            let block = malloc::<P>(SIZE) as usize;
             // SAFETY: the block is live, and its page this thread's.
             if unsafe { page_of(block).as_held() }.memid().is_arena() {
                 others.push(block);
@@ -514,7 +523,7 @@ fn cross_thread_reclaim_adopts_an_os_backed_page() {
         }
         for block in others {
             // SAFETY: a live block, freed once.
-            unsafe { free(block as *mut c_void) };
+            unsafe { free::<P>(block as *mut c_void) };
         }
         blocks
     })
@@ -527,11 +536,11 @@ fn cross_thread_reclaim_adopts_an_os_backed_page() {
         assert_eq!(page, page_of(blocks[1]));
         assert!(page.as_live().is_abandoned());
 
-        free(blocks[0] as *mut c_void);
+        free::<P>(blocks[0] as *mut c_void);
         assert!(!page.as_live().is_abandoned());
-        assert_eq!(page.as_held().theap(), default_theap());
+        assert_eq!(page.as_held().theap(), default_theap::<P>());
 
-        free(blocks[1] as *mut c_void);
-        free(mine);
+        free::<P>(blocks[1] as *mut c_void);
+        free::<P>(mine);
     }
 }

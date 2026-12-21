@@ -3,6 +3,7 @@
 mod subproc;
 mod thread;
 mod tls;
+use core::any::TypeId;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -20,8 +21,10 @@ use crate::allocator::thread_heap::{StaticThreadHeap, ThreadHeap, ThreadHeapPtr,
 use crate::allocator::thread_local;
 use crate::internal::atomic::{ReentrantOnce, SyncCell, SyncSentinel};
 use crate::internal::random::RandomCtx;
+use crate::pal::{Memory as _, Pal, Services as _, Threads as _, Tls as _};
 pub(crate) use subproc::{
-    current as current_subproc, heap_main, heap_main_stats, subproc_stats, visit_heaps,
+    current as current_subproc, heap_main, heap_main_ptr, heap_main_stats, subproc_stats,
+    visit_heaps,
 };
 pub(crate) use thread::{
     default_safe as default_theap_safe, done as thread_done, init as thread_init,
@@ -29,7 +32,7 @@ pub(crate) use thread::{
 };
 pub(crate) use tls::{
     default_theap, empty_theap, main_theap_tls_peek, main_theap_tls_set, theap_cached_set,
-    thread_is_initialized,
+    thread_id, thread_is_initialized,
 };
 
 static PROCESS_INIT: ReentrantOnce = ReentrantOnce::new();
@@ -106,6 +109,29 @@ static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta::new_main(static_a
 )));
 
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static BOUND_PAL_READY: AtomicBool = AtomicBool::new(false);
+static BOUND_PAL: SyncCell<Option<TypeId>> = SyncCell::new(None);
+
+/// Enforces `Pal` obligation 11: at most one `Pal` type is used in a process.
+#[inline]
+pub(crate) fn check_bound_pal<P: Pal>() {
+    if BOUND_PAL_READY.load(Ordering::Acquire) {
+        // SAFETY: `BOUND_PAL` is written once inside `PROCESS_INIT` before
+        // `BOUND_PAL_READY` is published with `Release`, and never mutated after.
+        if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
+            P::Services::abort();
+        }
+    }
+}
+
+fn bind_pal<P: Pal>() {
+    // SAFETY: called strictly once inside `PROCESS_INIT.call_once::<P>` before
+    // `BOUND_PAL_READY` is stored with `Release`.
+    unsafe {
+        *BOUND_PAL.as_ptr() = Some(TypeId::of::<P>());
+    }
+    BOUND_PAL_READY.store(true, Ordering::Release);
+}
 
 #[inline]
 pub(crate) fn is_process_initialized() -> bool {
@@ -113,19 +139,19 @@ pub(crate) fn is_process_initialized() -> bool {
 }
 
 #[inline(never)]
-pub(crate) fn current_thread_id() -> usize {
-    tls::current_thread_id()
+pub(crate) fn current_thread_id<P: Pal>() -> usize {
+    tls::current_thread_id::<P>()
 }
 
 #[inline(always)]
-fn is_main_thread_fast() -> bool {
+pub(crate) fn is_main_thread_tid(tid: usize) -> bool {
     let main_tid = MAIN_THREAD_ID.load(Ordering::Acquire);
-    main_tid == 0 || main_tid == tls::current_thread_id()
+    main_tid == 0 || main_tid == tid
 }
 
-#[inline(never)]
-pub(crate) fn is_main_thread() -> bool {
-    is_main_thread_fast()
+#[inline(always)]
+fn is_main_thread_fast<P: Pal>() -> bool {
+    is_main_thread_tid(tls::current_thread_id::<P>())
 }
 
 #[inline(never)]
@@ -133,9 +159,9 @@ pub(crate) fn is_preloading() -> bool {
     OS_PRELOADING.load(Ordering::Relaxed)
 }
 
-fn init_main_heap() {
+fn init_main_heap<P: Pal>() {
     static HEAP_MAIN_INIT: ReentrantOnce = ReentrantOnce::new();
-    HEAP_MAIN_INIT.call_once(|| {
+    HEAP_MAIN_INIT.call_once::<P>(|| {
         // SAFETY: serialized one-time initialization of the static main heap
         // before any concurrent caller observes `HEAP_MAIN_INIT` as complete.
         unsafe {
@@ -143,42 +169,43 @@ fn init_main_heap() {
             let _ = heap
                 .as_ref()
                 .thread_heaps_list()
-                .lock()
+                .lock::<P>()
                 .push_front(ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()).as_non_null());
-            thread::theap_main_init();
-            subproc::main_init();
-            thread::tld_main_init();
+            thread::theap_main_init::<P>();
+            subproc::main_init::<P>();
+            thread::tld_main_init::<P>();
         }
     });
 }
 
-unsafe fn process_init_inner() {
-    PROCESS_INIT.call_once(|| {
+unsafe fn process_init_inner<P: Pal>() {
+    PROCESS_INIT.call_once::<P>(|| {
         unsafe {
+            bind_pal::<P>();
             PROCESS_INITIALIZED.store(true, Ordering::Release);
-            subproc::main_init();
+            subproc::main_init::<P>();
             #[cfg(rimalloc_os_process)]
-            stats::init();
-            os::init();
-            init_main_heap();
+            stats::init::<P>();
+            os::init::<P>();
+            init_main_heap::<P>();
             // With no page allocator the page map is carved from the first
             // donated region, when one arrives.
-            if crate::pal::os_alloc_available() {
-                let _ = page_map::init();
+            if P::Memory::os_alloc_available_runtime() {
+                let _ = page_map::init::<P>();
             }
-            crate::pal::tls_process_init();
-            unsafe extern "C" fn thread_done_cb(token: *mut core::ffi::c_void) {
+            P::Tls::process_init();
+            unsafe extern "C" fn thread_done_cb<P: Pal>(token: *mut core::ffi::c_void) {
                 if !token.is_null() {
                     // SAFETY: `token` was armed by `ThreadHeapPtr::set_as_default`.
-                    unsafe { thread_done(token.cast::<ThreadHeap>()) };
+                    unsafe { thread_done::<P>(token.cast::<ThreadHeap>()) };
                 }
             }
-            crate::pal::thread_exit_hook_install(thread_done_cb);
+            P::Threads::exit_hook_install(thread_done_cb::<P>);
             // `thread::init_default()` assigns the static `theap_main` when this
             // thread owns `tld_main`, or allocates an ordinary TLD/theap if
             // another thread claimed `init_main_heap()` first.
-            if !thread_is_initialized() && thread::init_default().is_some() {
-                heap_main_stats().threads.increase(1);
+            if !thread_is_initialized::<P>() && thread::init_default::<P>().is_some() {
+                heap_main_stats::<P>().threads.increase(1);
             }
         }
     });
@@ -195,22 +222,22 @@ static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
 /// # Safety
 ///
 /// Must be called after `process_init_inner()` has initialized `theap_main`.
-unsafe fn reinit_main_random_if_weak() {
+unsafe fn reinit_main_random_if_weak<P: Pal>() {
     // SAFETY: `THEAP_MAIN` is a live `'static` `SyncCell`.
     let theap = unsafe { ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()) };
     if MAIN_RANDOM_REINIT.is_done()
-        || !is_main_thread_fast()
+        || !is_main_thread_fast::<P>()
         || !unsafe { theap.as_ref().is_initialized() }
     {
         return;
     }
-    MAIN_RANDOM_REINIT.call_once(|| {
+    MAIN_RANDOM_REINIT.call_once::<P>(|| {
         // SAFETY: only the main thread reaches this once-block, after
         // `THEAP_MAIN` is initialized, so mutating `THEAP_MAIN.random` cannot
         // race with concurrent worker threads.
         unsafe {
-            if !(*theap.as_ref().random_ptr()).reinit_if_weak() {
-                warning_message(format_args!("unable to use secure randomness\n"));
+            if !(*theap.as_ref().random_ptr()).reinit_if_weak::<P>() {
+                warning_message::<P>(format_args!("unable to use secure randomness\n"));
             }
         }
     });
@@ -219,28 +246,34 @@ unsafe fn reinit_main_random_if_weak() {
 /// # Safety
 /// Process-global initialization entry point (also invoked by the loader attach hook).
 #[inline(never)]
-pub(crate) unsafe fn process_init() {
+pub(crate) unsafe fn process_init<P: Pal>() {
+    check_bound_pal::<P>();
+    #[cfg(debug_assertions)]
+    crate::internal::install_debug_fail_handler(options::debug_assert_fail_handler::<P>);
+    #[cfg(rimalloc_model_trace)]
+    crate::internal::install_trace_thread_id(current_thread_id::<P>);
     // Before the first atomic read-modify-write: a build that uses an
     // instruction this CPU lacks stops here with a message, not on a fault.
-    if let Some(message) = crate::pal::missing_cpu_feature() {
-        crate::pal::write_stderr(message.as_bytes());
-        crate::pal::abort();
+    if let Some(message) = P::Services::missing_cpu_feature() {
+        P::Services::write_stderr(message.as_bytes());
+        P::Services::abort();
     }
     OS_PRELOADING.store(false, Ordering::Relaxed);
-    unsafe { process_init_inner() };
-    init_main_heap();
-    OPTIONS_POST_INIT.call_once(options::post_init);
+    unsafe { process_init_inner::<P>() };
+    check_bound_pal::<P>();
+    init_main_heap::<P>();
+    OPTIONS_POST_INIT.call_once::<P>(options::post_init::<P>);
     // SAFETY: `process_init_inner()` initialized `theap_main` above.
-    unsafe { reinit_main_random_if_weak() };
+    unsafe { reinit_main_random_if_weak::<P>() };
     // Registered after initialization: registration may allocate.
     // On macOS interposition builds, libmalloc drives fork quiescence in
     // subsystem order through the zone introspection hooks (`force_lock`, `force_unlock`, `reinit_lock`)
     // instead of `pthread_atfork` (which would run ahead of `libobjc`/`dyld`).
-    if cfg!(not(rimalloc_osx_interpose)) {
+    if cfg!(all(not(miri), not(rimalloc_osx_interpose))) {
         static FORK_HANDLERS_REGISTERED: AtomicBool = AtomicBool::new(false);
         if !FORK_HANDLERS_REGISTERED.swap(true, Ordering::AcqRel) {
-            crate::pal::register_fork_handlers(
-                crate::internal::atomic::fork_prepare,
+            P::Services::register_fork_handlers(
+                crate::internal::atomic::fork_prepare::<P>,
                 crate::internal::atomic::fork_reopen,
                 crate::internal::atomic::fork_reopen,
             );
@@ -292,7 +325,7 @@ pub(crate) fn interposed_alloc() -> InterposedAlloc {
 /// # Safety
 /// Public C ABI wrapper for process-global teardown.
 #[cfg(rimalloc_os_process)]
-pub(crate) unsafe fn process_done() {
+pub(crate) unsafe fn process_done<P: Pal>() {
     if !PROCESS_INITIALIZED.load(Ordering::Acquire) {
         return;
     }
@@ -301,24 +334,24 @@ pub(crate) unsafe fn process_done() {
     }
 
     unsafe {
-        let destroy_on_exit = options::destroy_on_exit();
+        let destroy_on_exit = options::destroy_on_exit::<P>();
         if destroy_on_exit {
-            thread_local::done();
-            crate::pal::thread_exit_hook_remove();
-            subproc::unsafe_destroy_all();
+            thread_local::done::<P>();
+            P::Threads::exit_hook_remove();
+            subproc::unsafe_destroy_all::<P>();
         }
         // Destroying the heaps folds their counters into the static main
         // heap's, which outlives them; fold those into the subprocess either
         // way, so that the exit statistics include them.
-        heap_main().merge_stats_to_subproc();
-        if options::show_stats() || options::verbose() {
-            stats::print_subproc();
+        heap_main::<P>().merge_stats_to_subproc();
+        if options::show_stats::<P>() || options::verbose::<P>() {
+            stats::print_subproc::<P>();
         }
         // Only release process-wide TLS keys/indices when the caller opted into
         // destructive teardown; during normal exit detached threads and later
         // destructors may still invoke the allocator.
         if destroy_on_exit {
-            crate::pal::tls_process_done();
+            P::Tls::process_done();
         }
         OS_PRELOADING.store(true, Ordering::Release);
     }
@@ -327,11 +360,16 @@ pub(crate) unsafe fn process_done() {
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::allocator::thread_heap::ThreadHeapPtr;
+    use crate::pal::ActivePal as P;
+
     #[cfg(all(target_os = "linux", not(rimalloc_pal = "hooks")))]
     #[test]
     fn process_init_initializes_large_page_config() {
-        unsafe { super::process_init() };
-        assert!(crate::allocator::os::can_use_large_page(1 << 30, 2 << 20));
+        unsafe { super::process_init::<P>() };
+        assert!(crate::allocator::os::can_use_large_page::<P>(
+            1 << 30,
+            2 << 20
+        ));
     }
 
     /// Reruns the test with this full path in a process of its own, with `marker`
@@ -360,22 +398,22 @@ pub(crate) mod tests {
             return;
         }
         unsafe {
-            super::process_init();
+            super::process_init::<P>();
             assert_eq!(interposed_alloc(), InterposedAlloc::Allocator);
-            let before = crate::allocator::alloc::malloc(64);
+            let before = crate::allocator::alloc::malloc::<P>(64);
             assert!(!before.is_null());
-            super::process_done();
+            super::process_done::<P>();
             assert_eq!(interposed_alloc(), InterposedAlloc::Allocator);
             // Far more blocks than the bootstrap allocator has slots.
             let mut blocks = [core::ptr::null_mut(); 1024];
             for block in &mut blocks {
-                *block = crate::allocator::alloc::malloc(256);
+                *block = crate::allocator::alloc::malloc::<P>(256);
                 assert!(!block.is_null());
             }
             for block in blocks {
-                crate::allocator::free::free(block);
+                crate::allocator::free::free::<P>(block);
             }
-            crate::allocator::free::free(before);
+            crate::allocator::free::free::<P>(before);
         }
     }
 
@@ -388,10 +426,10 @@ pub(crate) mod tests {
             return;
         }
         unsafe {
-            super::process_init();
-            let mut options = crate::allocator::options::OptionOverrides::lock();
-            options.set_enabled(crate::allocator::options::OptionId::DestroyOnExit, true);
-            super::process_done();
+            super::process_init::<P>();
+            let mut options = crate::allocator::options::OptionOverrides::lock::<P>();
+            options.set_enabled::<P>(crate::allocator::options::OptionId::DestroyOnExit, true);
+            super::process_done::<P>();
             let state = interposed_alloc();
             // The heaps are gone, and with them anything this process had
             // allocated from them: leave without running any more of it.
@@ -407,7 +445,7 @@ pub(crate) mod tests {
     /// random generator is seeded.
     #[test]
     fn main_theap_initialization_applies_options_and_random() {
-        unsafe { super::process_init() };
+        unsafe { super::process_init::<P>() };
         // SAFETY: process initialization has completed; these reads observe settled fields.
         unsafe {
             let theap = super::THEAP_MAIN.as_ptr();
@@ -418,7 +456,7 @@ pub(crate) mod tests {
                     .is_static()
             );
             assert!((*ThreadHeapPtr::new_unchecked(theap).as_ref().random_ptr()).is_initialized());
-            let retain = crate::allocator::options::thread_heap_policy().page_full_retain();
+            let retain = crate::allocator::options::thread_heap_policy::<P>().page_full_retain();
             assert_eq!(
                 ThreadHeapPtr::new_unchecked(theap)
                     .as_ref()
@@ -431,21 +469,23 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_theap_main_tls_is_thread_local() {
-        let previous = super::main_theap_tls_peek();
+        let previous = super::main_theap_tls_peek::<P>();
         let marker = super::empty_theap();
         let marker_addr = marker.as_ptr() as usize;
 
-        super::main_theap_tls_set(Some(marker));
-        assert_eq!(super::main_theap_tls_peek(), Some(marker));
+        super::main_theap_tls_set::<P>(Some(marker));
+        assert_eq!(super::main_theap_tls_peek::<P>(), Some(marker));
 
         let child = std::thread::spawn(move || {
             let marker = crate::allocator::thread_heap::ThreadHeapPtr::new(
                 marker_addr as *mut crate::allocator::thread_heap::ThreadHeap,
             );
-            let before = super::main_theap_tls_peek().map_or(0, |theap| theap.as_ptr() as usize);
-            super::main_theap_tls_set(marker);
-            let after = super::main_theap_tls_peek().map_or(0, |theap| theap.as_ptr() as usize);
-            super::main_theap_tls_set(None);
+            let before =
+                super::main_theap_tls_peek::<P>().map_or(0, |theap| theap.as_ptr() as usize);
+            super::main_theap_tls_set::<P>(marker);
+            let after =
+                super::main_theap_tls_peek::<P>().map_or(0, |theap| theap.as_ptr() as usize);
+            super::main_theap_tls_set::<P>(None);
             (before, after)
         })
         .join()
@@ -453,8 +493,48 @@ pub(crate) mod tests {
 
         assert_ne!(child.0, marker_addr);
         assert_eq!(child.1, marker_addr);
-        assert_eq!(super::main_theap_tls_peek(), Some(marker));
+        assert_eq!(super::main_theap_tls_peek::<P>(), Some(marker));
 
-        super::main_theap_tls_set(previous);
+        super::main_theap_tls_set::<P>(previous);
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn second_pal_in_same_process_aborts() {
+        use crate::pal::Pal;
+
+        struct SecondPal;
+        // SAFETY: identical behavior to `P`, distinct `TypeId` to exercise the
+        // single-PAL-per-process guard.
+        unsafe impl Pal for SecondPal {
+            type Tls = <P as Pal>::Tls;
+            type Memory = <P as Pal>::Memory;
+            type Lock = <P as Pal>::Lock;
+            type Threads = <P as Pal>::Threads;
+            type Services = <P as Pal>::Services;
+            const SIMD_ZERO: bool = <P as Pal>::SIMD_ZERO;
+        }
+
+        const CHILD_ENV: &str = "RIMALLOC_TEST_SECOND_PAL_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            unsafe {
+                super::process_init::<P>();
+                super::process_init::<SecondPal>();
+            }
+            return;
+        }
+
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .env(CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "allocator::init::tests::second_pal_in_same_process_aborts",
+            ])
+            .status()
+            .expect("spawn child");
+        assert!(
+            !status.success(),
+            "binding a second Pal type in the same process must abort, got {status}"
+        );
     }
 }

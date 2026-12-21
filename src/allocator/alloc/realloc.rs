@@ -19,7 +19,7 @@ use crate::allocator::ptr::UserPtr;
 use crate::allocator::thread_heap::{HeapToken, ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, alloc_debug_assert};
-use crate::pal::{memcpy_fast, memset_fast};
+use crate::pal::{Pal, memcpy_fast, memset_fast};
 
 #[cfg(rimalloc_export_msvc_aliases)]
 use super::calloc_layout_or_report;
@@ -37,17 +37,17 @@ impl AllocatedBlock {
     /// `self` must be the block this thread has just allocated for the
     /// reallocation, without zeroing, and nothing may have been freed to its page
     /// since.
-    unsafe fn zero_grown_tail(self, preserved: usize) {
+    unsafe fn zero_grown_tail<P: Pal>(self, preserved: usize) {
         let (usable, page_ptr) = if !PADDING_ENABLED && !GUARDED_MODE && self.usable != 0 {
             if preserved >= self.usable {
                 return;
             }
             // SAFETY: `self` is a live allocation of this allocator.
-            let page_ptr = unsafe { page_map::lookup(self.as_ptr()).unwrap_unchecked() };
+            let page_ptr = unsafe { page_map::lookup::<P, _>(self.as_ptr()).unwrap_unchecked() };
             (self.usable, page_ptr)
         } else {
             // SAFETY: `self` is a live allocation of this allocator.
-            let Some(page_ptr) = (unsafe { page_map::lookup(self.as_ptr()) }) else {
+            let Some(page_ptr) = (unsafe { page_map::lookup::<P, _>(self.as_ptr()) }) else {
                 alloc_debug_assert!(false);
                 return;
             };
@@ -55,7 +55,7 @@ impl AllocatedBlock {
             // lookup found its page.
             let live =
                 unsafe { LivePtr::new_unchecked(page_ptr, UserPtr::new_unchecked(self.as_ptr())) };
-            let usable = live.usable_size().get();
+            let usable = live.usable_size::<P>().get();
             if preserved >= usable {
                 return;
             }
@@ -79,7 +79,7 @@ impl AllocatedBlock {
         // SAFETY: `preserved..usable` lies inside the new block.
         unsafe {
             let tail = self.as_ptr().add(preserved);
-            memset_fast(tail, 0, rest);
+            memset_fast::<P>(tail, 0, rest);
             tracking::mem_defined(tail, usable - preserved);
         }
     }
@@ -91,19 +91,19 @@ impl AllocatedBlock {
 /// allocation metadata must remain stable for this call, with no concurrent
 /// free or reallocation of `p`.
 #[cfg(rimalloc_export_msvc_aliases)]
-pub(crate) unsafe fn try_expand_in_place(p: *mut c_void, newsize: usize) -> *mut c_void {
+pub(crate) unsafe fn try_expand_in_place<P: Pal>(p: *mut c_void, newsize: usize) -> *mut c_void {
     if PADDING_ENABLED || p.is_null() {
         return core::ptr::null_mut();
     }
     // SAFETY: the caller supplies a live compatible allocator allocation;
     // its stable metadata permits deriving the owning page from `p`.
-    let Some(page) = (unsafe { page_map::lookup(p) }) else {
+    let Some(page) = (unsafe { page_map::lookup::<P, _>(p) }) else {
         return core::ptr::null_mut();
     };
     // SAFETY: the caller's contract: `p` is a live allocation of the caller's,
     // and the lookup found its page.
     let size = unsafe { LivePtr::new_unchecked(page, UserPtr::new_unchecked(p.cast::<u8>())) }
-        .usable_size();
+        .usable_size::<P>();
     if newsize > size.get() {
         return core::ptr::null_mut();
     }
@@ -122,7 +122,7 @@ pub(crate) unsafe fn try_expand_in_place(p: *mut c_void, newsize: usize) -> *mut
 /// freshly allocated, unzeroed block from this allocator with no frees to its
 /// page before returning.
 #[inline(always)]
-pub(crate) unsafe fn finish_realloc_move(
+pub(crate) unsafe fn finish_realloc_move<P: Pal>(
     old: Option<OldAllocation>,
     layout: LayoutRequest,
     alloc_dest: impl FnOnce(LayoutRequest) -> Option<AllocatedBlock>,
@@ -134,7 +134,7 @@ pub(crate) unsafe fn finish_realloc_move(
     let copysize = old.map_or(0, |old| old.usable().get().min(newsize));
     if layout.zeroed() == Zeroed::Yes {
         // SAFETY: `block` was just allocated unzeroed and its page is untouched since.
-        unsafe { block.zero_grown_tail(copysize) };
+        unsafe { block.zero_grown_tail::<P>(copysize) };
     } else if newsize == 0 {
         // SAFETY: `block` is the newly allocated writable block.
         unsafe { *block.as_ptr() = 0 };
@@ -147,7 +147,7 @@ pub(crate) unsafe fn finish_realloc_move(
         unsafe {
             tracking::mem_defined(p, copysize);
             memcpy_fast(block.as_ptr(), p, copysize);
-            free(p.cast());
+            free::<P>(p.cast());
         }
         old.usable().get()
     } else {
@@ -167,7 +167,7 @@ impl HeapToken<'_> {
     /// success it remains the returned allocation. On moved success this call copies
     /// the preserved prefix and frees the old allocation before returning the new one.
     #[inline(always)]
-    unsafe fn realloc_validated(
+    unsafe fn realloc_validated<P: Pal>(
         self,
         old: Option<OldAllocation>,
         layout: LayoutRequest,
@@ -192,8 +192,8 @@ impl HeapToken<'_> {
         // SAFETY: the caller keeps the current-thread heap's local allocation state
         // exclusive and `layout` is validated.
         unsafe {
-            finish_realloc_move(old, layout, |dest_layout| {
-                self.alloc_request(dest_layout, None)
+            finish_realloc_move::<P>(old, layout, |dest_layout| {
+                self.alloc_request::<P>(dest_layout, None)
             })
         }
     }
@@ -217,17 +217,17 @@ pub(crate) enum ReallocTarget {
 /// long as the returned `OldAllocation` is used. Diagnostic callbacks and their
 /// opaque arguments must remain valid, must not incompatibly reenter allocator
 /// state, and must not unwind.
-pub(crate) unsafe fn resolve_realloc_target(p: *mut c_void) -> ReallocTarget {
+pub(crate) unsafe fn resolve_realloc_target<P: Pal>(p: *mut c_void) -> ReallocTarget {
     if p.is_null() {
         return ReallocTarget::Fresh;
     }
     // SAFETY: the caller keeps this nonnull allocator allocation and its
     // metadata stable through use of the returned witness.
-    let lookup = unsafe { validate_pointer(p, "realloc") };
+    let lookup = unsafe { validate_pointer::<P>(p, "realloc") };
     let PointerLookup::Valid(located) = lookup else {
         return ReallocTarget::Invalid;
     };
-    ReallocTarget::Existing(OldAllocation::from_located(located))
+    ReallocTarget::Existing(OldAllocation::from_located::<P>(located))
 }
 
 impl ThreadHeapPtr {
@@ -246,24 +246,24 @@ impl ThreadHeapPtr {
     /// `p` requests a new allocation. An in-place success returns the still-live old allocation; a
     /// moved success copies the preserved prefix, frees the old allocation, and returns the new one.
     #[inline(always)]
-    pub(crate) unsafe fn realloc_layout(
+    pub(crate) unsafe fn realloc_layout<P: Pal>(
         self,
         p: *mut c_void,
         layout: LayoutRequest,
         shrink: ShrinkPolicy,
     ) -> Option<ReallocOutcome> {
         let scope = ThreadScope::new();
-        let old = match unsafe { resolve_realloc_target(p) } {
+        let old = match unsafe { resolve_realloc_target::<P>(p) } {
             ReallocTarget::Fresh => None,
             ReallocTarget::Existing(old) => Some(old),
             ReallocTarget::Invalid => return None,
         };
-        let theap = unsafe { resolve_theap_or_default(Some(self)) }?;
+        let theap = unsafe { resolve_theap_or_default::<P>(Some(self)) }?;
         // SAFETY: resolution returns the current thread's heap, of which the caller holds
         // no token or page proof; `old` is the validated target.
         unsafe {
             let token = HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, theap));
-            token.realloc_validated(old, layout, shrink)
+            token.realloc_validated::<P>(old, layout, shrink)
         }
     }
 }
@@ -280,19 +280,19 @@ impl ThreadHeapPtr {
     rimalloc_osx_interpose
 ))]
 #[inline]
-pub unsafe fn realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
-    unsafe { realloc_with_usable(p, newsize, Zeroed::No, ShrinkPolicy::MayShrink) }
+pub unsafe fn realloc<P: Pal>(p: *mut c_void, newsize: usize) -> *mut c_void {
+    unsafe { realloc_with_usable::<P>(p, newsize, Zeroed::No, ShrinkPolicy::MayShrink) }
         .map_or(core::ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
 /// # Safety
 /// `p` must be null or identify a live allocation returned by this allocator.
 #[cfg(rimalloc_export_msvc_aliases)]
-pub(crate) unsafe fn recalloc(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
-    let Some(layout) = calloc_layout_or_report(count, size) else {
+pub(crate) unsafe fn recalloc<P: Pal>(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
+    let Some(layout) = calloc_layout_or_report::<P>(count, size) else {
         return core::ptr::null_mut();
     };
-    unsafe { default_theap().realloc_layout(p, layout, ShrinkPolicy::MayShrink) }
+    unsafe { default_theap::<P>().realloc_layout::<P>(p, layout, ShrinkPolicy::MayShrink) }
         .map_or(core::ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
@@ -301,14 +301,14 @@ pub(crate) unsafe fn recalloc(p: *mut c_void, count: usize, size: usize) -> *mut
 /// # Safety
 /// `p` must be null or a live allocation returned by this allocator.
 #[inline]
-pub(crate) unsafe fn realloc_with_usable(
+pub(crate) unsafe fn realloc_with_usable<P: Pal>(
     p: *mut c_void,
     newsize: usize,
     zeroed: Zeroed,
     shrink: ShrinkPolicy,
 ) -> Option<ReallocOutcome> {
-    let layout = malloc_layout_or_report(newsize, zeroed)?;
-    unsafe { default_theap().realloc_layout(p, layout, shrink) }
+    let layout = malloc_layout_or_report::<P>(newsize, zeroed)?;
+    unsafe { default_theap::<P>().realloc_layout::<P>(p, layout, shrink) }
 }
 
 impl HeapRef<'_> {
@@ -319,18 +319,18 @@ impl HeapRef<'_> {
     /// or page proof of this heap's thread heap may be live on the calling
     /// thread.
     #[inline]
-    pub(crate) unsafe fn realloc_with_usable(
+    pub(crate) unsafe fn realloc_with_usable<P: Pal>(
         self,
         p: *mut c_void,
         newsize: usize,
         zeroed: Zeroed,
         shrink: ShrinkPolicy,
     ) -> Option<ReallocOutcome> {
-        let layout = malloc_layout_or_report(newsize, zeroed)?;
-        let theap = self.theap()?;
+        let layout = malloc_layout_or_report::<P>(newsize, zeroed)?;
+        let theap = self.theap::<P>()?;
         // SAFETY: the lookup returns the calling thread's live thread heap; the
         // rest is the caller's contract.
-        unsafe { theap.realloc_layout(p, layout, shrink) }
+        unsafe { theap.realloc_layout::<P>(p, layout, shrink) }
     }
 }
 
@@ -342,31 +342,32 @@ mod tests {
     use super::realloc;
     use crate::allocator::alloc::malloc;
     use crate::allocator::free::free;
+    use crate::pal::ActivePal as P;
 
     #[test]
     fn realloc_grows_shrinks_and_preserves_contents() {
         unsafe {
-            let p = malloc(24).cast::<u8>();
+            let p = malloc::<P>(24).cast::<u8>();
             assert!(!p.is_null());
             p.write_bytes(0x5a, 24);
-            let grown = realloc(p.cast(), 64 << 10).cast::<u8>();
+            let grown = realloc::<P>(p.cast(), 64 << 10).cast::<u8>();
             assert!(!grown.is_null());
             assert!(
                 core::slice::from_raw_parts(grown, 24)
                     .iter()
                     .all(|&b| b == 0x5a)
             );
-            let shrunk = realloc(grown.cast(), 8).cast::<u8>();
+            let shrunk = realloc::<P>(grown.cast(), 8).cast::<u8>();
             assert!(!shrunk.is_null());
             assert!(
                 core::slice::from_raw_parts(shrunk, 8)
                     .iter()
                     .all(|&b| b == 0x5a)
             );
-            let fresh = realloc(core::ptr::null_mut(), 16);
+            let fresh = realloc::<P>(core::ptr::null_mut(), 16);
             assert!(!fresh.is_null());
-            free(fresh);
-            free(shrunk.cast());
+            free::<P>(fresh);
+            free::<P>(shrunk.cast());
         }
     }
 

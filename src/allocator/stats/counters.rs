@@ -327,6 +327,7 @@ impl AtomicStatCounter {
 macro_rules! define_stats_structs {
     ($($kind:ident $field:ident,)*) => {
         /// Thread-local (non-atomic) statistics and snapshot container.
+        #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) struct LocalStats {
             $(pub $field: define_stats_structs!(@local_ty $kind),)*
@@ -334,6 +335,7 @@ macro_rules! define_stats_structs {
             pub page_bins: [StatCount; BIN_HUGE + 1],
         }
 
+        #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
         impl LocalStats {
             pub(crate) const fn new() -> Self {
                 Self {
@@ -343,7 +345,6 @@ macro_rules! define_stats_structs {
                 }
             }
 
-            #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
             pub(crate) fn add_atomic(&mut self, src: &AtomicStats) {
                 $(self.$field.add(src.$field.snapshot());)*
                 if STATS_ENABLED {
@@ -357,6 +358,7 @@ macro_rules! define_stats_structs {
             }
         }
 
+        #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
         impl Default for LocalStats {
             fn default() -> Self {
                 Self::new()
@@ -382,6 +384,7 @@ macro_rules! define_stats_structs {
             }
 
             /// The statistics so far.
+            #[cfg(test)]
             pub(crate) fn snapshot(&self) -> LocalStats {
                 let mut out = LocalStats::new();
                 $(out.$field = self.$field.get();)*

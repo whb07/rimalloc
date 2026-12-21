@@ -9,6 +9,7 @@ use crate::allocator::options::error_message;
 use crate::allocator::scalar::{DiagnosticError, UsableSize};
 use crate::allocator::tracking;
 use crate::internal::alloc_debug_assert;
+use crate::pal::Pal;
 
 /// Validated padding metadata decoded from an allocated block's trailer.
 pub(super) struct DecodedPadding {
@@ -144,7 +145,7 @@ impl LiveBlock<'_> {
 
     /// Report a corrupted canary or overwritten fill bytes in the block's
     /// padding, when padding checks are on.
-    pub(super) fn check_padding(self) {
+    pub(super) fn check_padding<P: Pal>(self) {
         let block = self.block();
         if !PADDING_ENABLED || !PADDING_CHECK {
             return;
@@ -155,7 +156,7 @@ impl LiveBlock<'_> {
             wrong_offset,
         }) = self.verify_padding()
         {
-            error_message(
+            error_message::<P>(
                 DiagnosticError::Corruption,
                 format_args!(
                     "buffer overflow in theap block {:p} of size {block_size}: write after {wrong_offset} bytes\n",

@@ -247,26 +247,28 @@ fn linux_numa_node_mask_and_mbind_preferred_work_on_host() {
     use core::num::NonZeroUsize;
 
     use crate::pal::{
-        CommitMode, LargePageRequest, OsAllocRequest, alloc, free, numa_node, numa_node_mask,
+        ActivePal, CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, Services as _,
     };
+    type Mem = <ActivePal as Pal>::Memory;
+    type Svc = <ActivePal as Pal>::Services;
 
     // SAFETY: reads/restores thread-local `errno` and maps/frees one OS page.
     unsafe {
         *sys::errno_location() = 777;
-        let mask = numa_node_mask();
+        let mask = Svc::numa_node_mask();
         assert_eq!(*sys::errno_location(), 777);
         assert!(!mask.is_empty());
         let first_node = mask.nth(0).expect("at least one allowed NUMA node");
 
         // Exercise both cold-miss and cached vDSO `numa_node()` paths and verify
         // `errno` stays untouched (critical for `free()` callers).
-        let current1 = numa_node();
+        let current1 = Svc::numa_node();
         assert_eq!(*sys::errno_location(), 777);
-        let current2 = numa_node();
+        let current2 = Svc::numa_node();
         assert_eq!(*sys::errno_location(), 777);
         assert!(current1 <= usize::from(u8::MAX) || current1 == current2);
 
-        // Exercise `mbind(MPOL_PREFERRED)` via `pal::alloc` and verify errno preservation.
+        // Exercise `mbind(MPOL_PREFERRED)` via `Memory::alloc` and verify errno preservation.
         let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
         let req = OsAllocRequest {
             size: NonZeroUsize::new(page_size).unwrap(),
@@ -278,7 +280,7 @@ fn linux_numa_node_mask_and_mbind_preferred_work_on_host() {
             os_tag: 0,
             numa_node: Some(first_node),
         };
-        let mapped = alloc(req).expect("NUMA-preferred Linux alloc must succeed");
+        let mapped = Mem::alloc(req).expect("NUMA-preferred Linux alloc must succeed");
         assert_eq!(*sys::errno_location(), 777);
         // The mapping now prefers `first_node`, unless a seccomp filter refuses
         // the query or the thread runs under an explicit policy, which wins.
@@ -293,7 +295,7 @@ fn linux_numa_node_mask_and_mbind_preferred_work_on_host() {
         }
         mapped.ptr.as_ptr().write_bytes(0x5A, page_size);
         assert_eq!(*mapped.ptr.as_ptr().add(page_size - 1), 0x5A);
-        free(mapped.ptr, page_size).expect("Linux free must succeed");
+        Mem::free(mapped.ptr, page_size).expect("Linux free must succeed");
         *sys::errno_location() = 0;
     }
 }

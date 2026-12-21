@@ -153,10 +153,7 @@ pub(crate) mod recorder {
                 OVERFLOW.store(true, Ordering::Relaxed);
                 return;
             };
-            slot.0[1].store(
-                crate::allocator::init::current_thread_id(),
-                Ordering::Relaxed,
-            );
+            slot.0[1].store(crate::internal::trace_thread_id(), Ordering::Relaxed);
             for (word, &arg) in slot.0[2..].iter().zip(args) {
                 word.store(arg, Ordering::Relaxed);
             }

@@ -4,6 +4,7 @@ use super::*;
 use crate::allocator::heap::{HeapMeta, create, destroy};
 use crate::allocator::init::heap_main;
 use crate::allocator::thread_heap::{ThreadHeap, Tld, TldPtr};
+use crate::pal::ActivePal as P;
 
 fn with_heap_ptr(f: impl FnOnce(HeapPtr)) {
     let mut heap = MaybeUninit::<HeapMeta>::uninit();
@@ -35,39 +36,39 @@ fn heap_witnesses_preserve_heap_pointer() {
 
 #[test]
 fn main_heap_checked_constructor_accepts_only_main_heap() {
-    let main_ptr = heap_main().ptr();
+    let main_ptr = heap_main::<P>().ptr();
     let main = unsafe { MainHeap::new(main_ptr) }.expect("main heap should be accepted");
     assert_eq!(main.ptr(), main_ptr);
 
-    let owned_raw = unsafe { create() };
+    let owned_raw = unsafe { create::<P>() };
     assert!(!owned_raw.is_null());
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     assert!(
         unsafe { MainHeap::new(owned_ptr) }.is_none(),
         "non-main heaps must not produce MainHeap witnesses"
     );
-    unsafe { destroy(owned_raw) };
+    unsafe { destroy::<P>(owned_raw) };
 }
 
 #[test]
 fn owned_heap_checked_constructor_rejects_main_heap() {
-    let main_ptr = heap_main().ptr();
+    let main_ptr = heap_main::<P>().ptr();
     assert!(
         unsafe { OwnedHeap::new(main_ptr) }.is_none(),
         "main heap must not produce an OwnedHeap witness"
     );
 
-    let owned_raw = unsafe { create() };
+    let owned_raw = unsafe { create::<P>() };
     assert!(!owned_raw.is_null());
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     let owned = unsafe { OwnedHeap::new(owned_ptr) }.expect("non-main heap should be accepted");
     assert_eq!(owned.ptr().as_ptr(), owned_raw);
-    unsafe { destroy(owned_raw) };
+    unsafe { destroy::<P>(owned_raw) };
 }
 
 #[test]
 fn main_heap_cannot_create_owned_delete_witness() {
-    let main_ptr = heap_main().ptr();
+    let main_ptr = heap_main::<P>().ptr();
 
     assert!(unsafe { MainHeap::new(main_ptr) }.is_some());
     assert!(
@@ -79,7 +80,7 @@ fn main_heap_cannot_create_owned_delete_witness() {
 #[test]
 fn thread_heap_converts_to_local_only_for_matching_thread() {
     let scope = crate::allocator::thread_heap::ThreadScope::new();
-    let owned_raw = unsafe { create() };
+    let owned_raw = unsafe { create::<P>() };
     assert!(!owned_raw.is_null());
     let mut tld = MaybeUninit::<Tld>::zeroed();
     let tld_raw = tld.as_mut_ptr();
@@ -101,7 +102,7 @@ fn thread_heap_converts_to_local_only_for_matching_thread() {
             "different thread id should not produce ThreadHeapLocal"
         );
     });
-    unsafe { destroy(owned_raw) };
+    unsafe { destroy::<P>(owned_raw) };
 }
 
 #[test]
@@ -125,15 +126,16 @@ mod regression_tests {
     use crate::allocator::free::{free, usable_size};
     use crate::allocator::heap::{HeapMeta, HeapPtr, HeapRef, create, destroy};
     use crate::allocator::init::{process_init, thread_done, thread_init};
+    use crate::pal::ActivePal as P;
 
     #[test]
     fn double_thread_done_and_realloc_succeeds() {
         const SIZES: [usize; 6] = [1, 24, 512, 8 << 10, 200 << 10, 3 << 20];
         let tagged = |size: usize, tag: u8| -> *mut u8 {
             unsafe {
-                let p = malloc(size).cast::<u8>();
+                let p = malloc::<P>(size).cast::<u8>();
                 assert!(!p.is_null(), "allocation of {size} bytes failed");
-                assert!(usable_size(p.cast()) >= size);
+                assert!(usable_size::<P>(p.cast()) >= size);
                 p.write_bytes(tag, size);
                 p
             }
@@ -143,25 +145,25 @@ mod regression_tests {
                 .iter()
                 .all(|&b| b == tag);
             assert!(intact, "block of {size} bytes was overwritten");
-            free(p.cast());
+            free::<P>(p.cast());
         };
 
         thread::spawn(move || {
-            unsafe { process_init() };
+            unsafe { process_init::<P>() };
             let kept = tagged(4096, 0x11);
             for round in 0..4u8 {
                 // Calling `thread_done` twice and continuing to allocate must
                 // re-initialize cleanly without crashing or leaking.
                 unsafe {
-                    thread_done(core::ptr::null_mut());
-                    thread_done(core::ptr::null_mut());
+                    thread_done::<P>(core::ptr::null_mut());
+                    thread_done::<P>(core::ptr::null_mut());
                 }
                 if round % 2 == 1 {
-                    thread_init();
+                    thread_init::<P>();
                 }
                 let blocks = SIZES.map(|size| (tagged(size, round), size));
                 let grown = unsafe {
-                    realloc_with_usable(
+                    realloc_with_usable::<P>(
                         tagged(24, 0x77).cast(),
                         64 << 10,
                         crate::allocator::layout::Zeroed::No,
@@ -194,14 +196,14 @@ mod regression_tests {
                 }
 
                 unsafe {
-                    let heap = create();
+                    let heap = create::<P>();
                     let heap_ptr = HeapPtr::new(heap).expect("heap::create succeeded");
                     let p = HeapRef::new_unchecked(heap_ptr)
-                        .alloc_with_usable(100, false)
+                        .alloc_with_usable::<P>(100, false)
                         .expect("heap alloc should succeed")
                         .as_ptr();
                     p.write_bytes(1, 100);
-                    destroy(heap);
+                    destroy::<P>(heap);
                 }
             }
             release(kept, 4096, 0x11);
@@ -212,9 +214,9 @@ mod regression_tests {
 
     #[test]
     fn concurrent_heap_destroy_and_thread_exit_no_deadlock() {
-        unsafe { process_init() };
+        unsafe { process_init::<P>() };
         for _ in 0..32 {
-            let heap = unsafe { create() };
+            let heap = unsafe { create::<P>() };
             assert!(!heap.is_null());
             let heap_addr = heap as usize;
             let ready = Arc::new(Barrier::new(5));
@@ -226,17 +228,17 @@ mod regression_tests {
                         unsafe {
                             let heap = HeapRef::new_unchecked(heap);
                             let p = heap
-                                .alloc_with_usable(64, false)
+                                .alloc_with_usable::<P>(64, false)
                                 .expect("heap alloc should succeed")
                                 .as_c_void();
-                            free(p);
+                            free::<P>(p);
                         }
                         ready.wait();
                     })
                 })
                 .collect();
             ready.wait();
-            unsafe { destroy(heap) };
+            unsafe { destroy::<P>(heap) };
             for worker in workers {
                 worker.join().unwrap();
             }
@@ -245,10 +247,10 @@ mod regression_tests {
 
     #[test]
     fn short_lived_threads_do_not_abandon_pages() {
-        unsafe { process_init() };
+        unsafe { process_init::<P>() };
         // Measure on a private heap so parallel tests in the same binary cannot
         // perturb `pages_abandoned`.
-        let heap = unsafe { create() };
+        let heap = unsafe { create::<P>() };
         assert!(!heap.is_null());
         let heap_addr = heap as usize;
         for round in 0..32usize {
@@ -259,14 +261,14 @@ mod regression_tests {
                 for i in 0..16usize {
                     let size = 16 + ((round * 37 + i * 131) % 2048);
                     let p = heap
-                        .alloc_with_usable(size, false)
+                        .alloc_with_usable::<P>(size, false)
                         .expect("heap alloc should succeed")
                         .as_ptr();
                     p.write_bytes(0x77, size);
                     live.push(p);
                 }
                 for p in live {
-                    free(p.cast());
+                    free::<P>(p.cast());
                 }
             })
             .join()
@@ -280,7 +282,7 @@ mod regression_tests {
                 .flat_map(|bucket| bucket.iter())
                 .map(|c| c.load(core::sync::atomic::Ordering::Relaxed) as usize)
                 .sum();
-            destroy(heap);
+            destroy::<P>(heap);
             (stats_abandoned, bin_abandoned_sum)
         };
         assert_eq!(

@@ -15,8 +15,10 @@ mod sys_windows;
 
 use core::ptr;
 
-use super::{ThreadSlot, thread_id, tls_get, tls_set};
+use super::{ActivePal as P, Pal, ThreadSlot, Tls as _};
 use crate::allocator::config::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
+
+type ActiveTls = <P as Pal>::Tls;
 
 pub(crate) fn node_mask(nodes: &[u8]) -> super::NumaNodeMask {
     let mut mask = super::NumaNodeMask::EMPTY;
@@ -28,21 +30,21 @@ pub(crate) fn node_mask(nodes: &[u8]) -> super::NumaNodeMask {
 
 fn slots() -> [*mut u8; ThreadSlot::COUNT] {
     [
-        tls_get::<{ ThreadSlot::THEAP_DEFAULT }>(),
-        tls_get::<{ ThreadSlot::THEAP_CACHED }>(),
-        tls_get::<{ ThreadSlot::THEAP_MAIN }>(),
-        tls_get::<{ ThreadSlot::THREAD_LOCALS }>(),
-        tls_get::<{ ThreadSlot::RECURSE }>(),
+        ActiveTls::get::<{ ThreadSlot::THEAP_DEFAULT }>(),
+        ActiveTls::get::<{ ThreadSlot::THEAP_CACHED }>(),
+        ActiveTls::get::<{ ThreadSlot::THEAP_MAIN }>(),
+        ActiveTls::get::<{ ThreadSlot::THREAD_LOCALS }>(),
+        ActiveTls::get::<{ ThreadSlot::RECURSE }>(),
     ]
 }
 
 fn set(slot: usize, value: *mut u8) {
     match slot {
-        ThreadSlot::THEAP_DEFAULT => tls_set::<{ ThreadSlot::THEAP_DEFAULT }>(value),
-        ThreadSlot::THEAP_CACHED => tls_set::<{ ThreadSlot::THEAP_CACHED }>(value),
-        ThreadSlot::THEAP_MAIN => tls_set::<{ ThreadSlot::THEAP_MAIN }>(value),
-        ThreadSlot::THREAD_LOCALS => tls_set::<{ ThreadSlot::THREAD_LOCALS }>(value),
-        _ => tls_set::<{ ThreadSlot::RECURSE }>(value),
+        ThreadSlot::THEAP_DEFAULT => ActiveTls::set::<{ ThreadSlot::THEAP_DEFAULT }>(value),
+        ThreadSlot::THEAP_CACHED => ActiveTls::set::<{ ThreadSlot::THEAP_CACHED }>(value),
+        ThreadSlot::THEAP_MAIN => ActiveTls::set::<{ ThreadSlot::THEAP_MAIN }>(value),
+        ThreadSlot::THREAD_LOCALS => ActiveTls::set::<{ ThreadSlot::THREAD_LOCALS }>(value),
+        _ => ActiveTls::set::<{ ThreadSlot::RECURSE }>(value),
     }
 }
 
@@ -55,14 +57,14 @@ fn run_in_new_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'stati
 
 #[test]
 fn thread_id_meets_the_contract() {
-    let tid = thread_id().get();
-    assert_eq!(tid, thread_id().get());
-    assert_eq!(tid, crate::allocator::init::current_thread_id());
+    let tid = ActiveTls::thread_id().get();
+    assert_eq!(tid, ActiveTls::thread_id().get());
+    assert_eq!(tid, crate::allocator::init::current_thread_id::<P>());
     assert!(tid > 1);
     assert_eq!(tid & PAGE_FLAG_MASK, 0);
     assert_ne!(tid, THREADID_ABANDONED_MAPPED);
 
-    let child = run_in_new_thread(|| thread_id().get());
+    let child = run_in_new_thread(|| ActiveTls::thread_id().get());
     assert!(child > 1);
     assert_eq!(child & PAGE_FLAG_MASK, 0);
     assert_ne!(child, THREADID_ABANDONED_MAPPED);
@@ -101,7 +103,7 @@ fn slots_start_at_their_initial_values_on_a_new_thread() {
 
     let theap_empty = crate::allocator::init::empty_theap().as_ptr() as usize;
     let locals_empty = ptr::from_ref(&crate::allocator::thread_local::THREAD_LOCALS_EMPTY) as usize;
-    let expected = if super::TLS_INIT_AS_NULL {
+    let expected = if ActiveTls::INIT_AS_NULL {
         [0; ThreadSlot::COUNT]
     } else {
         [theap_empty, theap_empty, 0, locals_empty, 0]
@@ -141,10 +143,10 @@ fn a_slot_is_private_to_its_thread() {
         // Only diagnostic output reads the recursion flag, so it may stay set
         // while another thread starts.
         let mut marker = 0_usize;
-        tls_set::<{ ThreadSlot::RECURSE }>(ptr::from_mut(&mut marker).cast());
-        let elsewhere = run_in_new_thread(|| tls_get::<{ ThreadSlot::RECURSE }>() as usize);
-        let here = tls_get::<{ ThreadSlot::RECURSE }>() as usize;
-        tls_set::<{ ThreadSlot::RECURSE }>(ptr::null_mut());
+        ActiveTls::set::<{ ThreadSlot::RECURSE }>(ptr::from_mut(&mut marker).cast());
+        let elsewhere = run_in_new_thread(|| ActiveTls::get::<{ ThreadSlot::RECURSE }>() as usize);
+        let here = ActiveTls::get::<{ ThreadSlot::RECURSE }>() as usize;
+        ActiveTls::set::<{ ThreadSlot::RECURSE }>(ptr::null_mut());
 
         assert_eq!(elsewhere, 0);
         assert_eq!(here, ptr::from_mut(&mut marker) as usize);
@@ -162,18 +164,18 @@ fn explicit_thread_done_disarms_the_exit_hook() {
     let cleared = run_in_new_thread(move || {
         let mut cleared = true;
         for _ in 0..3 {
-            thread_init();
+            thread_init::<P>();
             // SAFETY: initialization registered the process-lifetime key;
             // `pthread_getspecific` only reads this thread's value.
             assert!(!unsafe { libc::pthread_getspecific(key) }.is_null());
-            unsafe { thread_done(core::ptr::null_mut()) };
+            unsafe { thread_done::<P>(core::ptr::null_mut()) };
             // SAFETY: the key stays registered after thread teardown. Only the
             // pointer value is inspected, never the released heap.
             cleared &= unsafe { libc::pthread_getspecific(key) }.is_null();
         }
         // Restore a live association even when testing a broken version, so
         // its stale destructor cannot run while the failure is reported.
-        thread_init();
+        thread_init::<P>();
         cleared
     });
     assert!(
@@ -205,11 +207,14 @@ fn memcpy_and_memset_accept_null_and_dangling_for_zero_length() {
         super::memcpy_fast(valid_mut, ptr::null(), 0);
         super::memcpy_fast(ptr::null_mut(), valid_const, 0);
         super::memcpy_fast(dangling_mut, dangling_const, 0);
-        super::memset_fast(ptr::null_mut(), 0xaa, 0);
-        super::memset_fast(dangling_mut, 0xaa, 0);
-        super::memset_fast(ptr::null_mut(), 0, 0);
-        assert_eq!(super::memzero_fast(ptr::null_mut(), 0), ptr::null_mut());
-        assert_eq!(super::memzero_fast(dangling_mut, 0), dangling_mut);
+        super::memset_fast::<P>(ptr::null_mut(), 0xaa, 0);
+        super::memset_fast::<P>(dangling_mut, 0xaa, 0);
+        super::memset_fast::<P>(ptr::null_mut(), 0, 0);
+        assert_eq!(
+            super::memzero_fast::<P>(ptr::null_mut(), 0),
+            ptr::null_mut()
+        );
+        assert_eq!(super::memzero_fast::<P>(dangling_mut, 0), dangling_mut);
     }
     assert_eq!(byte, 0x5a);
 }
@@ -246,7 +251,7 @@ fn check_zero_fill(
 
 unsafe fn memzero_wrap(dst: *mut u8, n: usize) -> *mut u8 {
     // SAFETY: forwarded from `check_zero_fill`.
-    unsafe { super::memzero_fast(dst, n) }
+    unsafe { super::memzero_fast::<P>(dst, n) }
 }
 
 #[test]
@@ -278,7 +283,7 @@ fn memset_fast_zero_fills_large_ranges_at_every_alignment() {
 
     unsafe fn memset_zero(dst: *mut u8, n: usize) -> *mut u8 {
         // SAFETY: forwarded from `check_zero_fill`.
-        unsafe { super::memset_fast(dst, 0, n) };
+        unsafe { super::memset_fast::<P>(dst, 0, n) };
         dst
     }
 
@@ -379,7 +384,7 @@ fn prop_memcpy_and_memset_preserve_neighbors_across_sizes_and_alignments() {
         // SAFETY: `src_off + len <= 320` and `dst_off + len <= 320`, and the
         // two stack buffers are disjoint.
         unsafe {
-            super::memset_fast(dst_buf.as_mut_ptr().add(dst_off), fill, len);
+            super::memset_fast::<P>(dst_buf.as_mut_ptr().add(dst_off), fill, len);
         }
         assert!(dst_buf[..dst_off].iter().all(|&b| b == sentinel));
         assert!(dst_buf[dst_off..dst_off + len].iter().all(|&b| b == fill));
@@ -413,7 +418,8 @@ fn write_stderr_preserves_errno_even_when_write_fails() {
         unsafe {
             assert_eq!(libc::close(2), 0);
             *super::backend::sys::errno_location() = 42;
-            super::write_stderr(b"errno-check");
+            use super::Services as _;
+            <P as Pal>::Services::write_stderr(b"errno-check");
             let after = *super::backend::sys::errno_location();
             *super::backend::sys::errno_location() = 0;
             assert_eq!(after, 42, "write_stderr clobbered thread errno");
@@ -441,8 +447,9 @@ fn decommit_failure_returns_err() {
     // Unaligned address (1 byte into a page) makes `madvise` fail with EINVAL
     // without touching any valid mapping.
     let invalid = core::ptr::NonNull::new(ptr::without_provenance_mut::<u8>(page + 1)).unwrap();
-    // SAFETY: testing error path of `pal::decommit` on an invalid unaligned address.
-    let res = unsafe { super::decommit(invalid, page) };
+    use super::Memory as _;
+    // SAFETY: testing error path of `Memory::decommit` on an invalid unaligned address.
+    let res = unsafe { <P as Pal>::Memory::decommit(invalid, page) };
     assert!(res.is_err(), "unaligned decommit must fail");
 }
 
@@ -474,24 +481,25 @@ fn getenv_reports_too_long_present_and_missing() {
         assert!(status.success(), "getenv child failed: {status}");
         return;
     }
+    use super::Services as _;
     let mut small = [0u8; 65];
     assert_eq!(
-        super::getenv(c"rimalloc_test_long_env", &mut small),
+        <P as Pal>::Services::getenv(c"rimalloc_test_long_env", &mut small),
         Err(())
     );
     assert_eq!(
-        super::getenv(c"rimalloc_test_empty_env", &mut small),
+        <P as Pal>::Services::getenv(c"rimalloc_test_empty_env", &mut small),
         Ok(Some(0))
     );
 
     let mut fits = [0u8; 100];
     assert_eq!(
-        super::getenv(c"RIMALLOC_TEST_LONG_ENV", &mut fits),
+        <P as Pal>::Services::getenv(c"RIMALLOC_TEST_LONG_ENV", &mut fits),
         Ok(Some(100))
     );
     assert!(fits.iter().all(|&b| b == b'x'));
     assert_eq!(
-        super::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut fits),
+        <P as Pal>::Services::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut fits),
         Ok(None)
     );
 }

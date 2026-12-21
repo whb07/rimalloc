@@ -6,13 +6,13 @@ use core::ptr;
 
 use crate::pal::backend::{mmap_tag_fd, sys};
 use crate::pal::{
-    CommitMode, LargePageRequest, OsAllocRequest, ProcessInfo, alloc, commit, decommit, free,
-    mem_init, process_info, reuse,
+    ActivePal as P, CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, ProcessInfo,
+    Services as _, ThreadSlot, Tls as _,
 };
 
 #[test]
 fn darwin_memory_configuration_matches_host() {
-    let config = mem_init();
+    let config = <P as Pal>::Memory::mem_config();
     // SAFETY: sysconf takes scalar query identifiers.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     assert_eq!(config.page_size(), page_size);
@@ -27,7 +27,7 @@ fn darwin_process_peak_rss_is_reported_in_bytes() {
     // SAFETY: both rusage buffers are writable and have the required layout.
     unsafe {
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, before.as_mut_ptr()), 0);
-        let info = process_info(ProcessInfo::default());
+        let info = <P as Pal>::Services::process_info(ProcessInfo::default());
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, after.as_mut_ptr()), 0);
         assert!(info.current_rss > 0);
         assert!(info.peak_rss >= before.assume_init().ru_maxrss as usize);
@@ -114,20 +114,20 @@ fn darwin_decommit_marks_pages_reusable_and_reuse_clears_it() {
             os_tag: 254,
             numa_node: None,
         };
-        let mapped = alloc(req).expect("Darwin alloc must succeed");
+        let mapped = <P as Pal>::Memory::alloc(req).expect("Darwin alloc must succeed");
         let p = mapped.ptr;
         p.as_ptr().write_bytes(0xa5, size);
         assert!(!page_is_reusable(p.as_ptr().cast::<c_void>()));
-        let outcome = decommit(p, size).expect("Darwin decommit must succeed");
+        let outcome = <P as Pal>::Memory::decommit(p, size).expect("Darwin decommit must succeed");
         let reusable = page_is_reusable(p.as_ptr().cast::<c_void>());
         if outcome.needs_recommit {
-            commit(p, size).expect("Darwin commit must succeed");
+            <P as Pal>::Memory::commit(p, size).expect("Darwin commit must succeed");
         }
-        reuse(p, size).expect("Darwin reuse must succeed");
+        <P as Pal>::Memory::reuse(p, size).expect("Darwin reuse must succeed");
         let reused = !page_is_reusable(p.as_ptr().cast::<c_void>());
         p.as_ptr().write_bytes(0x5a, size);
         assert_eq!(p.as_ptr().add(size - 1).read(), 0x5a);
-        free(p, size).expect("Darwin free must succeed");
+        <P as Pal>::Memory::free(p, size).expect("Darwin free must succeed");
         if !is_translated() {
             assert!(reusable, "decommitted pages must be reclaimable by Darwin");
             assert!(reused, "reuse must restore normal page accounting");
@@ -137,23 +137,21 @@ fn darwin_decommit_marks_pages_reusable_and_reuse_clears_it() {
 
 #[test]
 fn thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key() {
-    use crate::pal::{ThreadSlot, tls_slot_exists};
-
     const CHILD_ENV: &str = "RIMALLOC_APPLE_LAZY_KEY_CHILD";
     if std::env::var_os(CHILD_ENV).is_some() {
         assert!(
-            !tls_slot_exists::<{ ThreadSlot::THEAP_MAIN }>(),
+            !<P as Pal>::Tls::slot_exists::<{ ThreadSlot::THEAP_MAIN }>(),
             "THEAP_MAIN lazy key should start uncreated"
         );
         std::thread::spawn(|| unsafe {
-            let p = crate::allocator::alloc::malloc(64);
+            let p = crate::allocator::alloc::malloc::<P>(64);
             assert!(!p.is_null());
-            crate::allocator::free::free(p);
+            crate::allocator::free::free::<P>(p);
         })
         .join()
         .expect("worker thread");
         assert!(
-            !tls_slot_exists::<{ ThreadSlot::THEAP_MAIN }>(),
+            !<P as Pal>::Tls::slot_exists::<{ ThreadSlot::THEAP_MAIN }>(),
             "worker thread exit must not allocate THEAP_MAIN lazy pthread key"
         );
         return;

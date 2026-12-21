@@ -5,6 +5,7 @@ pub(crate) mod atomic;
 mod concurrency_models;
 pub(crate) mod padding;
 
+use core::marker::PhantomData;
 use core::ptr;
 
 use crate::allocator::config::ENCODE_FREELIST;
@@ -15,6 +16,7 @@ use crate::allocator::ptr::{UserPtr, define_ptr_wrapper};
 use crate::allocator::scalar::DiagnosticError;
 use crate::allocator::tracking;
 use crate::internal::GUARDED_MODE;
+use crate::pal::Pal;
 
 pub(crate) use atomic::{
     AtomicThreadFree, DetachedRemoteList, PublishedRemoteHead, ThreadFreeOwner, ThreadFreeWord,
@@ -305,7 +307,7 @@ pub(crate) unsafe fn set_block_next_with_keys(
 /// block size, and encoding keys. `block` must be an aligned initialized link
 /// node belonging to that page.
 #[inline]
-pub(crate) unsafe fn block_next(page: PagePtr, block: BlockPtr) -> *mut Block {
+pub(crate) unsafe fn block_next<P: Pal>(page: PagePtr, block: BlockPtr) -> *mut Block {
     let keys = unsafe { page.as_live().keys() };
     let mut next = unsafe { block_next_with_keys(page, block, keys) };
     if !ENCODE_FREELIST {
@@ -319,7 +321,7 @@ pub(crate) unsafe fn block_next(page: PagePtr, block: BlockPtr) -> *mut Block {
         }
     {
         let block_size = unsafe { page.block_size_raw() };
-        error_message(
+        error_message::<P>(
             DiagnosticError::Corruption,
             format_args!(
                 "corrupted free list entry of size {block_size}b at {:p}: value 0x{:x}\n",
@@ -376,8 +378,10 @@ impl AvailableFreeList {
     /// `(*page).used`.
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) unsafe fn pop_one(page: AvailablePage<'_>) -> (PoppedBlock, AvailableFreeList) {
-        let (block, next_raw) = unsafe { Self::pop_one_raw(page) };
+    pub(crate) unsafe fn pop_one<P: Pal>(
+        page: AvailablePage<'_>,
+    ) -> (PoppedBlock, AvailableFreeList) {
+        let (block, next_raw) = unsafe { Self::pop_one_raw::<P>(page) };
         (block, AvailableFreeList(BlockPtr::new(next_raw)))
     }
 
@@ -387,10 +391,10 @@ impl AvailableFreeList {
     /// # Safety
     /// Same contract as [`Self::pop_one`].
     #[inline(always)]
-    pub(crate) unsafe fn pop_one_raw(page: AvailablePage<'_>) -> (PoppedBlock, *mut Block) {
+    pub(crate) unsafe fn pop_one_raw<P: Pal>(page: AvailablePage<'_>) -> (PoppedBlock, *mut Block) {
         let page_ptr = page.page();
         let head = unsafe { BlockPtr::new_unchecked(page_ptr.free_raw()) };
-        let next_raw = unsafe { block_next(page_ptr, head) };
+        let next_raw = unsafe { block_next::<P>(page_ptr, head) };
         (unsafe { PoppedBlock::new_unchecked(head) }, next_raw)
     }
 
@@ -460,12 +464,13 @@ impl LocalFreeList {
 }
 
 /// Zero-cost iterator over an encoded same-page free list.
-pub(crate) struct EncodedBlockIter {
+pub(crate) struct EncodedBlockIter<P: Pal> {
     page: PagePtr,
     current: Option<BlockPtr>,
+    _pal: PhantomData<fn() -> P>,
 }
 
-impl EncodedBlockIter {
+impl<P: Pal> EncodedBlockIter<P> {
     /// # Safety
     /// `page` and every block reachable from `head` must remain live, readable,
     /// and unmutated while iterating.
@@ -474,18 +479,19 @@ impl EncodedBlockIter {
         Self {
             page,
             current: head,
+            _pal: PhantomData,
         }
     }
 }
 
-impl Iterator for EncodedBlockIter {
+impl<P: Pal> Iterator for EncodedBlockIter<P> {
     type Item = BlockPtr;
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         let block = self.current?;
         // SAFETY: caller guarantees the encoded list stays live and well-formed.
-        self.current = BlockPtr::new(unsafe { block_next(self.page, block) });
+        self.current = BlockPtr::new(unsafe { block_next::<P>(self.page, block) });
         Some(block)
     }
 }
@@ -494,6 +500,7 @@ impl Iterator for EncodedBlockIter {
 mod tests {
     use super::*;
     use crate::allocator::page::{ActivePage, LocalPage, Page, PagePtr};
+    use crate::pal::ActivePal as P;
     use core::{mem::MaybeUninit, ptr};
 
     #[test]
@@ -557,7 +564,7 @@ mod tests {
             let available = active
                 .try_available()
                 .expect("free head creates available page");
-            let (allocated, next) = AvailableFreeList::pop_one(available);
+            let (allocated, next) = AvailableFreeList::pop_one::<P>(available);
 
             assert_eq!(allocated.as_ptr().as_ptr(), ptr::addr_of_mut!(block));
             assert!(next.is_empty());
@@ -581,7 +588,7 @@ mod tests {
             let list = AvailableFreeList::from_raw(ptr::null_mut()).push(&local_page, free);
 
             assert_eq!(list.as_raw(), block_ptr.as_ptr());
-            assert!(block_next(page_ptr, block_ptr).is_null());
+            assert!(block_next::<P>(page_ptr, block_ptr).is_null());
         }
     }
 

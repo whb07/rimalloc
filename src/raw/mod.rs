@@ -31,6 +31,7 @@ mod errno_alloc {
 
     use crate::allocator::alloc::AllocResult;
     use crate::allocator::layout::AllocatedBlock;
+    use crate::pal::{ActivePal, Pal};
 
     /// Sets `errno = ENOMEM` and returns null on an allocation failure.
     /// Outlined cold so hot allocation exports never inline errno TLS lookups.
@@ -57,26 +58,26 @@ mod errno_alloc {
     struct ErrnoPtr(*mut c_void);
 
     #[inline(never)]
-    unsafe fn malloc_generic_errno(
+    unsafe fn malloc_generic_errno<P: Pal>(
         theap: crate::allocator::thread_heap::ThreadHeapPtr,
         padded: usize,
         zero: bool,
     ) -> *mut c_void {
         // SAFETY: forwarded from `AllocResult::malloc_generic`.
         ErrnoPtr::from_block(unsafe {
-            crate::allocator::page::malloc_generic_entry(Some(theap), padded, zero)
+            crate::allocator::page::malloc_generic_entry::<P>(Some(theap), padded, zero)
         })
         .0
     }
 
     #[inline(never)]
-    unsafe fn theap_alloc_errno(
+    unsafe fn theap_alloc_errno<P: Pal>(
         theap: crate::allocator::thread_heap::ThreadHeapPtr,
         size: usize,
         zero: bool,
     ) -> *mut c_void {
         // SAFETY: forwarded from `AllocResult::theap_alloc`.
-        ErrnoPtr::from_block(unsafe { theap.alloc_ex(size, zero, None) }).0
+        ErrnoPtr::from_block(unsafe { theap.alloc_ex::<P>(size, zero, None) }).0
     }
 
     impl AllocResult for ErrnoPtr {
@@ -91,30 +92,30 @@ mod errno_alloc {
         }
 
         #[inline(always)]
-        unsafe fn malloc_generic(
+        unsafe fn malloc_generic<P: Pal>(
             theap: crate::allocator::thread_heap::ThreadHeapPtr,
             padded: usize,
             zero: bool,
         ) -> Self {
             // SAFETY: forwarded from caller.
-            Self(unsafe { malloc_generic_errno(theap, padded, zero) })
+            Self(unsafe { malloc_generic_errno::<P>(theap, padded, zero) })
         }
 
         #[inline(always)]
-        unsafe fn theap_alloc(
+        unsafe fn theap_alloc<P: Pal>(
             theap: crate::allocator::thread_heap::ThreadHeapPtr,
             size: usize,
             zero: bool,
         ) -> Self {
             // SAFETY: forwarded from caller.
-            Self(unsafe { theap_alloc_errno(theap, size, zero) })
+            Self(unsafe { theap_alloc_errno::<P>(theap, size, zero) })
         }
     }
 
     #[inline(always)]
     pub(super) fn alloc_malloc_errno(size: usize) -> *mut c_void {
         // SAFETY: `alloc_with_usable` uses the calling thread's default heap.
-        unsafe { crate::allocator::alloc::alloc_with_usable::<ErrnoPtr>(size, false) }.0
+        unsafe { crate::allocator::alloc::alloc_with_usable::<ActivePal, ErrnoPtr>(size, false) }.0
     }
 
     #[cfg(any(
@@ -127,7 +128,7 @@ mod errno_alloc {
         #[cold]
         #[inline(never)]
         fn overflow(count: usize, size: usize) -> *mut c_void {
-            crate::allocator::alloc::report_calloc_mul_overflow(count, size);
+            crate::allocator::alloc::report_calloc_mul_overflow::<ActivePal>(count, size);
             oom_null()
         }
 
@@ -139,7 +140,7 @@ mod errno_alloc {
             return overflow(count, size);
         };
         // SAFETY: `alloc_with_usable` uses the calling thread's default heap.
-        unsafe { crate::allocator::alloc::alloc_with_usable::<ErrnoPtr>(total, true) }.0
+        unsafe { crate::allocator::alloc::alloc_with_usable::<ActivePal, ErrnoPtr>(total, true) }.0
     }
 }
 
@@ -179,12 +180,13 @@ pub(super) fn finish_aligned(
 mod tests {
     use super::errno_alloc::{alloc_calloc_errno, alloc_malloc_errno, finish_alloc};
     use crate::allocator::free::free;
+    use crate::pal::ActivePal as P;
 
     #[test]
     fn errno_alloc_helpers_allocate_and_report_oom() {
         let p = alloc_malloc_errno(64);
         assert!(!p.is_null());
-        unsafe { free(p) };
+        unsafe { free::<P>(p) };
 
         let z = alloc_calloc_errno(4, 16);
         assert!(!z.is_null());
@@ -194,7 +196,7 @@ mod tests {
                     .iter()
                     .all(|&b| b == 0)
             );
-            free(z);
+            free::<P>(z);
         }
 
         assert!(alloc_calloc_errno(usize::MAX, 2).is_null());

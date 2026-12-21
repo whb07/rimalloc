@@ -20,17 +20,18 @@ use crate::allocator::policy::{CompatPolicy, ReclaimContext, RemoteCollectMode};
 use crate::allocator::scalar::{BlockSize, PageReclaimLimit, PageReclaimOnFree};
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
 use crate::internal::{DEBUG_MODE, alloc_debug_assert};
+use crate::pal::Pal;
 
 impl OwnedAbandonedPage {
     /// Release the page if every one of its blocks is free.
-    fn try_free(self) -> Result<DestroyedPage, Self> {
-        self.unpublish_if_all_free(None)
-            .map(|all_free| all_free.release_to_arena(None))
+    fn try_free<P: Pal>(self) -> Result<DestroyedPage, Self> {
+        self.unpublish_if_all_free::<P>(None)
+            .map(|all_free| all_free.release_to_arena::<P>(None))
     }
 
     /// Try to re-publish a claimed abandoned page through mapped-abandoned state.
     /// Every rejected path returns the claim unchanged; success consumes it.
-    fn try_reabandon_mapped(self) -> Result<AbandonedDisposition<'static>, Self> {
+    fn try_reabandon_mapped<P: Pal>(self) -> Result<AbandonedDisposition<'static>, Self> {
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::reabandon_attempt();
         let page_ptr = self.held();
@@ -51,7 +52,7 @@ impl OwnedAbandonedPage {
         }
 
         alloc_debug_assert!(!page_ptr.is_full());
-        let reabandoned = self.try_reabandon_to_arena();
+        let reabandoned = self.try_reabandon_to_arena::<P>();
         #[cfg(feature = "bench-diagnostics")]
         {
             if reabandoned.is_ok() {
@@ -69,7 +70,10 @@ impl OwnedAbandonedPage {
     /// changed, the remote frees that arrived are collected first, and the page
     /// is released or mapped again if that became possible. A stale `tf_expect`
     /// only costs a retry.
-    fn release_ownership(mut self, mut tf_expect: ThreadFreeWord) -> AbandonedDisposition<'static> {
+    fn release_ownership<P: Pal>(
+        mut self,
+        mut tf_expect: ThreadFreeWord,
+    ) -> AbandonedDisposition<'static> {
         // SAFETY: the unique claimed witness and function contract keep the page's
         // initialized state and atomic thread-free field live. Snapshot the atomic
         // field only after validating the exact abandoned, owned, non-all-free state.
@@ -98,12 +102,12 @@ impl OwnedAbandonedPage {
             while tf_expect.head().is_some() {
                 #[cfg(feature = "bench-diagnostics")]
                 bench_diagnostics::ownership_release_nested_collection();
-                self.collect_free_lists(false);
-                self = match self.try_free() {
+                self.collect_free_lists::<P>(false);
+                self = match self.try_free::<P>() {
                     Ok(page) => return AbandonedDisposition::Destroyed(page),
                     Err(page) => page,
                 };
-                self = match self.try_reabandon_mapped() {
+                self = match self.try_reabandon_mapped::<P>() {
                     Ok(disposition) => return disposition,
                     Err(page) => page,
                 };
@@ -127,7 +131,7 @@ impl OwnedAbandonedPage {
     /// purge, commit, tracking, and diagnostic callbacks and opaque arguments must remain valid
     /// for synchronous invocation and must not unwind. `reclaim_on_free` must describe the active
     /// reclaim-on-free policy for this operation.
-    unsafe fn try_reclaim<'h>(
+    unsafe fn try_reclaim<'h, P: Pal>(
         self,
         block_size: BlockSize,
         reclaim_on_free: PageReclaimOnFree,
@@ -148,7 +152,7 @@ impl OwnedAbandonedPage {
         };
 
         // SAFETY: allocator lifecycle keeps the current thread-state slot initialized and readable.
-        if !unsafe { thread_is_initialized() } {
+        if !unsafe { thread_is_initialized::<P>() } {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::abandoned_reclaim_fail_thread_uninit();
             return Err(self);
@@ -157,7 +161,7 @@ impl OwnedAbandonedPage {
         // SAFETY: the claimed page's associated-heap field remains live and stable. A returned
         // heap remains initialized and current-thread local through the reclaim decision and
         // transition.
-        let Some(associated) = (unsafe { page_ptr.ptr().associated_theap_peek() }) else {
+        let Some(associated) = (unsafe { page_ptr.ptr().associated_theap_peek::<P>() }) else {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::abandoned_reclaim_fail_no_theap();
             return Err(self);
@@ -217,7 +221,7 @@ impl OwnedAbandonedPage {
             || page_ptr.memid().as_arena().is_none_or(|a| {
                 let arena_numa = a.arena().numa_node();
                 arena_numa.is_any()
-                    || arena_numa.is_suitable_for(crate::allocator::os::effective_numa_node())
+                    || arena_numa.is_suitable_for(crate::allocator::os::effective_numa_node::<P>())
             });
         if !numa_local {
             #[cfg(feature = "bench-diagnostics")]
@@ -237,7 +241,7 @@ impl OwnedAbandonedPage {
         // page to `owner`; only owner stats are touched afterward. Neither `self` nor `page_ptr`
         // is used after consumption, and callbacks cannot incompatibly reenter or unwind.
         let active = unsafe {
-            let active = self.unpublish(Some(owner)).reclaim_for(owner);
+            let active = self.unpublish::<P>(Some(owner)).reclaim_for::<P>(owner);
             associated
                 .as_ref()
                 .stats()
@@ -276,7 +280,7 @@ impl OwnedAbandonedPage {
     /// `StillAbandoned`, with no page access after a terminal transition.
     #[cold]
     #[inline(never)]
-    pub(super) unsafe fn collect_after_remote_free<'h>(
+    pub(super) unsafe fn collect_after_remote_free<'h, P: Pal>(
         self,
         published: PublishedRemoteHead,
     ) -> AbandonedDisposition<'h> {
@@ -299,13 +303,13 @@ impl OwnedAbandonedPage {
                 // reserved blocks before using the partial path.
                 unsafe {
                     alloc_debug_assert!(page_ptr.reserved().get() >= 16);
-                    self.collect_remote_tail(published);
+                    self.collect_remote_tail::<P>(published);
                 }
                 ThreadFreeWord::from_parts(Some(mt_free), ThreadFreeOwner::Owned)
             }
             RemoteCollectMode::FullDetach => {
                 published.leave_published();
-                self.collect_free_lists(false);
+                self.collect_free_lists::<P>(false);
                 ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned)
             }
         };
@@ -320,7 +324,7 @@ impl OwnedAbandonedPage {
             }
         }
 
-        let mut page = match self.try_free() {
+        let mut page = match self.try_free::<P>() {
             Ok(page) => return AbandonedDisposition::Destroyed(page),
             Err(page) => page,
         };
@@ -328,16 +332,16 @@ impl OwnedAbandonedPage {
             // SAFETY: the non-all-free claimed page retains stable backing, MemId,
             // associated-heap, and arena state. The validated policy permits this
             // consuming reclaim attempt; failure returns the same claim.
-            page = match unsafe { page.try_reclaim(block_size_typed, reclaim_on_free) } {
+            page = match unsafe { page.try_reclaim::<P>(block_size_typed, reclaim_on_free) } {
                 Ok(page) => return AbandonedDisposition::Reclaimed(page),
                 Err(page) => page,
             };
         }
-        let page = match page.try_reabandon_mapped() {
+        let page = match page.try_reabandon_mapped::<P>() {
             Ok(disposition) => return disposition,
             Err(page) => page,
         };
 
-        page.release_ownership(expected_thread_free)
+        page.release_ownership::<P>(expected_thread_free)
     }
 }

@@ -26,6 +26,7 @@ use crate::allocator::scalar::{
 use crate::allocator::thread_heap::{HeapToken, ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::{SECURE_MODE, alloc_debug_assert};
+use crate::pal::Pal;
 
 pub(crate) use crate::allocator::config::PADDING_SIZE;
 
@@ -99,7 +100,7 @@ impl HeapToken<'_> {
     /// filled, once another thread exists to reclaim them.
     // `&mut` is the token's exclusivity: it may free the heap's pages.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    pub(crate) fn abandon_kept_full_pages(&mut self) {
+    pub(crate) fn abandon_kept_full_pages<P: Pal>(&mut self) {
         if !self.allow_page_abandon()
             || !PROCESS_MULTI_THREADED.load(core::sync::atomic::Ordering::Relaxed)
         {
@@ -111,7 +112,7 @@ impl HeapToken<'_> {
         unsafe {
             while let Some(first) = full_queue.as_ref().first() {
                 let full = FullPage::new_unchecked(first);
-                let _ = LocalClass::Full(full).abandon(true);
+                let _ = LocalClass::Full(full).abandon::<P>(true);
             }
         }
     }
@@ -121,7 +122,7 @@ impl ActivePage<'_> {
     /// Move this page, which has no block available now, to its heap's full
     /// queue, or abandon it when the heap's policy says so.
     #[inline]
-    pub(crate) fn move_to_full_queue(self) {
+    pub(crate) fn move_to_full_queue<P: Pal>(self) {
         let page = self.held();
         alloc_debug_assert!(!page.has_immediate_free());
         alloc_debug_assert!(!page.is_in_full());
@@ -129,9 +130,11 @@ impl ActivePage<'_> {
         let allow_page_abandon = unsafe { page.theap().as_ref() }.allow_page_abandon()
             && PROCESS_MULTI_THREADED.load(core::sync::atomic::Ordering::Relaxed);
         if allow_page_abandon {
-            let _ = LocalClass::Active(self).abandon(true);
+            let _ = LocalClass::Active(self).abandon::<P>(true);
         } else {
-            self.into_queued().into_full().collect_free_lists(false);
+            self.into_queued()
+                .into_full()
+                .collect_free_lists::<P>(false);
         }
     }
 
@@ -139,29 +142,29 @@ impl ActivePage<'_> {
     /// a large-block page it just filled, as C's generic path does.
     #[cold]
     #[inline(never)]
-    fn move_to_full_cold(self) {
-        self.move_to_full_queue();
+    fn move_to_full_cold<P: Pal>(self) {
+        self.move_to_full_queue::<P>();
     }
 }
 
 impl QueuedPage<'_, NormalQueue> {
     /// Move this page, which has no block available now, to its heap's full
     /// queue, or abandon it when the heap's policy says so.
-    pub(crate) fn move_to_full_queue(self) {
-        self.into_active().move_to_full_queue();
+    pub(crate) fn move_to_full_queue<P: Pal>(self) {
+        self.into_active().move_to_full_queue::<P>();
     }
 }
 
 impl<'h> AllFreePage<'h, Active> {
     /// Unlink an all-free active page from its queue and release it.
-    pub(crate) fn free_from_normal(self) -> DestroyedPage {
-        self.unlink().free_detached()
+    pub(crate) fn free_from_normal<P: Pal>(self) -> DestroyedPage {
+        self.unlink().free_detached::<P>()
     }
 
     /// Retire a sole all-free normal page, or release it immediately when it cannot be retained.
     #[cold]
     #[inline(never)]
-    pub(crate) fn retire(self) {
+    pub(crate) fn retire<P: Pal>(self) {
         let page_ptr = self.held();
         // SAFETY: the caller keeps this all-free page, its current queue, and adjacent queue
         // metadata live and stable under exclusive local ownership. This preflight validates the
@@ -210,7 +213,7 @@ impl<'h> AllFreePage<'h, Active> {
             return;
         }
 
-        let _ = self.free_from_normal();
+        let _ = self.free_from_normal::<P>();
     }
 }
 
@@ -218,44 +221,44 @@ impl<'h> AllFreePage<'h, Full> {
     /// Unlink an all-free full page from the full queue and release it.
     #[cold]
     #[inline(never)]
-    pub(crate) fn free_from_full(self) -> DestroyedPage {
-        self.unlink().free_detached()
+    pub(crate) fn free_from_full<P: Pal>(self) -> DestroyedPage {
+        self.unlink().free_detached::<P>()
     }
 }
 
 impl<'h> AllFreePage<'h, Detached> {
     /// Release a detached all-free page to its arena.
-    fn free_detached(self) -> DestroyedPage {
+    fn free_detached<P: Pal>(self) -> DestroyedPage {
         alloc_debug_assert!(self.held().all_free());
         // SAFETY: no block of an all-free page is in use, interior or not.
         unsafe { self.held().clear_has_interior_pointers() };
         let scope = ThreadScope::new();
         let owner = self.owner(&scope);
         let tld = owner.tld();
-        let destroyed = self.abandon().release_to_arena(Some(owner));
+        let destroyed = self.abandon().release_to_arena::<P>(Some(owner));
         // The TLD is the thread's, not the released page's.
-        tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial);
+        tld.collect_arenas::<P>(PurgeMode::Scheduled, VisitScope::Partial);
         destroyed
     }
 }
 
 // Reached only from the assembly fast path of the interposed `free`.
 #[cfg(rimalloc_c_malloc_fast)]
-pub(crate) unsafe fn retire_page(page: *mut Page) {
+pub(crate) unsafe fn retire_page<P: Pal>(page: *mut Page) {
     unsafe {
         let active = ActivePage::new_unchecked(PagePtr::new_unchecked(page));
         let Ok(all_free) = active.try_mark_all_free() else {
             alloc_debug_assert!(false);
             return;
         };
-        all_free.retire();
+        all_free.retire::<P>();
     }
 }
 
 impl HeapToken<'_> {
     // `&mut` is the token's exclusivity: it may free the heap's pages.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    pub(crate) fn collect_retired_pages(&mut self, force: bool) {
+    pub(crate) fn collect_retired_pages<P: Pal>(&mut self, force: bool) {
         // The bounds are a hint: a bin outside the normal queues holds no
         // counting-down page (`AllFreePage::retire`) and is skipped.
         let (retired_min, retired_max) = self.retired_bounds();
@@ -290,7 +293,7 @@ impl HeapToken<'_> {
                     page.reset_retire_expire();
                 }
                 if let Ok(all_free) = front.into_active().try_mark_all_free() {
-                    let _ = all_free.free_from_normal();
+                    let _ = all_free.free_from_normal::<P>();
                 } else {
                     alloc_debug_assert!(false);
                 }
@@ -307,15 +310,15 @@ impl HeapToken<'_> {
 
 impl<'h> LocalClass<'h> {
     /// Release the page if every block is free, or give it back.
-    pub(crate) fn try_release(self) -> Result<DestroyedPage, Self> {
+    pub(crate) fn try_release<P: Pal>(self) -> Result<DestroyedPage, Self> {
         match self {
             Self::Full(page) => page
                 .try_mark_all_free()
-                .map(AllFreePage::free_from_full)
+                .map(AllFreePage::free_from_full::<P>)
                 .map_err(Self::Full),
             Self::Active(page) => page
                 .try_mark_all_free()
-                .map(AllFreePage::free_from_normal)
+                .map(AllFreePage::free_from_normal::<P>)
                 .map_err(Self::Active),
         }
     }
@@ -325,10 +328,10 @@ impl<'h> LocalClass<'h> {
     /// With `retain_theap_hint` the abandoned page keeps its former thread
     /// heap's address as a reclaim hint. The hint is only ever compared, so it
     /// may outlive that heap.
-    pub(crate) fn abandon(self, retain_theap_hint: bool) -> PageAbandonOutcome {
+    pub(crate) fn abandon<P: Pal>(self, retain_theap_hint: bool) -> PageAbandonOutcome {
         let scope = ThreadScope::new();
-        self.local().collect_free_lists(false);
-        let detached = match self.try_release() {
+        self.local().collect_free_lists::<P>(false);
+        let detached = match self.try_release::<P>() {
             Ok(_) => return PageAbandonOutcome::Destroyed,
             Err(Self::Full(page)) => page.unlink(),
             Err(Self::Active(page)) => page.unlink(),
@@ -339,8 +342,10 @@ impl<'h> LocalClass<'h> {
         let tld = owner.tld();
         // Keep the same-thread reclaim hint only when `owner` stays alive; a
         // thread that is exiting leaves none.
-        let outcome = detached.abandon(retain_theap_hint).abandon_to_arena(owner);
-        tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial);
+        let outcome = detached
+            .abandon(retain_theap_hint)
+            .abandon_to_arena::<P>(owner);
+        tld.collect_arenas::<P>(PurgeMode::Scheduled, VisitScope::Partial);
         outcome
     }
 }
@@ -355,22 +360,22 @@ impl HeapToken<'_> {
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     #[inline(never)]
-    unsafe fn alloc_fresh_page_for_queue<'h>(
+    unsafe fn alloc_fresh_page_for_queue<'h, P: Pal>(
         &mut self,
         block_size: BlockSize,
         page_alignment: Option<Alignment>,
     ) -> Option<ActivePage<'h>> {
         // SAFETY: the page it returns is this function's, which ties it to the caller's borrow.
-        let allocation = unsafe { self.alloc_page_from_arenas(block_size, page_alignment) }?;
+        let allocation = unsafe { self.alloc_page_from_arenas::<P>(block_size, page_alignment) }?;
         let page = match allocation {
             ArenaPageAllocation::Claimed(page) => {
                 // SAFETY: the claimed abandoned page, current-thread owner, arena registration,
                 // geometry, and free-list metadata remain live and exclusively owned while reclaim
                 // consumes the claim and publishes the matching Active capability.
-                let page = unsafe { page.reclaim_for(self.local()) };
+                let page = unsafe { page.reclaim_for::<P>(self.local()) };
                 if !page.held().has_immediate_free() {
                     if page.held().is_expandable() {
-                        self.extend_page_free(page.held()).ok()?;
+                        self.extend_page_free::<P>(page.held()).ok()?;
                     } else {
                         alloc_debug_assert!(false);
                         return None;
@@ -396,7 +401,7 @@ impl HeapToken<'_> {
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     #[inline(never)]
-    pub(crate) unsafe fn init_page<'h>(
+    pub(crate) unsafe fn init_page<'h, P: Pal>(
         &mut self,
         page_uninit: PageHandle<Uninit>,
     ) -> Result<DetachedPage<'h>, PageHandle<Uninit>> {
@@ -466,7 +471,7 @@ impl HeapToken<'_> {
         // SAFETY: the caller exclusively owns the current-thread page's capacity/free-list mutation;
         // backing and commit callback state remain valid. Failure leaves the same Uninit capability.
         model_event!(@record_init page.live());
-        if self.extend_page_free(page).is_err() {
+        if self.extend_page_free::<P>(page).is_err() {
             return Err(page_uninit);
         }
         // Successful extension established the initialized available list; the typed transition
@@ -492,7 +497,10 @@ impl OwnedAbandonedPage<Unpublished> {
     /// collecting lists must remain valid for synchronous invocation and must not unwind. This
     /// call consumes the owned-abandoned transition, reassigns the owner, publishes the page in
     /// the target normal queue, and returns the resulting active-page witness.
-    pub(crate) unsafe fn reclaim_for<'h>(self, target: ThreadHeapLocal<'_>) -> ActivePage<'h> {
+    pub(crate) unsafe fn reclaim_for<'h, P: Pal>(
+        self,
+        target: ThreadHeapLocal<'_>,
+    ) -> ActivePage<'h> {
         let page_ptr = self.held();
         // SAFETY: the caller supplies the live exclusively claimed abandoned page, stable geometry
         // and free-list metadata, plus the live current-thread target with exclusive queue
@@ -502,7 +510,7 @@ impl OwnedAbandonedPage<Unpublished> {
         let queued = unsafe {
             alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN,));
             alloc_debug_assert!(
-                page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr.ptr())
+                page_map::lookup::<P, _>(page_ptr.start().as_ptr()) == Some(page_ptr.ptr())
             );
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
@@ -510,7 +518,7 @@ impl OwnedAbandonedPage<Unpublished> {
             page_ptr.set_theap(Some(target.ptr()));
             model_event!(Reclaim, page_ptr.ptr().as_ptr().addr());
 
-            self.collect_free_lists(false);
+            self.collect_free_lists::<P>(false);
             self.into_reclaimed(target).push_back()
         };
         queued.into_active()
@@ -611,7 +619,7 @@ impl HeapToken<'_> {
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     #[inline(never)]
-    unsafe fn find_free_page_in_queue_once<'h>(
+    unsafe fn find_free_page_in_queue_once<'h, P: Pal>(
         &mut self,
         local_queue: LocalNormalQueue<'_>,
     ) -> Option<ActivePage<'h>> {
@@ -661,7 +669,7 @@ impl HeapToken<'_> {
                 }
             }
             if !immediate_available {
-                current.collect_free_lists(false);
+                current.collect_free_lists::<P>(false);
                 immediate_available = current.held().has_immediate_free();
             }
 
@@ -684,7 +692,7 @@ impl HeapToken<'_> {
                     // At the cap, the page that filled first gives way: it is
                     // the least likely to get blocks back from its owner soon.
                     if let Some(evict) = evict.filter(|_| waiting >= retain) {
-                        evict.move_to_full_queue();
+                        evict.move_to_full_queue::<P>();
                     }
                     first_moved.get_or_insert(here);
                     let _ = current.move_to_back();
@@ -692,7 +700,7 @@ impl HeapToken<'_> {
                     alloc_debug_assert!(
                         !current.held().is_in_full() && !current.held().has_immediate_free()
                     );
-                    current.move_to_full_queue();
+                    current.move_to_full_queue::<P>();
                 }
             } else {
                 let replace = match page_candidate.take() {
@@ -705,7 +713,7 @@ impl HeapToken<'_> {
                         unsafe {
                             let all_free =
                                 prev.into_active().try_mark_all_free().unwrap_unchecked();
-                            let _ = all_free.free_from_normal();
+                            let _ = all_free.free_from_normal::<P>();
                         }
                         true
                     }
@@ -739,7 +747,7 @@ impl HeapToken<'_> {
         let page = page_candidate.and_then(|candidate| {
             if !candidate.held().has_immediate_free() {
                 alloc_debug_assert!(candidate.held().is_expandable());
-                if self.extend_page_free(candidate.held()).is_err() {
+                if self.extend_page_free::<P>(candidate.held()).is_err() {
                     #[cfg(feature = "bench-diagnostics")]
                     {
                         failed_extend = true;
@@ -754,8 +762,8 @@ impl HeapToken<'_> {
         let Some(candidate) = page else {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::page_queue_search(count, false, failed_extend);
-            self.collect_retired_pages(false);
-            let fresh = unsafe { self.alloc_fresh_page_for_queue(block_size, None) }?;
+            self.collect_retired_pages::<P>(false);
+            let fresh = unsafe { self.alloc_fresh_page_for_queue::<P>(block_size, None) }?;
             alloc_debug_assert!(block_size.get() == fresh.held().block_size().get());
             alloc_debug_assert!(unsafe { queue.ptr() == self.ptr().page_queue_of(fresh.page()) });
             #[cfg(feature = "bench-diagnostics")]
@@ -784,33 +792,33 @@ impl HeapToken<'_> {
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     #[inline]
-    unsafe fn find_free_page_in_queue<'h>(
+    unsafe fn find_free_page_in_queue<'h, P: Pal>(
         &mut self,
         queue: LocalNormalQueue<'_>,
     ) -> Option<ActivePage<'h>> {
         // SAFETY: the proof goes to this function's caller, whose contract ties it.
-        if let Some(page) = unsafe { self.find_free_page_in_queue_once(queue) } {
+        if let Some(page) = unsafe { self.find_free_page_in_queue_once::<P>(queue) } {
             return Some(page);
         }
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::page_queue_retry();
         // SAFETY: as above.
-        unsafe { self.find_free_page_in_queue_once(queue) }
+        unsafe { self.find_free_page_in_queue_once::<P>(queue) }
     }
 
     /// Return an available page from the front of a normal queue or from the complete queue-search
     /// and fresh-page fallback.
     #[inline]
-    fn find_free_page_for_size(
+    fn find_free_page_for_size<P: Pal>(
         &mut self,
         queue: LocalNormalQueue<'_>,
     ) -> Option<AvailablePage<'_>> {
         // SAFETY: the return type ties the proof to this call's borrow of the token.
-        if let Some(available) = unsafe { self.find_free_page_at_front(queue) } {
+        if let Some(available) = unsafe { self.find_free_page_at_front::<P>(queue) } {
             return Some(available);
         }
         // SAFETY: as above.
-        unsafe { self.find_free_page_in_queue(queue) }
+        unsafe { self.find_free_page_in_queue::<P>(queue) }
             .and_then(|active| active.try_available().ok())
     }
 
@@ -821,7 +829,7 @@ impl HeapToken<'_> {
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     #[inline(always)]
-    unsafe fn find_free_page_at_front<'h>(
+    unsafe fn find_free_page_at_front<'h, P: Pal>(
         &mut self,
         queue: LocalNormalQueue<'_>,
     ) -> Option<AvailablePage<'h>> {
@@ -837,7 +845,7 @@ impl HeapToken<'_> {
                     && avail_page.capacity().get() < avail_page.reserved().get()
                     && ((self.random_next() & 1) == 1)
                 {
-                    let _ = self.extend_page_free(avail_page);
+                    let _ = self.extend_page_free::<P>(avail_page);
                 }
                 avail_page.reset_retire_expire();
                 return Some(available);
@@ -849,7 +857,7 @@ impl HeapToken<'_> {
     /// Allocate one singleton huge page into this heap's huge queue and return its
     /// available-list capability.
     #[inline]
-    fn alloc_huge_page(
+    fn alloc_huge_page<P: Pal>(
         &mut self,
         layout: LayoutRequest,
         page_alignment: Option<HugeAlignment>,
@@ -857,7 +865,7 @@ impl HeapToken<'_> {
         // SAFETY: the return type ties the proof to the token. A page for a
         // huge request is a huge page, so its home queue is the huge queue.
         let active = unsafe {
-            self.alloc_fresh_page_for_queue(
+            self.alloc_fresh_page_for_queue::<P>(
                 BlockSize::from_padded(layout.padded()),
                 page_alignment.map(HugeAlignment::get),
             )
@@ -878,14 +886,14 @@ impl HeapToken<'_> {
     /// Select an available page for a padded allocation request; an oversized
     /// request is reported and fails.
     #[inline(always)]
-    fn find_page_for_size<const EXACT_HUGE: bool>(
+    fn find_page_for_size<P: Pal, const EXACT_HUGE: bool>(
         &mut self,
         size: PaddedSize,
         huge_alignment: Option<HugeAlignment>,
     ) -> Option<AvailablePage<'_>> {
         let req_size = size.get().wrapping_sub(PADDING_SIZE);
         if req_size > MAX_ALLOC_SIZE {
-            error_message(
+            error_message::<P>(
                 DiagnosticError::Overflow,
                 format_args!("allocation request is too large ({req_size} bytes)\n"),
             );
@@ -902,13 +910,13 @@ impl HeapToken<'_> {
                 let block_size = if EXACT_HUGE {
                     size.get()
                 } else {
-                    os::round_up_alloc_size(size.get())
+                    os::round_up_alloc_size::<P>(size.get())
                 };
                 let layout = LayoutRequest::from_padded_unchecked(
                     PaddedSize::new_unchecked(block_size),
                     Zeroed::No,
                 );
-                self.alloc_huge_page(layout, huge_alignment)
+                self.alloc_huge_page::<P>(layout, huge_alignment)
             }
         } else {
             // SAFETY: `size <= LARGE_MAX_OBJ_SIZE` always maps to a normal bin (`1..BIN_HUGE`).
@@ -916,7 +924,7 @@ impl HeapToken<'_> {
                 alloc_debug_assert!(false);
                 return None;
             };
-            self.find_free_page_for_size(queue)
+            self.find_free_page_for_size::<P>(queue)
         }
     }
 }
@@ -935,13 +943,13 @@ impl HeapToken<'_> {
 /// synchronously reached deferred-free, collection, arena commit/purge, and error callbacks plus
 /// opaque arguments must remain valid, must not incompatibly reenter the selected heap's local
 /// allocation state, and must not unwind.
-pub(crate) unsafe fn malloc_generic(
+pub(crate) unsafe fn malloc_generic<P: Pal>(
     theap: Option<ThreadHeapPtr>,
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
     // SAFETY: forwards this function's contract unchanged.
-    unsafe { malloc_generic_entry(theap, size, zero) }
+    unsafe { malloc_generic_entry::<P>(theap, size, zero) }
 }
 
 impl ThreadHeapPtr {
@@ -953,13 +961,13 @@ impl ThreadHeapPtr {
     /// # Safety
     /// Same contract as [`malloc_generic`].
     #[inline(never)]
-    pub(crate) unsafe fn malloc_generic_raw(
+    pub(crate) unsafe fn malloc_generic_raw<P: Pal>(
         self,
         size: usize,
         zero: bool,
     ) -> *mut core::ffi::c_void {
         // SAFETY: forwards this function's contract unchanged.
-        unsafe { malloc_generic_entry(Some(self), size, zero) }
+        unsafe { malloc_generic_entry::<P>(Some(self), size, zero) }
             .map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
     }
 }
@@ -969,40 +977,44 @@ impl HeapToken<'_> {
     /// takes the heap in one register; `&mut` callers lend theirs with
     /// [`HeapToken::reborrow`].
     #[inline(always)]
-    fn malloc_generic_request_inner<const EXACT_HUGE: bool>(
+    fn malloc_generic_request_inner<P: Pal, const EXACT_HUGE: bool>(
         mut self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
-        match self.malloc_generic_fast(layout.padded().get(), layout.zeroed(), huge_alignment) {
+        match self.malloc_generic_fast::<P>(layout.padded().get(), layout.zeroed(), huge_alignment)
+        {
             GenericFast::Hit(block) => Some(block),
-            GenericFast::Counted => {
-                self.malloc_generic_outlined::<true, EXACT_HUGE>(layout, huge_alignment)
-            }
+            GenericFast::Counted => self.malloc_generic_outlined::<P, true, EXACT_HUGE>(
+                // SAFETY: `malloc_generic_fast` returns `Counted` only when
+                // `zeroed == Zeroed::No` and `huge_alignment.is_none()`.
+                unsafe { LayoutRequest::from_padded_unchecked(layout.padded(), Zeroed::No) },
+                None,
+            ),
             GenericFast::NotCounted => {
-                self.malloc_generic_outlined::<false, EXACT_HUGE>(layout, huge_alignment)
+                self.malloc_generic_outlined::<P, false, EXACT_HUGE>(layout, huge_alignment)
             }
         }
     }
 
-    pub(crate) fn malloc_generic_request(
+    pub(crate) fn malloc_generic_request<P: Pal>(
         &mut self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
         self.reborrow()
-            .malloc_generic_request_inner::<false>(layout, huge_alignment)
+            .malloc_generic_request_inner::<P, false>(layout, huge_alignment)
     }
 
     /// Like [`Self::malloc_generic_request`], but keeps exact OS-page-aligned huge block
     /// sizes for guarded allocations so trailing guard placement stays inside the
     /// registered `PAGE_MAP` window.
-    pub(crate) fn malloc_generic_guarded_request(
+    pub(crate) fn malloc_generic_guarded_request<P: Pal>(
         &mut self,
         layout: LayoutRequest,
     ) -> Option<AllocatedBlock> {
         self.reborrow()
-            .malloc_generic_request_inner::<true>(layout, None)
+            .malloc_generic_request_inner::<P, true>(layout, None)
     }
 
     /// C `malloc_generic` for an ordinary size class when maintenance is not due and the
@@ -1014,7 +1026,7 @@ impl HeapToken<'_> {
     // as the test global allocator, overflow on a fresh-page allocation.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline(never))]
-    fn malloc_generic_fast(
+    fn malloc_generic_fast<P: Pal>(
         &mut self,
         size: usize,
         zeroed: Zeroed,
@@ -1046,7 +1058,7 @@ impl HeapToken<'_> {
         };
         // SAFETY: the proof is consumed by `alloc_from_page` below, within this
         // borrow of the token.
-        let Some(available) = (unsafe { self.find_free_page_at_front(queue) }) else {
+        let Some(available) = (unsafe { self.find_free_page_at_front::<P>(queue) }) else {
             return GenericFast::Counted;
         };
         let page = available.page();
@@ -1055,16 +1067,18 @@ impl HeapToken<'_> {
             alloc_debug_assert!(held.block_size().get() >= size);
             alloc_debug_assert!(ptr_is_aligned(held.slice_start(), PAGE_ALIGN));
             // SAFETY: a live page's block area is registered in the page map.
-            alloc_debug_assert!(unsafe { page_map::lookup(held.start().as_ptr()) } == Some(page));
+            alloc_debug_assert!(
+                unsafe { page_map::lookup::<P, _>(held.start().as_ptr()) } == Some(page)
+            );
         }
         // SAFETY: `available` is a page of this heap with a free block of at least
         // `padded` bytes.
-        let block = unsafe { local_theap.alloc_from_page(available, padded, Zeroed::No) };
+        let block = unsafe { local_theap.alloc_from_page::<P>(available, padded, Zeroed::No) };
         // SAFETY: the page was just allocated from, so it is still an active page
         // of this heap.
         let active = unsafe { ActivePage::new_unchecked(page) };
         if active.held().block_size().get() > SMALL_MAX_OBJ_SIZE && active.held().is_full() {
-            active.move_to_full_cold();
+            active.move_to_full_cold::<P>();
         }
         GenericFast::Hit(block)
     }
@@ -1072,7 +1086,7 @@ impl HeapToken<'_> {
     /// The generic path when the fast path did not allocate; `COUNTED` when it already counted the
     /// call and found maintenance not due. Out of line so the entries keep small frames.
     #[inline(never)]
-    fn malloc_generic_outlined<const COUNTED: bool, const EXACT_HUGE: bool>(
+    fn malloc_generic_outlined<P: Pal, const COUNTED: bool, const EXACT_HUGE: bool>(
         mut self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
@@ -1089,27 +1103,28 @@ impl HeapToken<'_> {
                 let collect_count = self.generic_collect_count() + generic_count;
                 self.set_generic_collect_count(collect_count);
                 self.set_generic_count(0);
-                self.collect_retired_pages(false);
-                self.abandon_kept_full_pages();
+                self.collect_retired_pages::<P>(false);
+                self.abandon_kept_full_pages::<P>();
 
-                let generic_collect = options::generic_collect_limit();
+                let generic_collect = options::generic_collect_limit::<P>();
                 if generic_collect.reached_by(collect_count) {
                     self.set_generic_collect_count(0);
-                    self.collect(false);
+                    self.collect::<P>(false);
                 }
             }
         }
 
         // The first search, a forced collection only on failure, and a single retry.
-        let mut available = self.find_page_for_size::<EXACT_HUGE>(layout.padded(), huge_alignment);
+        let mut available =
+            self.find_page_for_size::<P, EXACT_HUGE>(layout.padded(), huge_alignment);
         if available.is_none() {
-            self.collect(true);
-            available = self.find_page_for_size::<EXACT_HUGE>(layout.padded(), huge_alignment);
+            self.collect::<P>(true);
+            available = self.find_page_for_size::<P, EXACT_HUGE>(layout.padded(), huge_alignment);
         }
 
         let Some(available) = available else {
             let req_size = size.wrapping_sub(PADDING_SIZE);
-            error_message(
+            error_message::<P>(
                 DiagnosticError::OutOfMemory,
                 format_args!("unable to allocate memory ({req_size} bytes)\n"),
             );
@@ -1126,15 +1141,17 @@ impl HeapToken<'_> {
             alloc_debug_assert!(held.block_size().get() >= size);
             alloc_debug_assert!(ptr_is_aligned(held.slice_start(), PAGE_ALIGN));
             // SAFETY: a live page's block area is registered in the page map.
-            alloc_debug_assert!(unsafe { page_map::lookup(held.start().as_ptr()) } == Some(page));
+            alloc_debug_assert!(
+                unsafe { page_map::lookup::<P, _>(held.start().as_ptr()) } == Some(page)
+            );
         }
         // SAFETY: see the comment above.
-        let block = unsafe { local_theap.alloc_from_page(available, layout.padded(), zeroed) };
+        let block = unsafe { local_theap.alloc_from_page::<P>(available, layout.padded(), zeroed) };
         // SAFETY: as in the fast path: just allocated from, so still an active
         // page of this heap.
         let active = unsafe { ActivePage::new_unchecked(page) };
         if active.held().block_size().get() > SMALL_MAX_OBJ_SIZE && active.held().is_full() {
-            active.move_to_full_queue();
+            active.move_to_full_queue::<P>();
         }
         Some(block)
     }
@@ -1146,7 +1163,7 @@ impl HeapToken<'_> {
 /// # Safety
 /// Same contract as [`malloc_generic`].
 #[inline(always)]
-pub(crate) unsafe fn malloc_generic_entry(
+pub(crate) unsafe fn malloc_generic_entry<P: Pal>(
     theap: Option<ThreadHeapPtr>,
     size: usize,
     zero: bool,
@@ -1161,15 +1178,17 @@ pub(crate) unsafe fn malloc_generic_entry(
         // SAFETY: an initialized heap passed here is the current thread's, and the contract
         // excludes any other token or page proof of it.
         let mut token = unsafe { HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, theap)) };
-        match token.malloc_generic_fast(size, zeroed, None) {
+        match token.malloc_generic_fast::<P>(size, zeroed, None) {
             GenericFast::Hit(block) => return Some(block),
             // SAFETY: the fast path accepted this size as an ordinary padded size.
             GenericFast::Counted => {
-                return token.malloc_generic_outlined::<true, false>(
+                return token.malloc_generic_outlined::<P, true, false>(
+                    // SAFETY: `malloc_generic_fast` returns `Counted` only for
+                    // an ordinary padded size with `Zeroed::No`.
                     unsafe {
                         LayoutRequest::from_padded_unchecked(
                             PaddedSize::new_unchecked(size),
-                            zeroed,
+                            Zeroed::No,
                         )
                     },
                     None,
@@ -1179,7 +1198,7 @@ pub(crate) unsafe fn malloc_generic_entry(
         }
     }
     // SAFETY: forwards this function's contract unchanged.
-    unsafe { malloc_generic_slow(theap, size, zeroed) }
+    unsafe { malloc_generic_slow::<P>(theap, size, zeroed) }
 }
 
 /// `malloc_generic` when the fast path did not apply; out of line so the entry keeps no
@@ -1188,7 +1207,7 @@ pub(crate) unsafe fn malloc_generic_entry(
 /// # Safety
 /// Same contract as `malloc_generic`.
 #[inline(never)]
-unsafe fn malloc_generic_slow(
+unsafe fn malloc_generic_slow<P: Pal>(
     theap: Option<ThreadHeapPtr>,
     size: usize,
     zeroed: Zeroed,
@@ -1210,10 +1229,10 @@ unsafe fn malloc_generic_slow(
     // initialization; resolution returns the current thread's initialized heap, of which the
     // caller holds no token or page proof.
     let token = unsafe {
-        let theap = resolve_theap_or_default(theap)?;
+        let theap = resolve_theap_or_default::<P>(theap)?;
         HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, theap))
     };
-    token.malloc_generic_outlined::<false, false>(layout, None)
+    token.malloc_generic_outlined::<P, false, false>(layout, None)
 }
 
 #[inline(always)]
@@ -1230,7 +1249,7 @@ unsafe fn malloc_generic_slow(
 /// it before subsequent reads. Any initialization callbacks and opaque arguments reached
 /// synchronously must remain valid, must not incompatibly reenter thread initialization, and must
 /// not unwind.
-pub(crate) unsafe fn resolve_theap_or_default(
+pub(crate) unsafe fn resolve_theap_or_default<P: Pal>(
     theap: Option<ThreadHeapPtr>,
 ) -> Option<ThreadHeapPtr> {
     // SAFETY: the input contract limits `theap` to `None`, static allocator sentinels, or live
@@ -1240,10 +1259,10 @@ pub(crate) unsafe fn resolve_theap_or_default(
     {
         return Some(theap);
     }
-    thread_init();
+    thread_init::<P>();
     // SAFETY: initialization completed for this thread and its default TLS slot remains stable
     // against concurrent teardown or mutation during this lookup.
-    let theap = unsafe { default_theap() };
+    let theap = unsafe { default_theap::<P>() };
     // SAFETY: the default lookup returns a static sentinel or live allocator thread heap, so
     // its heap pointer field is readable for this post-initialization check.
     if !unsafe { theap.as_ref().is_initialized() } {
@@ -1251,7 +1270,7 @@ pub(crate) unsafe fn resolve_theap_or_default(
     }
     // SAFETY: preserve the original assertion-conditional second default-slot read after
     // successful initialization; the current thread's TLS slot remains stable for both reads.
-    alloc_debug_assert!(unsafe { default_theap() } == theap);
+    alloc_debug_assert!(unsafe { default_theap::<P>() } == theap);
     Some(theap)
 }
 

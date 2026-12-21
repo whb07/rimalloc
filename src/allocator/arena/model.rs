@@ -13,6 +13,7 @@ use crate::allocator::ptr::{OsMemPtr, SliceStart};
 use crate::allocator::scalar::{ArenaIndex, AtomicPurgeExpire, Bin, NumaNode, SliceCount};
 use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::{BinnedBitmap, BinnedBitmapRef, Bitmap, BitmapRef};
+use crate::pal::Pal;
 
 pub struct ArenaPages {
     pub(in crate::allocator::arena) pages: Option<NonNull<Bitmap>>,
@@ -490,16 +491,21 @@ impl ArenaRef {
     /// out of range is a bug, and an address computed from it would be outside
     /// the arena's backing.
     #[inline(always)]
-    fn check_slice_index(self, slice_index: usize) {
+    fn check_slice_index<P: Pal>(self, slice_index: usize) {
         if slice_index >= self.slice_count().get() as usize {
-            crate::internal::assert_fail_impl("slice_index < slice_count", file!(), line!());
+            crate::allocator::options::assert_fail::<P>(
+                "slice_index < slice_count",
+                file!(),
+                line!(),
+                None,
+            );
         }
     }
 
     /// The start of slice `slice_index` of this arena.
     #[inline(never)]
-    pub(super) fn slice_start(self, slice_index: usize) -> SliceStart {
-        self.check_slice_index(slice_index);
+    pub(super) fn slice_start<P: Pal>(self, slice_index: usize) -> SliceStart {
+        self.check_slice_index::<P>(slice_index);
         // SAFETY: the checked index keeps the whole-slice offset within the
         // arena's backing.
         let start = unsafe { self.start().as_ptr().add(size_of_slices(slice_index)) };
@@ -511,8 +517,8 @@ impl ArenaRef {
     /// The metadata slot of the page that starts at slice `slice_index`. The
     /// slot holds a page only while one is allocated there.
     #[inline(never)]
-    pub(crate) fn page_at_slice(self, slice_index: usize) -> PagePtr {
-        self.check_slice_index(slice_index);
+    pub(crate) fn page_at_slice<P: Pal>(self, slice_index: usize) -> PagePtr {
+        self.check_slice_index::<P>(slice_index);
         let pages_meta = self.pages_meta();
         alloc_debug_assert!(!pages_meta.is_null());
         // SAFETY: an arena's `pages_meta` array has one `Page` per slice, and the
@@ -694,7 +700,7 @@ mod tests {
             (*arena_raw).index = 0;
             (*arena_raw).slice_count = 16;
             // The heap and the arena belong to the same subprocess.
-            let subproc = crate::allocator::init::heap_main().subproc();
+            let subproc = crate::allocator::init::current_subproc();
             (*arena_raw).subproc = Some(NonNull::from(subproc));
             HeapPtr::new_unchecked(heap_raw).set_subproc(subproc);
             let arena_ptr = ArenaRef::from_published(NonNull::new_unchecked(arena_raw));

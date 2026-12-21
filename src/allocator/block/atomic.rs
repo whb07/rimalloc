@@ -147,12 +147,12 @@ impl PublishedRemoteHead {
     /// `page` must own the abandoned-page thread-free protocol and `self`
     /// must be the head currently published for that page.
     #[inline(always)]
-    pub(crate) unsafe fn detach_tail<S>(
+    pub(crate) unsafe fn detach_tail<P: crate::pal::Pal, S>(
         self,
         page: &OwnedAbandonedPage<S>,
     ) -> (PublishedRemoteHead, Option<DetachedRemoteList>) {
         let page_ptr = page.page();
-        let next = unsafe { block_next(page_ptr, self.0) };
+        let next = unsafe { block_next::<P>(page_ptr, self.0) };
         let Some(tail) = BlockPtr::new(next) else {
             return (self, None);
         };
@@ -182,7 +182,7 @@ impl DetachedRemoteList {
     /// # Safety
     /// The detached chain must belong to `page` and remain uniquely owned.
     #[inline]
-    pub(crate) unsafe fn into_batch<O: PageFreeListOwner>(
+    pub(crate) unsafe fn into_batch<P: crate::pal::Pal, O: PageFreeListOwner>(
         self,
         page: &O,
     ) -> Result<Option<RemoteFreeBatch>, BatchValidationError> {
@@ -191,7 +191,7 @@ impl DetachedRemoteList {
             return Ok(None);
         };
         let (capacity, used) = unsafe { (page.as_held().capacity(), page.as_held().used()) };
-        unsafe { RemoteFreeBatch::from_detached(page, head, capacity, used) }.map(Some)
+        unsafe { RemoteFreeBatch::from_detached::<P>(page, head, capacity, used) }.map(Some)
     }
 }
 
@@ -435,7 +435,7 @@ mod tests {
         };
         let block_ptr = unsafe { BlockPtr::new_unchecked(&raw mut block) };
 
-        let decoded = unsafe { block_next(page_ptr, block_ptr) };
+        let decoded = unsafe { block_next::<crate::pal::ActivePal>(page_ptr, block_ptr) };
         assert_eq!(decoded, raw_next);
 
         let second_target = Block::default();
@@ -554,7 +554,7 @@ mod tests {
             let local_before = page_ptr.as_held().local_free();
             let owned = OwnedAbandonedPage::new_unchecked(page_ptr);
             use crate::allocator::page::PageFreeListOwner;
-            owned.collect_remote(remote, local_before);
+            owned.collect_remote::<crate::pal::ActivePal>(remote, local_before);
             assert_eq!(
                 page_ptr.as_held().local_free().as_raw(),
                 ptr::addr_of_mut!(local)

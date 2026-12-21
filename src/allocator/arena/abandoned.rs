@@ -28,6 +28,7 @@ use crate::allocator::scalar::Bin;
 use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::ClaimDecision;
+use crate::pal::Pal;
 
 impl OwnedAbandonedPage<Published> {
     /// Give up the claim on a published abandoned page, first collecting any
@@ -36,14 +37,14 @@ impl OwnedAbandonedPage<Published> {
     ///
     /// `current_theap` is the calling thread's heap, for the statistics of a
     /// release.
-    pub(super) fn release_claim(
+    pub(super) fn release_claim<P: Pal>(
         mut self,
         current_theap: ThreadHeapLocal<'_>,
     ) -> PageAbandonOutcome {
         alloc_debug_assert!(self.held().is_owned());
         alloc_debug_assert!(self.held().is_abandoned());
         #[cfg(debug_assertions)]
-        alloc_debug_assert!(current_thread_id() == current_theap.tld().thread_id());
+        alloc_debug_assert!(current_thread_id::<P>() == current_theap.tld().thread_id());
         // SAFETY: the claim keeps the page, and with it its thread-free word,
         // live until the claim is given up below.
         let atomic_tf = unsafe { self.page().thread_free_cell() };
@@ -59,7 +60,7 @@ impl OwnedAbandonedPage<Published> {
                 let collect = crate::allocator::model_trace::CollectStamp::new(self.held());
                 // SAFETY: the page's owner just detached this chain from its
                 // thread-free word.
-                unsafe { self.collect_remote(detached, local_free) };
+                unsafe { self.collect_remote::<P>(detached, local_free) };
                 #[cfg(rimalloc_model_trace)]
                 collect.finish();
                 let local_free = self.held().local_free();
@@ -68,9 +69,9 @@ impl OwnedAbandonedPage<Published> {
                     // local list, and its available list is empty.
                     unsafe { self.transfer_local_to_available(local_free) };
                 }
-                self = match self.unpublish_if_all_free(Some(current_theap)) {
+                self = match self.unpublish_if_all_free::<P>(Some(current_theap)) {
                     Ok(all_free) => {
-                        let _ = all_free.release_to_arena(Some(current_theap));
+                        let _ = all_free.release_to_arena::<P>(Some(current_theap));
                         return PageAbandonOutcome::Destroyed;
                     }
                     Err(page) => page,
@@ -94,10 +95,10 @@ impl ArenaPagesRef<'_> {
     /// clear its abandoned bit and win its thread-free owner bit. Returns the
     /// page's slice index. A page whose owner bit is already taken (a remote
     /// free claimed it first) is left to that claim and its bit restored.
-    pub(super) fn find_and_claim_abandoned(self, bin: Bin, tseq: usize) -> Option<usize> {
+    pub(super) fn find_and_claim_abandoned<P: Pal>(self, bin: Bin, tseq: usize) -> Option<usize> {
         let arena = self.arena();
         self.abandoned(bin).try_find_and_claim(tseq, |slice_index| {
-            let page_ptr = arena.page_at_slice(slice_index);
+            let page_ptr = arena.page_at_slice::<P>(slice_index);
             // SAFETY: a set bit in a heap's abandoned bitmap marks the slot of
             // an abandoned page of that heap in this arena; the bit is set only
             // after the page is abandoned, and cleared before it is reused.
@@ -120,13 +121,13 @@ impl ArenaPagesRef<'_> {
 impl<'a> HeapRef<'a> {
     /// This heap's page table for `arena`, created on first use. The table is
     /// published once, under the heap's lock, and lives as long as the heap.
-    pub(super) fn ensure_arena_pages(self, arena: ArenaRef) -> Option<ArenaPagesRef<'a>> {
+    pub(super) fn ensure_arena_pages<P: Pal>(self, arena: ArenaRef) -> Option<ArenaPagesRef<'a>> {
         if let Some(table) = self.arena_pages(arena) {
             return Some(table);
         }
 
         // Holding the lock serializes table allocation and publication.
-        let _lock = self.arena_pages_lock().lock();
+        let _lock = self.arena_pages_lock().lock::<P>();
         if let Some(table) = self.arena_pages(arena) {
             return Some(table);
         }
@@ -135,7 +136,7 @@ impl<'a> HeapRef<'a> {
             Some(arena.pages_main_ptr())
         } else {
             // SAFETY: lock ownership grants exclusive allocation/publication.
-            unsafe { arena.alloc_pages_table() }
+            unsafe { arena.alloc_pages_table::<P>() }
         };
         // The release store publishes null or the fully initialized table.
         self.arena_pages_slot(arena.index()).store(
@@ -155,14 +156,18 @@ impl OwnedAbandonedPage<Unpublished> {
     /// it), then give up the claim.
     ///
     /// `current_theap` is the calling thread's heap, for the statistics.
-    pub(crate) fn abandon_to_arena(self, current_theap: ThreadHeapLocal<'_>) -> PageAbandonOutcome {
+    pub(crate) fn abandon_to_arena<P: Pal>(
+        self,
+        current_theap: ThreadHeapLocal<'_>,
+    ) -> PageAbandonOutcome {
         let page_ptr = self.held();
         #[cfg(debug_assertions)]
         {
             alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
             alloc_debug_assert!(
                 // SAFETY: a live page's block area is registered in the page map.
-                unsafe { page_map::lookup(page_ptr.start().as_ptr()) } == Some(page_ptr.ptr())
+                unsafe { page_map::lookup::<P, _>(page_ptr.start().as_ptr()) }
+                    == Some(page_ptr.ptr())
             );
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
@@ -181,7 +186,7 @@ impl OwnedAbandonedPage<Unpublished> {
                 // Release the claim rather than leak it in a non-asserting build.
                 // SAFETY: nothing was published for it, but it is an arena
                 // page that is not mapped, which is a valid published state.
-                return unsafe { self.assume_published() }.release_claim(current_theap);
+                return unsafe { self.assume_published() }.release_claim::<P>(current_theap);
             };
             let range = membership.range();
             let slice_index = range.start_usize();
@@ -213,7 +218,7 @@ impl OwnedAbandonedPage<Unpublished> {
             // SAFETY: `heap` owns this live detached non-arena page; tracking
             // every OS-backed abandoned page guarantees `Heap::drop` and
             // `Heap::owns` never miss or leak OS pages.
-            unsafe { heap_ptr.push_os_abandoned(page_ptr.ptr()) };
+            unsafe { heap_ptr.push_os_abandoned::<P>(page_ptr.ptr()) };
         }
         current_theap.stats().pages_abandoned.increase(1);
         crate::pal::probe::page_abandon(
@@ -224,25 +229,30 @@ impl OwnedAbandonedPage<Unpublished> {
         );
         // SAFETY: the page is now counted, and mapped or listed where that
         // applies (a full arena page is neither).
-        unsafe { self.assume_published() }.release_claim(current_theap)
+        unsafe { self.assume_published() }.release_claim::<P>(current_theap)
     }
 }
 
 impl OwnedAbandonedPage<Published> {
     /// [`Self::unpublish`] the page if every one of its blocks is free, giving
     /// the proof a release takes. The claim is returned unchanged otherwise.
-    pub(crate) fn unpublish_if_all_free(
+    pub(crate) fn unpublish_if_all_free<P: Pal>(
         self,
         current_theap: Option<ThreadHeapLocal<'_>>,
     ) -> Result<AllFreePage<'static, Abandoned>, Self> {
         if !self.held().all_free() {
             return Err(self);
         }
-        match self.unpublish(current_theap).try_mark_all_free() {
+        match self.unpublish::<P>(current_theap).try_mark_all_free() {
             Ok(all_free) => Ok(all_free),
             // Only the thread that holds the claim changes the count that was
             // just checked.
-            Err(_) => crate::internal::assert_fail_impl("page.all_free()", file!(), line!()),
+            Err(_) => crate::allocator::options::assert_fail::<P>(
+                "page.all_free()",
+                file!(),
+                line!(),
+                None,
+            ),
         }
     }
 
@@ -252,7 +262,7 @@ impl OwnedAbandonedPage<Published> {
     ///
     /// `current_theap`, when given, is the calling thread's heap, whose
     /// statistics take the change; otherwise the page's heap's do.
-    pub(crate) fn unpublish(
+    pub(crate) fn unpublish<P: Pal>(
         self,
         current_theap: Option<ThreadHeapLocal<'_>>,
     ) -> OwnedAbandonedPage<Unpublished> {
@@ -264,12 +274,13 @@ impl OwnedAbandonedPage<Published> {
         unsafe {
             alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
             alloc_debug_assert!(
-                page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr.ptr())
+                page_map::lookup::<P, _>(page_ptr.start().as_ptr()) == Some(page_ptr.ptr())
             );
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
             alloc_debug_assert!(
-                current_theap.is_none_or(|theap| current_thread_id() == theap.tld().thread_id())
+                current_theap
+                    .is_none_or(|theap| current_thread_id::<P>() == theap.tld().thread_id())
             );
         }
 
@@ -307,7 +318,7 @@ impl OwnedAbandonedPage<Published> {
         } else if !is_arena {
             // SAFETY: `heap` owns this live claimed non-arena page; the helper
             // serializes removal from its OS-abandoned list before claim release.
-            unsafe { heap_ptr.remove_os_abandoned(page_ptr.ptr()) };
+            unsafe { heap_ptr.remove_os_abandoned::<P>(page_ptr.ptr()) };
         }
 
         if let Some(current_theap) = current_theap {

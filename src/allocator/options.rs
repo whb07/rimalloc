@@ -6,6 +6,8 @@ mod diagnostics;
 mod storage;
 mod typed;
 
+#[cfg(debug_assertions)]
+pub(crate) use diagnostics::debug_assert_fail_handler;
 #[cfg(rimalloc_os_process)]
 pub(crate) use diagnostics::write_diagnostic_message;
 pub(crate) use diagnostics::{assert_fail, error_message, print, verbose_message, warning_message};
@@ -71,10 +73,10 @@ impl OptionId {
 
 /// Whether this build includes guarded allocations and sampling is active.
 #[inline]
-fn guarded_sampling_enabled() -> bool {
+fn guarded_sampling_enabled<P: crate::pal::Pal>() -> bool {
     #[cfg(feature = "guarded")]
     {
-        OptionId::GuardedSampleRate.get() > 0
+        OptionId::GuardedSampleRate.get::<P>() > 0
     }
     #[cfg(not(feature = "guarded"))]
     {
@@ -83,42 +85,45 @@ fn guarded_sampling_enabled() -> bool {
 }
 
 #[inline(never)]
-pub(crate) fn init() {
+pub(crate) fn init<P: crate::pal::Pal>() {
     // Configure warning throttle before parsing other options (including
     // `MaxErrors`, whose env parsing can emit a warning) so `max_warnings = 0`
     // suppresses startup env-parsing warnings.
-    diagnostics::configure_warning_limit(OptionId::MaxWarnings.get());
-    diagnostics::configure_error_limit(OptionId::MaxErrors.get());
+    diagnostics::configure_warning_limit(OptionId::MaxWarnings.get::<P>());
+    diagnostics::configure_error_limit(OptionId::MaxErrors.get::<P>());
 
     for option in storage::all_options() {
-        let _ = option.get();
+        let _ = option.get::<P>();
     }
 
     // Only a guarded build places guard pages, so only it needs small OS pages.
     // `options::effective_allow_large_os_pages()` enforces the runtime suppression
     // uniformly for both startup env and later `Config::set_allow_large_os_pages`.
-    if guarded_sampling_enabled() && allow_large_os_pages() {
-        warning_message(format_args!(
+    if guarded_sampling_enabled::<P>() && allow_large_os_pages::<P>() {
+        warning_message::<P>(format_args!(
             "option 'allow_large_os_pages' is disabled to allow for guarded objects\n"
         ));
     }
 }
 
 #[inline(never)]
-pub(crate) fn post_init() {
-    diagnostics::add_stderr_output();
-    if OptionId::Verbose.is_enabled() {
-        print();
+pub(crate) fn post_init<P: crate::pal::Pal>() {
+    diagnostics::add_stderr_output::<P>();
+    if OptionId::Verbose.is_enabled::<P>() {
+        print::<P>();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pal::{Memory as _, Pal};
     use std::process::Command;
 
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
+
+    type P = crate::pal::ActivePal;
 
     #[test]
     fn assert_fail_aborts_instead_of_unwinding() {
@@ -127,7 +132,7 @@ mod tests {
             "allocator::options::tests::assert_fail_aborts_instead_of_unwinding";
 
         if std::env::var_os(CHILD_ENV).is_some() {
-            assert_fail(
+            assert_fail::<P>(
                 "false",
                 "options.rs",
                 line!(),
@@ -154,26 +159,26 @@ mod tests {
 
     #[test]
     fn effective_allow_large_os_pages_enforces_platform_and_guarded_capability() {
-        let mut options = OptionOverrides::lock();
-        options.set_enabled(OptionId::AllowLargeOsPages, true);
-        assert!(allow_large_os_pages());
+        let mut options = OptionOverrides::lock::<P>();
+        options.set_enabled::<P>(OptionId::AllowLargeOsPages, true);
+        assert!(allow_large_os_pages::<P>());
 
-        if !crate::pal::EXPLICIT_LARGE_OS_PAGES {
-            assert!(!effective_allow_large_os_pages());
+        if !<P as Pal>::Memory::EXPLICIT_LARGE_OS_PAGES {
+            assert!(!effective_allow_large_os_pages::<P>());
             return;
         }
 
         #[cfg(feature = "guarded")]
         {
-            options.set(OptionId::GuardedSampleRate, 1);
-            assert!(!effective_allow_large_os_pages());
-            options.set(OptionId::GuardedSampleRate, 0);
-            assert!(effective_allow_large_os_pages());
+            options.set::<P>(OptionId::GuardedSampleRate, 1);
+            assert!(!effective_allow_large_os_pages::<P>());
+            options.set::<P>(OptionId::GuardedSampleRate, 0);
+            assert!(effective_allow_large_os_pages::<P>());
         }
 
         #[cfg(not(feature = "guarded"))]
         {
-            assert!(effective_allow_large_os_pages());
+            assert!(effective_allow_large_os_pages::<P>());
         }
     }
 }

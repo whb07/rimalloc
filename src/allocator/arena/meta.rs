@@ -17,6 +17,7 @@ use crate::internal::bitmap::{
     BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap, BinnedBitmapRef,
 };
 use crate::internal::{SECURE_MODE, alloc_debug_assert};
+use crate::pal::Pal;
 
 pub const META_BLOCK_SIZE: usize = 1 << (16 - BFIELD_BITS_SHIFT);
 pub const META_BLOCKS_PER_PAGE: usize = META_PAGE_SIZE / META_BLOCK_SIZE;
@@ -93,10 +94,10 @@ impl MetaPage {
     ///
     /// `p` must point inside a meta allocation managed by the arena-meta allocator.
     #[inline]
-    unsafe fn of_ptr(p: *mut u8) -> *mut Self {
+    unsafe fn of_ptr<P: Pal>(p: *mut u8) -> *mut Self {
         unsafe {
             ptr_align_down(p, ARENA_SLICE_ALIGN)
-                .add(os::secure_guard_page_size())
+                .add(os::secure_guard_page_size::<P>())
                 .cast::<Self>()
         }
     }
@@ -106,9 +107,9 @@ impl MetaPage {
     /// `mpage` must point to a live meta page, and `block_index` must be within the
     /// page's meta block range.
     #[inline]
-    unsafe fn block_start(mpage: NonNull<Self>, block_index: BlockIndex) -> NonNull<u8> {
+    unsafe fn block_start<P: Pal>(mpage: NonNull<Self>, block_index: BlockIndex) -> NonNull<u8> {
         let block_idx = block_index.0 as usize;
-        let guard_size = os::secure_guard_page_size();
+        let guard_size = os::secure_guard_page_size::<P>();
         alloc_debug_assert!(ptr_is_aligned(
             unsafe { mpage.as_ptr().cast::<u8>().sub(guard_size) },
             ARENA_SLICE_ALIGN
@@ -121,14 +122,14 @@ impl MetaPage {
                 .sub(guard_size)
                 .add(block_idx * META_BLOCK_SIZE)
         };
-        alloc_debug_assert!(mpage.as_ptr() == unsafe { Self::of_ptr(p) });
+        alloc_debug_assert!(mpage.as_ptr() == unsafe { Self::of_ptr::<P>(p) });
         // SAFETY: `p` lies inside the live slice allocation containing `mpage`.
         unsafe { NonNull::new_unchecked(p) }
     }
 
-    unsafe fn alloc(numa_node: NumaNode) -> Option<NonNull<Self>> {
+    unsafe fn alloc<P: Pal>(numa_node: NumaNode) -> Option<NonNull<Self>> {
         unsafe {
-            let alloc = heap_main().alloc_aligned_from_arenas(
+            let alloc = heap_main::<P>().alloc_aligned_from_arenas::<P>(
                 META_PAGE_SIZE,
                 ARENA_SLICE_ALIGN,
                 true,
@@ -139,15 +140,15 @@ impl MetaPage {
             let memid = alloc.memid;
             alloc_debug_assert!(ptr_is_aligned(base, ARENA_SLICE_ALIGN));
             if !memid.initially_zero() {
-                crate::pal::memset_fast(base, 0, ARENA_SLICE_SIZE);
+                crate::pal::memset_fast::<P>(base, 0, ARENA_SLICE_SIZE);
             }
 
-            let guard_size = os::secure_guard_page_size();
+            let guard_size = os::secure_guard_page_size::<P>();
             if guard_size > 0 {
                 // A failed decommit is reported as a warning; the page then stays
                 // usable metadata padding, only without overrun detection.
-                let _ = os::set_secure_guard_at(base, memid);
-                let _ = os::set_secure_guard_at(base.add(META_PAGE_SIZE - guard_size), memid);
+                let _ = os::set_secure_guard_at::<P>(base, memid);
+                let _ = os::set_secure_guard_at::<P>(base.add(META_PAGE_SIZE - guard_size), memid);
             }
 
             let mpage = NonNull::new_unchecked(base.add(guard_size).cast::<Self>());
@@ -204,7 +205,7 @@ fn meta_block_count(block_count: usize) -> NonZeroU32 {
 ///
 /// The returned allocation, when `Some`, must be released with `meta::free`
 /// using its paired `memid`.
-pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
+pub(crate) unsafe fn zalloc<P: Pal>(size: usize) -> Option<OsAllocation> {
     unsafe {
         let size = size.checked_next_multiple_of(META_BLOCK_SIZE)?;
         if size == 0 || size > META_MAX_SIZE {
@@ -218,7 +219,7 @@ pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
             let block_idx = MetaPage::blocks_free(mpage).try_find_and_clear(0, block_count)?;
             let block_index = meta_block_index(block_idx);
             Some(OsAllocation {
-                ptr: MetaPage::block_start(mpage, block_index),
+                ptr: MetaPage::block_start::<P>(mpage, block_index),
                 memid: MemId::meta(mpage, block_index, meta_block_count),
             })
         };
@@ -236,7 +237,7 @@ pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
             None
         };
 
-        let numa_node = os::effective_numa_node();
+        let numa_node = os::effective_numa_node::<P>();
         loop {
             let mpage0 = MetaPage::list_head();
             if let Some(alloc) = alloc_from_list(mpage0, numa_node) {
@@ -247,7 +248,7 @@ pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
                 continue;
             }
 
-            if let Some(fresh) = MetaPage::alloc(numa_node)
+            if let Some(fresh) = MetaPage::alloc::<P>(numa_node)
                 && let Some(alloc) = try_alloc_from_meta_page(fresh)
             {
                 return Some(alloc);
@@ -261,10 +262,10 @@ pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
                 return Some(alloc);
             }
 
-            if options::disallow_os_alloc() {
+            if options::disallow_os_alloc::<P>() {
                 return None;
             }
-            return os::zalloc(size, numa_node);
+            return os::zalloc::<P>(size, numa_node);
         }
     }
 }
@@ -273,7 +274,7 @@ pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
 ///
 /// `p` may be null. Otherwise `p`, `size`, and `memid` must describe a live
 /// allocation returned by `meta::zalloc` or its arena fallback.
-pub(crate) unsafe fn free(p: *mut u8, size: usize, memid: MemId) {
+pub(crate) unsafe fn free<P: Pal>(p: *mut u8, size: usize, memid: MemId) {
     unsafe {
         if p.is_null() {
             return;
@@ -288,19 +289,19 @@ pub(crate) unsafe fn free(p: *mut u8, size: usize, memid: MemId) {
             let block_count = block_count.get() as usize;
             let block_idx = block_index.0 as usize;
             alloc_debug_assert!(size.div_ceil(META_BLOCK_SIZE) == block_count);
-            alloc_debug_assert!(MetaPage::of_ptr(p) == meta_page.as_ptr());
+            alloc_debug_assert!(MetaPage::of_ptr::<P>(p) == meta_page.as_ptr());
             alloc_debug_assert!(block_idx + block_count <= META_BLOCKS_PER_PAGE);
             let blocks_free = MetaPage::blocks_free(meta_page);
             alloc_debug_assert!(blocks_free.all_clear(block_idx, block_count));
-            crate::pal::memset_fast(
-                MetaPage::block_start(meta_page, block_index).as_ptr(),
+            crate::pal::memset_fast::<P>(
+                MetaPage::block_start::<P>(meta_page, block_index).as_ptr(),
                 0,
                 block_count * META_BLOCK_SIZE,
             );
             blocks_free.set_range(block_idx, block_count);
         } else {
             model_event!(@record_release memid, 0);
-            free_slices(p, size, memid);
+            free_slices::<P>(p, size, memid);
         }
     }
 }

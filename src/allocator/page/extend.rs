@@ -15,6 +15,7 @@ use crate::allocator::page::{HeldPage, PageBlockLayout, PageBlockRange};
 use crate::allocator::policy::CompatPolicy;
 use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::internal::{SECURE_MODE, align_up, alloc_debug_assert};
+use crate::pal::Pal;
 
 const MAX_SLICE_SHIFT: usize = 6;
 const MIN_SLICES: usize = 2;
@@ -114,7 +115,10 @@ impl ThreadHeapLocal<'_> {
     /// blocks past its capacity, which were never handed out, are touched. The
     /// random state and statistics used are `self`'s own.
     #[inline(never)]
-    pub(super) fn extend_page_free(self, page_ptr: HeldPage<'_>) -> Result<(), crate::AllocError> {
+    pub(super) fn extend_page_free<P: Pal>(
+        self,
+        page_ptr: HeldPage<'_>,
+    ) -> Result<(), crate::AllocError> {
         if !SECURE_MODE {
             let free_empty = page_ptr.free().is_empty();
             alloc_debug_assert!(free_empty);
@@ -156,14 +160,14 @@ impl ThreadHeapLocal<'_> {
             );
             if needed_commit > committed.get() {
                 alloc_debug_assert!(
-                    (needed_commit - committed.get()).is_multiple_of(os::page_size())
+                    (needed_commit - committed.get()).is_multiple_of(os::page_size::<P>())
                 );
                 // SAFETY: this coherent commit-and-publication epoch covers a page-backed range derived
                 // from the stable slice geometry. OS configuration, current-subprocess accounting, and
                 // the primitive callback state remain valid and stable; incompatible reentry and unwind
                 // are excluded. The committed boundary is published only after a successful callback.
                 if unsafe {
-                    os::commit(
+                    os::commit::<P>(
                         page_ptr.slice_start().add(committed.get()),
                         needed_commit - committed.get(),
                     )
@@ -200,7 +204,7 @@ impl ThreadHeapLocal<'_> {
             }
         }
         unsafe { page_ptr.add_capacity(extend as u16) };
-        self.thp_page_extended(page_ptr, capacity);
+        self.thp_page_extended::<P>(page_ptr, capacity);
         model_event!(
             Extend,
             page_ptr.ptr().as_ptr().addr(),

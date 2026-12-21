@@ -64,11 +64,14 @@ pub(crate) trait PageFreeListOwner {
     /// # Safety
     /// `detached` must be a uniquely detached chain for `self.page()`.
     #[inline]
-    unsafe fn collect_remote(&self, detached: DetachedRemoteList, local: LocalFreeList)
-    where
+    unsafe fn collect_remote<P: crate::pal::Pal>(
+        &self,
+        detached: DetachedRemoteList,
+        local: LocalFreeList,
+    ) where
         Self: Sized,
     {
-        unsafe { super::lifecycle::collect_remote_for_page(self, detached, local) }
+        unsafe { super::lifecycle::collect_remote_for_page::<P, _>(self, detached, local) }
     }
 }
 
@@ -584,9 +587,9 @@ impl<'h> AvailablePage<'h> {
     /// Pop one block while consuming the witness that proves a non-empty
     /// available list and exclusive local ownership of its accounting transition.
     #[inline(always)]
-    pub(crate) fn pop_free_block(self) -> (PoppedBlock, ActivePage<'h>) {
+    pub(crate) fn pop_free_block<P: crate::pal::Pal>(self) -> (PoppedBlock, ActivePage<'h>) {
         let page = self.page();
-        let (block, next) = unsafe { AvailableFreeList::pop_one_raw(self) };
+        let (block, next) = unsafe { AvailableFreeList::pop_one_raw::<P>(self) };
         // SAFETY: the pop consumed the capability, but this thread still holds
         // the page, as the `ActivePage` returned below says. `next` is the rest
         // of the page's free list, and one more of its blocks is now allocated.
@@ -715,7 +718,7 @@ impl ForeignPage {
         #[cfg(rimalloc_model_trace)]
         let (page_addr, block_index) = (
             page_ptr.ptr().as_ptr().addr(),
-            crate::allocator::model_trace::block_index(page_ptr.ptr(), block.as_ptr().cast()),
+            crate::allocator::model_trace::block_index(&page_ptr, block.as_ptr().cast()),
         );
         unsafe { set_block_next_with_keys(page_ptr.ptr(), block, expected.head(), keys) };
         // SAFETY: the page is live until this push publishes the block.

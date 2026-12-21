@@ -3,6 +3,7 @@ use super::*;
 use crate::allocator::config::{BIN_HUGE, INTPTR_SIZE, SMALL_SIZE_MAX};
 use crate::allocator::page::Page;
 use crate::allocator::thread_heap::{ThreadHeap, ThreadScope};
+use crate::pal::ActivePal as P;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::NonNull;
@@ -15,9 +16,9 @@ fn generic_allocations_keep_c_maintenance_cadence() {
         // Allocate the bookkeeping first: in test builds the global allocator is this one,
         // so growing a Vec inside the loop would add generic allocations of its own.
         let mut live = Vec::with_capacity(1000);
-        let warm = malloc_generic(None, 16, false).expect("warmup alloc");
-        crate::allocator::free::free(warm.as_c_void());
-        let theap = crate::allocator::init::default_theap();
+        let warm = malloc_generic::<P>(None, 16, false).expect("warmup alloc");
+        crate::allocator::free::free::<P>(warm.as_c_void());
+        let theap = crate::allocator::init::default_theap::<P>();
         assert!(theap.as_ref().is_initialized());
         let theap_raw = theap.as_ptr();
         let interval = crate::allocator::policy::CompatPolicy::generic_maintenance_interval().get();
@@ -47,9 +48,9 @@ fn generic_allocations_keep_c_maintenance_cadence() {
                 crate::allocator::thread_heap::HeapToken::new(
                     crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(&scope, theap),
                 )
-                .malloc_generic_request(layout, None)
+                .malloc_generic_request::<P>(layout, None)
             } else {
-                malloc_generic(Some(theap), size, zero)
+                malloc_generic::<P>(Some(theap), size, zero)
             };
             let block = p.unwrap_or_else(|| panic!("allocation {i} of {size} bytes failed"));
             let p = block.as_c_void();
@@ -57,7 +58,7 @@ fn generic_allocations_keep_c_maintenance_cadence() {
             if i % 3 == 0 {
                 live.push(p);
             } else {
-                crate::allocator::free::free(p);
+                crate::allocator::free::free::<P>(p);
             }
             expected += 1;
             let wrapped = expected >= interval;
@@ -82,12 +83,12 @@ fn generic_allocations_keep_c_maintenance_cadence() {
             collect_count = now;
         }
         for p in live {
-            crate::allocator::free::free(p);
+            crate::allocator::free::free::<P>(p);
         }
         let empty = crate::allocator::init::empty_theap();
         let before = empty.as_ref().generic_count();
-        let p = malloc_generic(Some(empty), 8192, false).expect("empty sentinel alloc");
-        crate::allocator::free::free(p.as_c_void());
+        let p = malloc_generic::<P>(Some(empty), 8192, false).expect("empty sentinel alloc");
+        crate::allocator::free::free::<P>(p.as_c_void());
         assert_eq!(
             empty.as_ref().generic_count(),
             before,
@@ -127,26 +128,26 @@ fn owner_frees_are_reused_first_and_calloc_still_zeroes() {
             // A block sampled as guarded is not the block the next allocation reuses.
             #[cfg(feature = "guarded")]
             {
-                crate::allocator::init::thread_init();
-                (*crate::allocator::init::default_theap()
+                crate::allocator::init::thread_init::<P>();
+                (*crate::allocator::init::default_theap::<P>()
                     .as_ref()
                     .guarded_ptr())
                 .set_sample_rate(0);
             }
             let live: [*mut c_void; 8] =
-                core::array::from_fn(|_| crate::allocator::alloc::malloc(48));
+                core::array::from_fn(|_| crate::allocator::alloc::malloc::<P>(48));
             let reused = live[3];
             ptr::write_bytes(reused.cast::<u8>(), 0xAB, 48);
-            crate::allocator::free::free(reused);
-            let p = crate::allocator::alloc::calloc(1, 48);
+            crate::allocator::free::free::<P>(reused);
+            let p = crate::allocator::alloc::calloc::<P>(1, 48);
             assert_eq!(p, reused);
             assert!((0..48).all(|i| *p.cast::<u8>().add(i) == 0));
-            crate::allocator::free::free(p);
-            assert_eq!(crate::allocator::alloc::malloc(48), reused);
-            crate::allocator::free::free(reused);
+            crate::allocator::free::free::<P>(p);
+            assert_eq!(crate::allocator::alloc::malloc::<P>(48), reused);
+            crate::allocator::free::free::<P>(reused);
             for (i, block) in live.into_iter().enumerate() {
                 if i != 3 {
-                    crate::allocator::free::free(block);
+                    crate::allocator::free::free::<P>(block);
                 }
             }
         }

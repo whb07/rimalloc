@@ -6,6 +6,7 @@ use super::*;
 use crate::allocator::init::tests::is_child_running;
 use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, OsMemId, Pinned};
 use crate::allocator::scalar::OsPageSize;
+use crate::pal::ActivePal as P;
 use crate::pal::tests::node_mask;
 
 #[cfg(all(unix, rimalloc_os_process))]
@@ -29,14 +30,14 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
         return;
     }
     unsafe {
-        crate::allocator::init::process_init();
-        let page = super::page_size();
+        crate::allocator::init::process_init::<P>();
+        let page = super::page_size::<P>();
         let size = page;
         let alignment = page.checked_mul(256).unwrap();
         assert!(alignment.is_power_of_two());
 
         let alloc_and_check = || {
-            let alloc = alloc_aligned(size, alignment, true, false, NumaNode::Any)
+            let alloc = alloc_aligned::<P>(size, alignment, true, false, NumaNode::Any)
                 .expect("aligned OS allocation");
             let p = alloc.as_ptr();
             let memid = alloc.memid;
@@ -48,13 +49,13 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
         };
 
         let free_os = |(p, memid): (*mut u8, MemId)| {
-            free(p, size, memid);
+            free::<P>(p, size, memid);
         };
 
         // Warm process-global OS configuration before measuring.
         free_os(alloc_and_check());
 
-        let baseline = crate::allocator::stats::summary();
+        let baseline = crate::allocator::stats::summary::<P>();
 
         // Repeating 16 rounds would leak 16 * 256 * page_size if over-aligned
         // prefix/suffix trimming forgot to deduct trimmed bytes from stats.
@@ -63,7 +64,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
             free_os(p);
         }
 
-        let after = crate::allocator::stats::summary();
+        let after = crate::allocator::stats::summary::<P>();
         assert_eq!(
             after.reserved_current, baseline.reserved_current,
             "reserved bytes drifted across aligned OS trim rounds",
@@ -79,32 +80,33 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
 #[test]
 fn unix_prim_decommit_and_recommit_round_trip() {
     unsafe {
-        crate::allocator::init::process_init();
-        let page_size = super::page_size();
+        crate::allocator::init::process_init::<P>();
+        let page_size = super::page_size::<P>();
         let size = page_size * 4;
         let req = OsAllocRequest {
             size: NonZeroUsize::new(size).unwrap(),
             try_alignment: NonZeroUsize::new(page_size).unwrap(),
             commit: CommitMode::Commit,
             hint: None,
-            overcommit: has_overcommit(),
+            overcommit: has_overcommit::<P>(),
             large_pages: LargePageRequest::default(),
             os_tag: 254,
             numa_node: None,
         };
-        let alloc = pal::alloc(req).expect("PAL alloc must succeed");
+        let alloc = <P as Pal>::Memory::alloc(req).expect("PAL alloc must succeed");
 
         // Dirty the mapping, decommit the middle two pages, then recommit and verify writable.
         alloc.ptr.as_ptr().write_bytes(0xAB, size);
         let mid = NonNull::new_unchecked(alloc.ptr.as_ptr().add(page_size));
         let mid_size = page_size * 2;
-        let outcome = pal::decommit(mid, mid_size).expect("PAL decommit must succeed");
+        let outcome =
+            <P as Pal>::Memory::decommit(mid, mid_size).expect("PAL decommit must succeed");
         if outcome.needs_recommit {
-            pal::commit(mid, mid_size).expect("PAL commit must succeed");
+            <P as Pal>::Memory::commit(mid, mid_size).expect("PAL commit must succeed");
         }
         mid.as_ptr().write_bytes(0x55, mid_size);
         assert_eq!(*mid.as_ptr().add(mid_size - 1), 0x55);
-        pal::free(alloc.ptr, size).expect("PAL free must succeed");
+        <P as Pal>::Memory::free(alloc.ptr, size).expect("PAL free must succeed");
     }
 }
 
@@ -121,7 +123,7 @@ fn aligned_ptr(storage: &mut [u8], alignment: usize) -> *mut u8 {
 fn os_commit_no_effective_range_reports_success_without_zeroing() {
     // SAFETY: null and empty input is the documented no-op case; default OS
     // configuration and subprocess statistics remain live for the call.
-    let result = unsafe { commit(ptr::null_mut(), 0) };
+    let result = unsafe { commit::<P>(ptr::null_mut(), 0) };
     assert_eq!(result.ok(), Some(InitiallyZero(false)));
 }
 
@@ -129,7 +131,7 @@ fn os_commit_no_effective_range_reports_success_without_zeroing() {
 fn aligned_allocation_rejects_zero_without_inert_memid() {
     // SAFETY: zero size returns before consulting OS configuration or
     // attempting any primitive allocation.
-    let result = unsafe { alloc_aligned(0, 1, true, false, NumaNode::Any) };
+    let result = unsafe { alloc_aligned::<P>(0, 1, true, false, NumaNode::Any) };
     assert!(result.is_none());
 }
 
@@ -137,7 +139,7 @@ fn aligned_allocation_rejects_zero_without_inert_memid() {
 fn plain_allocators_return_none_for_zero_size() {
     // SAFETY: zero size rejects before consulting OS configuration or
     // invoking a primitive allocation.
-    assert!(unsafe { zalloc(0, NumaNode::Any) }.is_none());
+    assert!(unsafe { zalloc::<P>(0, NumaNode::Any) }.is_none());
 }
 
 fn assert_range(range: OsPageRange, start: usize, size: usize) {
@@ -510,8 +512,8 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
         }
     }
 
-    let page_size = super::page_size();
-    let guard_size = secure_guard_page_size();
+    let page_size = super::page_size::<P>();
+    let guard_size = secure_guard_page_size::<P>();
     if guard_size == 0 {
         // Hosts with > 16 KiB OS pages (e.g. 64 KiB aarch64) skip meta guard pages.
         return;
@@ -523,7 +525,7 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
         let pages = rng.gen_range(2..=6usize);
         let total_size = pages * guard_size;
         // SAFETY: allocates a private OS range owned exclusively by this test.
-        let alloc = unsafe { zalloc(total_size, NumaNode::Any) }.expect("OS allocation");
+        let alloc = unsafe { zalloc::<P>(total_size, NumaNode::Any) }.expect("OS allocation");
         let base = alloc.as_ptr();
         let memid = alloc.memid;
 
@@ -543,21 +545,21 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
             InitiallyZero(memid.initially_zero()),
             Pinned(true),
         );
-        assert!(unsafe { set_secure_guard_at(guard_addr, pinned_memid) });
+        assert!(unsafe { set_secure_guard_at::<P>(guard_addr, pinned_memid) });
         assert!(is_readable(guard_addr));
 
         // Unpinned OS-backed ranges lose access to exactly the guard page.
-        assert!(unsafe { set_secure_guard_at(guard_addr, memid) });
+        assert!(unsafe { set_secure_guard_at::<P>(guard_addr, memid) });
         assert!(!is_readable(guard_addr));
         assert!(!is_readable(last_guard_byte));
         assert!(is_readable(byte_before_guard));
 
         // Recommit restores read/write access before `os::free`.
-        assert!(unsafe { commit(guard_addr, guard_size) }.is_ok());
+        assert!(unsafe { commit::<P>(guard_addr, guard_size) }.is_ok());
         unsafe {
             guard_addr.write_bytes(0xCD, guard_size);
             assert_eq!(*guard_addr.add(guard_size - 1), 0xCD);
-            free(base, total_size, memid);
+            free::<P>(base, total_size, memid);
         }
     }
 }
@@ -660,7 +662,7 @@ fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
             "allocator::os::tests::allow_thp_dynamic_toggle_updates_minimal_purge_size";
 
         if std::env::var_os(CHILD_ENV).is_none() {
-            let host_has_thp = mem_config().has_transparent_huge_pages();
+            let host_has_thp = mem_config::<P>().has_transparent_huge_pages();
             let current_exe = std::env::current_exe().expect("current test executable path");
             let status = std::process::Command::new(current_exe)
                 .arg("--exact")
@@ -678,25 +680,25 @@ fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
             return;
         }
 
-        // Fresh process with `RIMALLOC_ALLOW_THP=0`: `pal::mem_init()` must still
+        // Fresh process with `RIMALLOC_ALLOW_THP=0`: `P::Memory::mem_config::<P>()` must still
         // probe host THP support so toggling `AllowThp` later takes effect.
-        assert!(!crate::allocator::options::thp_policy().is_enabled());
+        assert!(!crate::allocator::options::thp_policy::<P>().is_enabled());
         let expected_host_thp = std::env::var_os(EXPECT_THP_ENV).as_deref() == Some("1".as_ref());
-        let cfg = mem_config();
+        let cfg = mem_config::<P>();
         assert_eq!(cfg.has_transparent_huge_pages(), expected_host_thp);
     }
 
-    let cfg = mem_config();
-    let mut options = crate::allocator::options::OptionOverrides::lock();
-    options.set(crate::allocator::options::OptionId::MinimalPurgeSize, 0);
-    options.set(crate::allocator::options::OptionId::AllowThp, 0);
-    assert_eq!(minimal_purge_size(), cfg.page_size());
+    let cfg = mem_config::<P>();
+    let mut options = crate::allocator::options::OptionOverrides::lock::<P>();
+    options.set::<P>(crate::allocator::options::OptionId::MinimalPurgeSize, 0);
+    options.set::<P>(crate::allocator::options::OptionId::AllowThp, 0);
+    assert_eq!(minimal_purge_size::<P>(), cfg.page_size());
 
-    options.set(crate::allocator::options::OptionId::AllowThp, 2);
+    options.set::<P>(crate::allocator::options::OptionId::AllowThp, 2);
     if cfg.has_transparent_huge_pages() && cfg.large_page_size() != 0 {
-        assert_eq!(minimal_purge_size(), cfg.large_page_size());
+        assert_eq!(minimal_purge_size::<P>(), cfg.large_page_size());
     } else {
-        assert_eq!(minimal_purge_size(), cfg.page_size());
+        assert_eq!(minimal_purge_size::<P>(), cfg.page_size());
     }
 }
 
@@ -845,22 +847,26 @@ fn arena_numa_bind_decides_whether_a_node_mapping_gets_a_placement_policy() {
     if !matches!(mempolicy_mode(None), Some(MPOL_DEFAULT | MPOL_LOCAL)) {
         return;
     }
-    let node = NumaNode::Node(pal::numa_node_mask().nth(0).expect("an allowed node"));
-    let page = super::page_size();
+    let node = NumaNode::Node(
+        <P as Pal>::Services::numa_node_mask()
+            .nth(0)
+            .expect("an allowed node"),
+    );
+    let page = super::page_size::<P>();
     let size = 4 * page;
 
-    let mut options = OptionOverrides::lock();
+    let mut options = OptionOverrides::lock::<P>();
     for (bind, expected) in [(false, MPOL_DEFAULT), (true, MPOL_PREFERRED)] {
-        options.set_enabled(OptionId::ArenaNumaBind, bind);
+        options.set_enabled::<P>(OptionId::ArenaNumaBind, bind);
         // SAFETY: allocates and frees a private OS range owned by this test.
         unsafe {
-            let alloc = alloc_aligned(size, page, true, false, node).expect("OS allocation");
+            let alloc = alloc_aligned::<P>(size, page, true, false, node).expect("OS allocation");
             assert_eq!(
                 mempolicy_mode(Some(alloc.as_ptr())),
                 Some(expected),
                 "arena_numa_bind = {bind}"
             );
-            free(alloc.as_ptr(), size, alloc.memid);
+            free::<P>(alloc.as_ptr(), size, alloc.memid);
         }
     }
 }
@@ -877,20 +883,22 @@ fn use_numa_nodes_env_caps_but_never_exceeds_host_topology() {
             continue;
         }
         if std::env::var("RIMALLOC_USE_NUMA_NODES").as_deref() == Ok("1") {
-            assert_eq!(super::numa_node_count(), 1);
-            assert_eq!(super::effective_numa_node(), NumaNode::Any);
+            assert_eq!(super::numa_node_count::<P>(), 1);
+            assert_eq!(super::effective_numa_node::<P>(), NumaNode::Any);
         } else {
             // Memory-only nodes are nobody's home, so the count can be lower
             // than the allowed nodes, but never higher.
-            let host_count = pal::numa_node_mask().count().clamp(1, usize::from(u8::MAX)) as u8;
+            let host_count = <P as Pal>::Services::numa_node_mask()
+                .count()
+                .clamp(1, usize::from(u8::MAX)) as u8;
             let expected = super::NumaTopology::resolve(
-                pal::numa_node_mask(),
+                <P as Pal>::Services::numa_node_mask(),
                 Some(8),
-                pal::numa_cpu_node_mask,
-                pal::numa_nearest_node,
+                <P as Pal>::Services::numa_cpu_node_mask,
+                <P as Pal>::Services::numa_nearest_node,
             )
             .count();
-            assert_eq!(super::numa_node_count(), expected);
+            assert_eq!(super::numa_node_count::<P>(), expected);
             assert!(expected >= 1 && expected <= host_count.min(8));
         }
         return;
@@ -922,7 +930,7 @@ fn is_two_node_child(test: &str, reclaim_on_free: &str) -> bool {
 /// The process runs one test, and no other thread is using the allocator.
 #[cfg(all(rimalloc_os_process, not(miri)))]
 unsafe fn pretend_to_run_on_node(node: u8) {
-    let _ = numa_node_count();
+    let _ = numa_node_count::<P>();
     // SAFETY: the topology is initialized (above), so this is the only access.
     unsafe {
         *NUMA_TOPOLOGY.value.as_ptr() = NumaTopology {
@@ -931,7 +939,7 @@ unsafe fn pretend_to_run_on_node(node: u8) {
         };
     }
     NUMA_NODE_COUNT.store(2, Ordering::Release);
-    assert_eq!(effective_numa_node(), NumaNode::Node(node));
+    assert_eq!(effective_numa_node::<P>(), NumaNode::Node(node));
 }
 
 /// The page of a live block.
@@ -941,7 +949,7 @@ unsafe fn pretend_to_run_on_node(node: u8) {
 #[cfg(all(rimalloc_os_process, not(miri)))]
 unsafe fn page_of(block: usize) -> crate::allocator::page::PagePtr {
     // SAFETY: the caller's live block keeps its page registered.
-    unsafe { crate::allocator::page_map::lookup(block as *mut core::ffi::c_void) }
+    unsafe { crate::allocator::page_map::lookup::<P, _>(block as *mut core::ffi::c_void) }
         .expect("a live block")
 }
 
@@ -979,13 +987,13 @@ fn a_backlog_of_abandoned_pages_is_reused_from_another_node() {
         return;
     }
 
-    let mut options = OptionOverrides::lock();
+    let mut options = OptionOverrides::lock::<P>();
     // One live block in each of `BACKLOG_PAGES` pages of a thread that
     // has exited.
     let leave_pages_behind = || {
         let (mut kept, mut others) = (Vec::new(), Vec::new());
         while kept.len() < BACKLOG_PAGES {
-            let block = malloc(SIZE) as usize;
+            let block = malloc::<P>(SIZE) as usize;
             // SAFETY: none of these blocks is freed before the loop ends.
             let page = unsafe { page_of(block) };
             if kept.iter().any(|&(_, seen)| seen == page.as_ptr() as usize) {
@@ -996,18 +1004,18 @@ fn a_backlog_of_abandoned_pages_is_reused_from_another_node() {
         }
         for block in others {
             // SAFETY: a live block, freed once.
-            unsafe { free(block as *mut c_void) };
+            unsafe { free::<P>(block as *mut c_void) };
         }
         kept.into_iter().map(|(block, _)| block).collect::<Vec<_>>()
     };
     // The node a new thread, with no page of its own, gets its page from.
     let node_of_next_page = || {
         std::thread::spawn(|| {
-            let block = malloc(SIZE) as usize;
+            let block = malloc::<P>(SIZE) as usize;
             // SAFETY: the block is live until it is freed here, once.
             unsafe {
                 let node = arena_node(block);
-                free(block as *mut c_void);
+                free::<P>(block as *mut c_void);
                 node
             }
         })
@@ -1019,17 +1027,17 @@ fn a_backlog_of_abandoned_pages_is_reused_from_another_node() {
     // every kept block is freed once.
     unsafe {
         pretend_to_run_on_node(0);
-        options.set_enabled(OptionId::DisallowArenaAlloc, false);
+        options.set_enabled::<P>(OptionId::DisallowArenaAlloc, false);
         let kept = std::thread::spawn(leave_pages_behind).join().unwrap();
         assert!(kept.iter().all(|&b| arena_node(b) == NumaNode::Node(0)));
 
         pretend_to_run_on_node(1);
         assert_eq!(node_of_next_page(), NumaNode::Node(0));
         // Emptying one page releases it, which leaves one too few.
-        free(kept[0] as *mut c_void);
+        free::<P>(kept[0] as *mut c_void);
         assert_eq!(node_of_next_page(), NumaNode::Node(1));
         for &block in &kept[1..] {
-            free(block as *mut c_void);
+            free::<P>(block as *mut c_void);
         }
     }
 }
@@ -1059,11 +1067,11 @@ fn growth_on_one_node_releases_idle_memory_on_another() {
         return;
     }
 
-    let mut options = OptionOverrides::lock();
-    options.set(OptionId::PurgeDelay, 3_600_000);
+    let mut options = OptionOverrides::lock::<P>();
+    options.set::<P>(OptionId::PurgeDelay, 3_600_000);
     let allocate = || {
         (0..BLOCKS)
-            .map(|_| malloc(SIZE) as usize)
+            .map(|_| malloc::<P>(SIZE) as usize)
             .collect::<Vec<_>>()
     };
     let idle_slices_on = |node: u8| -> usize {
@@ -1078,11 +1086,11 @@ fn growth_on_one_node_releases_idle_memory_on_another() {
     // SAFETY: this is the only thread, and every block is freed once.
     unsafe {
         pretend_to_run_on_node(0);
-        options.set_enabled(OptionId::DisallowArenaAlloc, false);
+        options.set_enabled::<P>(OptionId::DisallowArenaAlloc, false);
         for block in allocate() {
-            free(block as *mut c_void);
+            free::<P>(block as *mut c_void);
         }
-        crate::allocator::thread_heap::collect(false);
+        crate::allocator::thread_heap::collect::<P>(false);
         assert!(idle_slices_on(0) > IDLE_ELSEWHERE_SLICES + 2 * GROWTH_STEP_SLICES);
 
         pretend_to_run_on_node(1);
@@ -1090,7 +1098,7 @@ fn growth_on_one_node_releases_idle_memory_on_another() {
         assert!(blocks.iter().all(|&b| arena_node(b) == NumaNode::Node(1)));
         assert!(idle_slices_on(0) <= IDLE_ELSEWHERE_SLICES + GROWTH_STEP_SLICES);
         for block in blocks {
-            free(block as *mut c_void);
+            free::<P>(block as *mut c_void);
         }
     }
 }
@@ -1129,17 +1137,18 @@ fn a_moved_thread_takes_back_its_own_page_and_adopts_only_local_ones() {
         return;
     }
 
-    let mut options = OptionOverrides::lock();
+    let mut options = OptionOverrides::lock::<P>();
     // SAFETY (the `unsafe` blocks of these closures): each is only asked about a
     // live block, whose page stays registered and initialized meanwhile.
     let page_of = |block: usize| unsafe { page_of(block) };
     let is_abandoned = move |block: usize| unsafe { page_of(block).as_live() }.is_abandoned();
-    let is_mine = |block: usize| unsafe { page_of(block).as_held().theap() == default_theap() };
+    let is_mine =
+        |block: usize| unsafe { page_of(block).as_held().theap() == default_theap::<P>() };
     // The blocks of one abandoned page among many of one size, if the build
     // abandons full pages at all.
     let fill_and_find_abandoned = move || -> Option<std::vec::Vec<usize>> {
         let mut blocks: std::vec::Vec<usize> =
-            (0..64 * 16).map(|_| malloc(SIZE) as usize).collect();
+            (0..64 * 16).map(|_| malloc::<P>(SIZE) as usize).collect();
         let page = page_of(blocks.iter().copied().find(|&block| is_abandoned(block))?);
         blocks.retain(|&block| page_of(block) == page);
         Some(blocks)
@@ -1149,13 +1158,13 @@ fn a_moved_thread_takes_back_its_own_page_and_adopts_only_local_ones() {
     // one, and every block is freed at most once.
     unsafe {
         pretend_to_run_on_node(0);
-        options.set_enabled(OptionId::DisallowArenaAlloc, false);
+        options.set_enabled::<P>(OptionId::DisallowArenaAlloc, false);
         let Some(own) = fill_and_find_abandoned() else {
             return;
         };
         assert_eq!(arena_node(own[0]), NumaNode::Node(0));
         pretend_to_run_on_node(1);
-        free(own[0] as *mut c_void);
+        free::<P>(own[0] as *mut c_void);
         assert!(!is_abandoned(own[1]) && is_mine(own[1]));
 
         pretend_to_run_on_node(0);
@@ -1167,11 +1176,11 @@ fn a_moved_thread_takes_back_its_own_page_and_adopts_only_local_ones() {
         pretend_to_run_on_node(1);
         let (freed, kept) = other.split_at(other.len() / 2);
         for &block in freed {
-            free(block as *mut c_void);
+            free::<P>(block as *mut c_void);
         }
         assert!(is_abandoned(kept[0]));
         pretend_to_run_on_node(0);
-        free(kept[0] as *mut c_void);
+        free::<P>(kept[0] as *mut c_void);
         assert!(!is_abandoned(kept[1]) && is_mine(kept[1]));
     }
 }

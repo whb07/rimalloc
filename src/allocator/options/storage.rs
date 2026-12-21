@@ -11,6 +11,7 @@ use crate::allocator::inspect::OptionEntry;
 use crate::allocator::page::MAX_ALLOC_SIZE;
 use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocLock;
+use crate::pal::{Memory as _, Pal, Services as _};
 
 use super::OptionId;
 use super::diagnostics::warning_message;
@@ -18,17 +19,14 @@ use super::diagnostics::warning_message;
 const DEFAULT_SHOW_ERRORS: i64 = if cfg!(debug_assertions) { 1 } else { 0 };
 const DEFAULT_VERBOSE: i64 = 0;
 const DEFAULT_ARENA_EAGER_COMMIT: i64 = 2;
-const DEFAULT_ARENA_RESERVE_BYTES: i64 = crate::pal::ARENA_RESERVE_BYTES_BY_DEFAULT as i64;
 const DEFAULT_ARENA_MAX_OBJECT_SIZE_BYTES: i64 =
     ((usize::BITS as usize) * ARENA_BCHUNK_BITS * ARENA_SLICE_SIZE) as i64;
 const DEFAULT_DISALLOW_ARENA_ALLOC: i64 = 0;
 const DEFAULT_ALLOW_LARGE_OS_PAGES: i64 = 0;
 #[cfg(feature = "guarded")]
 const DEFAULT_GUARDED_SAMPLE_RATE: i64 = if !cfg!(debug_assertions) { 4000 } else { 0 };
-const DEFAULT_PAGEMAP_COMMIT: i64 = crate::pal::PAGEMAP_COMMIT_BY_DEFAULT as i64;
 const DEFAULT_PAGE_MAX_RECLAIM: i64 = -1;
 const DEFAULT_PAGE_CROSS_THREAD_MAX_RECLAIM: i64 = 32;
-const DEFAULT_ALLOW_THP: i64 = crate::pal::ALLOW_THP_BY_DEFAULT as i64;
 
 const BOOL_VALUES: &[(&str, i64)] = &[
     ("", 1),
@@ -210,6 +208,16 @@ impl OptionSpec {
             | OptionKind::Enum(_) => "",
         }
     }
+
+    #[inline(always)]
+    pub(super) const fn default_for<P: Pal>(self) -> i64 {
+        match self.option {
+            OptionId::ArenaReserve => P::Memory::ARENA_RESERVE_BYTES_BY_DEFAULT as i64,
+            OptionId::PageMapCommit => P::Memory::PAGEMAP_COMMIT_BY_DEFAULT as i64,
+            OptionId::AllowThp => P::Memory::ALLOW_THP_BY_DEFAULT as i64,
+            _ => self.default,
+        }
+    }
 }
 
 /// Every option, in [`OptionId::index`] order.
@@ -311,7 +319,7 @@ const OPTION_SPECS: &[OptionSpec] = &[
     ),
     OptionSpec::bytes(
         OptionId::ArenaReserve,
-        DEFAULT_ARENA_RESERVE_BYTES,
+        0,
         MAX_ALLOC_SIZE,
         OptionLifetime::Dynamic,
         "arena_reserve",
@@ -404,7 +412,7 @@ const OPTION_SPECS: &[OptionSpec] = &[
     ),
     OptionSpec::bool_opt(
         OptionId::PageMapCommit,
-        DEFAULT_PAGEMAP_COMMIT,
+        0,
         OptionLifetime::InitOnce,
         "pagemap_commit",
     ),
@@ -433,7 +441,7 @@ const OPTION_SPECS: &[OptionSpec] = &[
     ),
     OptionSpec::enum_opt(
         OptionId::AllowThp,
-        DEFAULT_ALLOW_THP,
+        0,
         THP_VALUES,
         OptionLifetime::Dynamic,
         "allow_thp",
@@ -544,7 +552,10 @@ pub(super) const fn option_spec(option: OptionId) -> &'static OptionSpec {
 const RIMALLOC_ENV_PREFIX: &str = "rimalloc_";
 const ENV_BUF_LEN: usize = 65;
 
-fn get_env_stack(suffix: &str, value_buf: &mut [u8; ENV_BUF_LEN]) -> Result<Option<usize>, ()> {
+fn get_env_stack<P: Pal>(
+    suffix: &str,
+    value_buf: &mut [u8; ENV_BUF_LEN],
+) -> Result<Option<usize>, ()> {
     let prefix = RIMALLOC_ENV_PREFIX.as_bytes();
     let suffix = suffix.as_bytes();
     let total = prefix.len() + suffix.len();
@@ -558,7 +569,7 @@ fn get_env_stack(suffix: &str, value_buf: &mut [u8; ENV_BUF_LEN]) -> Result<Opti
     let Ok(name) = CStr::from_bytes_until_nul(&env_name) else {
         return Ok(None);
     };
-    crate::pal::getenv(name, value_buf)
+    P::Services::getenv(name, value_buf)
 }
 
 /// Parses a non-empty leading run of ASCII digits into a saturating `u64` plus
@@ -659,8 +670,8 @@ struct ParsedOptionEnv {
     invalid_env: bool,
 }
 
-fn parse_option_from_env(spec: &OptionSpec) -> ParsedOptionEnv {
-    if !crate::pal::GETENV_DURING_PRELOAD && is_preloading() {
+fn parse_option_from_env<P: Pal>(spec: &OptionSpec) -> ParsedOptionEnv {
+    if !P::Services::GETENV_DURING_PRELOAD && is_preloading() {
         return ParsedOptionEnv {
             parsed: ParsedOptionValue::Uninit,
             invalid_env: false,
@@ -668,7 +679,7 @@ fn parse_option_from_env(spec: &OptionSpec) -> ParsedOptionEnv {
     }
 
     let mut value_buf = [0u8; ENV_BUF_LEN];
-    match get_env_stack(spec.name, &mut value_buf) {
+    match get_env_stack::<P>(spec.name, &mut value_buf) {
         Ok(Some(len)) => {
             if let Some(value) = core::str::from_utf8(&value_buf[..len])
                 .ok()
@@ -740,15 +751,16 @@ impl OptionId {
         option_value_load(self)
     }
 
-    pub(super) fn get(self) -> i64 {
+    pub(super) fn get<P: Pal>(self) -> i64 {
+        let spec = option_spec(self);
         if option_init_load(self) == OptionInit::Uninit {
             // Parse environment variables outside the lock before publishing
             // `Defaulted`/`Initialized`, so concurrent readers never observe an
             // in-flight default and an explicit `OptionId::set` is never clobbered.
-            let parsed = parse_option_from_env(option_spec(self));
+            let parsed = parse_option_from_env::<P>(spec);
             if !matches!(parsed.parsed, ParsedOptionValue::Uninit) {
                 let won = {
-                    let _lock = OPTIONS_LOCK.lock();
+                    let _lock = OPTIONS_LOCK.lock::<P>();
                     if option_init_load(self) != OptionInit::Uninit {
                         false
                     } else {
@@ -757,6 +769,7 @@ impl OptionId {
                                 set_option_locked(self, value, false)
                             }
                             ParsedOptionValue::Defaulted => {
+                                option_value_store(self, spec.default_for::<P>());
                                 option_init_store(self, OptionInit::Defaulted);
                             }
                             ParsedOptionValue::Uninit => unreachable!(),
@@ -766,23 +779,26 @@ impl OptionId {
                 };
 
                 if won && parsed.invalid_env {
-                    warning_message(format_args!(
+                    warning_message::<P>(format_args!(
                         "environment option rimalloc_{} has an invalid value.\n",
                         option_spec(self).name,
                     ));
                 }
+            } else {
+                // Still preloading before env init: return platform default.
+                return spec.default_for::<P>();
             }
         }
 
         option_value_load(self)
     }
 
-    pub(super) fn get_clamp(self, min: i64, max: i64) -> i64 {
-        self.get().clamp(min, max)
+    pub(super) fn get_clamp<P: Pal>(self, min: i64, max: i64) -> i64 {
+        self.get::<P>().clamp(min, max)
     }
 
-    pub(super) fn get_size(self) -> usize {
-        let x = self.get();
+    pub(super) fn get_size<P: Pal>(self) -> usize {
+        let x = self.get::<P>();
         if x <= 0 {
             0
         } else {
@@ -790,23 +806,23 @@ impl OptionId {
         }
     }
 
-    pub(crate) fn set(self, value: i64) {
+    pub(crate) fn set<P: Pal>(self, value: i64) {
         alloc_debug_assert!(
             option_spec(self).lifetime != OptionLifetime::InitOnce || !is_process_initialized(),
             "cannot mutate InitOnce option after process initialization"
         );
-        let _lock = OPTIONS_LOCK.lock();
+        let _lock = OPTIONS_LOCK.lock::<P>();
         set_option_locked(self, value, true);
     }
 
     #[inline]
-    pub(super) fn is_enabled(self) -> bool {
-        self.get() != 0
+    pub(super) fn is_enabled<P: Pal>(self) -> bool {
+        self.get::<P>() != 0
     }
 
     #[inline]
-    pub(crate) fn set_enabled(self, enable: bool) {
-        self.set(i64::from(enable));
+    pub(crate) fn set_enabled<P: Pal>(self, enable: bool) {
+        self.set::<P>(i64::from(enable));
     }
 }
 
@@ -822,11 +838,11 @@ pub(crate) struct OptionOverrides {
 
 #[cfg(test)]
 impl OptionOverrides {
-    pub(crate) fn lock() -> Self {
+    pub(crate) fn lock<P: Pal>() -> Self {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         const { assert!(OptionId::COUNT <= u64::BITS as usize) };
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let _lock = OPTIONS_LOCK.lock();
+        let _lock = OPTIONS_LOCK.lock::<P>();
         Self {
             saved: core::array::from_fn(|i| {
                 (
@@ -839,7 +855,7 @@ impl OptionOverrides {
         }
     }
 
-    pub(crate) fn set(&mut self, option: OptionId, value: i64) {
+    pub(crate) fn set<P: Pal>(&mut self, option: OptionId, value: i64) {
         let bit = 1 << option.index();
         #[cfg(feature = "guarded")]
         {
@@ -853,19 +869,19 @@ impl OptionOverrides {
         }
         // Call `set_option_locked` directly so tests may override `InitOnce`
         // options without tripping the production post-init assertion.
-        let _lock = OPTIONS_LOCK.lock();
+        let _lock = OPTIONS_LOCK.lock::<P>();
         set_option_locked(option, value, true);
     }
 
-    pub(crate) fn set_enabled(&mut self, option: OptionId, enable: bool) {
-        self.set(option, i64::from(enable));
+    pub(crate) fn set_enabled<P: Pal>(&mut self, option: OptionId, enable: bool) {
+        self.set::<P>(option, i64::from(enable));
     }
 }
 
 #[cfg(test)]
 impl Drop for OptionOverrides {
     fn drop(&mut self) {
-        let _lock = OPTIONS_LOCK.lock();
+        let _lock = OPTIONS_LOCK.lock::<crate::pal::ActivePal>();
         for (i, &(value, init)) in self.saved.iter().enumerate() {
             if self.changed & (1 << i) != 0 {
                 OPTION_VALUES[i].store(value, Ordering::Relaxed);
@@ -878,6 +894,8 @@ impl Drop for OptionOverrides {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "guarded", rimalloc_os_process))]
+    type P = crate::pal::ActivePal;
 
     #[test]
     fn parse_bool_option_accepts_canonical_words_and_empty_only() {
@@ -1038,9 +1056,9 @@ mod tests {
     #[test]
     fn env_init_clamp_preserves_uninit_peer_for_guarded_bounds() {
         // Setting either bound through the guard has it restore both.
-        let mut options = OptionOverrides::lock();
-        options.set(OptionId::GuardedMin, 0);
-        let _lock = OPTIONS_LOCK.lock();
+        let mut options = OptionOverrides::lock::<P>();
+        options.set::<P>(OptionId::GuardedMin, 0);
+        let _lock = OPTIONS_LOCK.lock::<P>();
 
         option_init_store(OptionId::GuardedMin, OptionInit::Uninit);
         option_value_store(OptionId::GuardedMax, GIB as i64);
@@ -1158,16 +1176,16 @@ mod tests {
 
         if std::env::var_os(CHILD_ENV).is_some() {
             // 1. `RIMALLOC_*` values parse (including empty bool and named enum).
-            assert_eq!(OptionId::ShowStats.get(), 1);
-            assert_eq!(OptionId::PageReclaimOnFree.get(), 1);
+            assert_eq!(OptionId::ShowStats.get::<P>(), 1);
+            assert_eq!(OptionId::PageReclaimOnFree.get::<P>(), 1);
             // 2. Invalid, empty non-bool, and overlong `RIMALLOC_*` values use defaults
             //    and emit invalid-value warnings rather than truncating or misparsing.
-            assert_eq!(OptionId::PurgeDelay.get(), 1000);
-            assert_eq!(OptionId::MaxErrors.get(), 32);
-            assert_eq!(OptionId::DisallowOsAlloc.get(), 0);
+            assert_eq!(OptionId::PurgeDelay.get::<P>(), 1000);
+            assert_eq!(OptionId::MaxErrors.get::<P>(), 32);
+            assert_eq!(OptionId::DisallowOsAlloc.get::<P>(), 0);
             // 3. `MIMALLOC_*` variables are ignored (default `os_tag` is 100).
-            assert_eq!(OptionId::OsTag.get(), 100);
-            crate::allocator::options::post_init();
+            assert_eq!(OptionId::OsTag.get::<P>(), 100);
+            crate::allocator::options::post_init::<P>();
             return;
         }
 

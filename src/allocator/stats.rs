@@ -8,8 +8,11 @@ use crate::allocator::heap::HeapMeta;
 use crate::allocator::init::{subproc_stats, thread_is_initialized, visit_heaps};
 #[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
 use crate::internal::alloc_debug_assert;
+use crate::pal::Pal;
 #[cfg(rimalloc_os_process)]
-use crate::pal::{self, ProcessInfo};
+use crate::pal::ProcessInfo;
+#[cfg(rimalloc_os_process)]
+use crate::pal::Services as _;
 
 use crate::allocator::config::BIN_HUGE;
 
@@ -60,7 +63,9 @@ mod render;
 
 #[cfg(rimalloc_inspect)]
 pub(crate) use counters::STAT_KINDS;
-pub(crate) use counters::{AtomicStatCounter, AtomicStats, LocalStats, ThreadStats};
+#[cfg(any(rimalloc_inspect, rimalloc_os_process, feature = "bench-diagnostics"))]
+pub(crate) use counters::LocalStats;
+pub(crate) use counters::{AtomicStatCounter, AtomicStats, ThreadStats};
 #[cfg(rimalloc_os_process)]
 pub(crate) use counters::{StatCount, StatCounter};
 #[cfg(rimalloc_os_process)]
@@ -77,14 +82,14 @@ impl HeapMeta {
 /// Captures a complete process-wide statistics snapshot across the main
 /// subprocess and all live heaps (merging the calling thread's local counters).
 #[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
-pub(crate) fn subproc_snapshot() -> LocalStats {
+pub(crate) fn subproc_snapshot<P: Pal>() -> LocalStats {
     let mut stats = subproc_stats().snapshot();
-    let thread_initialized = unsafe { thread_is_initialized() };
+    let thread_initialized = unsafe { thread_is_initialized::<P>() };
     unsafe {
-        visit_heaps(|heap| {
+        visit_heaps::<P>(|heap| {
             let heap_stats = heap.stats();
             if thread_initialized
-                && let Some(theap) = heap.theap_peek()
+                && let Some(theap) = heap.theap_peek::<P>()
                 && let Some(theap_heap) = theap.as_ref().heap()
             {
                 alloc_debug_assert!(theap_heap == heap.ptr());
@@ -161,36 +166,38 @@ impl StatsSummary {
     }
 
     #[inline]
-    fn from_local(src: &LocalStats) -> Self {
+    fn from_thread(src: &ThreadStats) -> Self {
+        let reserved = src.reserved.get();
+        let committed = src.committed.get();
         Self {
-            reserved_current: src.reserved.current,
-            reserved_peak: src.reserved.peak,
-            committed_current: src.committed.current,
-            committed_peak: src.committed.peak,
-            pages_current: src.pages.current,
-            pages_abandoned_current: src.pages_abandoned.current,
-            arena_count_total: src.arena_count.total,
-            threads_current: src.threads.current,
+            reserved_current: reserved.current,
+            reserved_peak: reserved.peak,
+            committed_current: committed.current,
+            committed_peak: committed.peak,
+            pages_current: src.pages.get().current,
+            pages_abandoned_current: src.pages_abandoned.get().current,
+            arena_count_total: src.arena_count.get().total,
+            threads_current: src.threads.get().current,
         }
     }
 }
 
 /// Captures a lightweight scalar summary of the current subprocess's allocator
 /// statistics without initializing a thread heap or scanning bin histograms.
-pub(crate) fn summary() -> StatsSummary {
+pub(crate) fn summary<P: Pal>() -> StatsSummary {
     let mut summary = StatsSummary::from_atomic(subproc_stats());
     // Whether the calling thread has unflushed statistics of its own to add.
     // This never initializes the thread.
-    let thread_initialized = unsafe { thread_is_initialized() };
+    let thread_initialized = unsafe { thread_is_initialized::<P>() };
     unsafe {
-        visit_heaps(|heap| {
+        visit_heaps::<P>(|heap| {
             summary.merge(StatsSummary::from_atomic(heap.stats()));
             if thread_initialized
-                && let Some(theap) = heap.theap_peek()
+                && let Some(theap) = heap.theap_peek::<P>()
                 && theap.as_ref().is_initialized()
             {
                 // SAFETY: `theap` belongs exclusively to the calling thread.
-                summary.merge(StatsSummary::from_local(&theap.as_ref().stats().snapshot()));
+                summary.merge(StatsSummary::from_thread(theap.as_ref().stats()));
             }
         });
     }
@@ -205,9 +212,9 @@ pub(crate) fn summary() -> StatsSummary {
 
 /// Prints the statistics of the process to the diagnostic output.
 #[cfg(rimalloc_os_process)]
-pub(crate) fn print_subproc() {
-    let stats = subproc_snapshot();
-    print(&stats);
+pub(crate) fn print_subproc<P: Pal>() {
+    let stats = subproc_snapshot::<P>();
+    print::<P>(&stats);
 }
 
 #[cfg(rimalloc_os_process)]
@@ -219,20 +226,26 @@ static CLOCK_DIFF: AtomicI64 = AtomicI64::new(CLOCK_UNINIT);
 static PROCESS_START: AtomicI64 = AtomicI64::new(CLOCK_UNINIT);
 
 #[cfg(rimalloc_os_process)]
-fn clock_start() -> i64 {
-    if CLOCK_DIFF.load(Ordering::Relaxed) == CLOCK_UNINIT {
-        let t0 = pal::clock_now();
-        let diff = pal::clock_now().saturating_sub(t0);
-        let _ =
-            CLOCK_DIFF.compare_exchange(CLOCK_UNINIT, diff, Ordering::Relaxed, Ordering::Relaxed);
-    }
-    pal::clock_now()
+#[inline(always)]
+fn clock_now<P: Pal>() -> i64 {
+    P::Services::clock_now_ms().unwrap_or(0)
 }
 
 #[cfg(rimalloc_os_process)]
-pub(crate) fn init() {
+fn clock_start<P: Pal>() -> i64 {
+    if CLOCK_DIFF.load(Ordering::Relaxed) == CLOCK_UNINIT {
+        let t0 = clock_now::<P>();
+        let diff = clock_now::<P>().saturating_sub(t0);
+        let _ =
+            CLOCK_DIFF.compare_exchange(CLOCK_UNINIT, diff, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    clock_now::<P>()
+}
+
+#[cfg(rimalloc_os_process)]
+pub(crate) fn init<P: Pal>() {
     if PROCESS_START.load(Ordering::Relaxed) == CLOCK_UNINIT {
-        let start = clock_start();
+        let start = clock_start::<P>();
         let _ = PROCESS_START.compare_exchange(
             CLOCK_UNINIT,
             start,
@@ -243,7 +256,7 @@ pub(crate) fn init() {
 }
 
 #[cfg(rimalloc_os_process)]
-fn clock_end(start: i64) -> i64 {
+fn clock_end<P: Pal>(start: i64) -> i64 {
     if start == CLOCK_UNINIT {
         return 0;
     }
@@ -251,13 +264,13 @@ fn clock_end(start: i64) -> i64 {
         CLOCK_UNINIT => 0,
         d => d,
     };
-    pal::clock_now().saturating_sub(start).saturating_sub(diff)
+    clock_now::<P>().saturating_sub(start).saturating_sub(diff)
 }
 
 #[cfg(rimalloc_os_process)]
-pub(super) fn process_info() -> ProcessInfo {
+pub(super) fn process_info<P: Pal>() -> ProcessInfo {
     let mut pinfo = ProcessInfo {
-        elapsed: clock_end(PROCESS_START.load(Ordering::Relaxed)),
+        elapsed: clock_end::<P>(PROCESS_START.load(Ordering::Relaxed)),
         ..Default::default()
     };
     let committed = &subproc_stats().committed;
@@ -265,16 +278,16 @@ pub(super) fn process_info() -> ProcessInfo {
     pinfo.peak_commit = committed.peak().max(0) as usize;
     pinfo.current_rss = pinfo.current_commit;
     pinfo.peak_rss = pinfo.peak_commit;
-    pal::process_info(pinfo)
+    P::Services::process_info(pinfo)
 }
 
 #[cfg(all(test, rimalloc_os_process))]
 mod tests {
     #[test]
     fn page_faults_include_memory_touched_for_the_first_time() {
-        let before = super::process_info().page_faults;
+        let before = super::process_info::<crate::pal::ActivePal>().page_faults;
         let touched = std::hint::black_box(vec![1u8; 4 << 20]);
-        let after = super::process_info().page_faults;
+        let after = super::process_info::<crate::pal::ActivePal>().page_faults;
         assert!(after > before, "{before} faults before, {after} after");
         drop(touched);
     }

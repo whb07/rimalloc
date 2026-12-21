@@ -1,15 +1,16 @@
 //! Bounded diagnostic formatting, delayed startup buffering, and abort path.
 
 use core::fmt;
+use core::marker::PhantomData;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::allocator::init::{current_thread_id, is_main_thread, is_preloading};
+use crate::allocator::init::{is_main_thread_tid, is_preloading};
 use crate::allocator::scalar::DiagnosticError;
 use crate::internal::DEBUG_MODE;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::stack_str::StackStr;
-use crate::pal::{self, ThreadSlot};
+use crate::pal::{Pal, Services as _, ThreadSlot, Tls as _};
 
 use super::{OptionId, storage};
 
@@ -64,11 +65,11 @@ impl MessageThrottle {
 
     /// Always show when verbose; otherwise only when `show_errors` is enabled
     /// and `count` has not exceeded `limit`.
-    fn should_show(&self) -> bool {
-        if OptionId::Verbose.is_enabled() {
+    fn should_show<P: Pal>(&self) -> bool {
+        if OptionId::Verbose.is_enabled::<P>() {
             return true;
         }
-        if !OptionId::ShowErrors.is_enabled() {
+        if !OptionId::ShowErrors.is_enabled::<P>() {
             return false;
         }
         let limit = self.limit.load(Ordering::Acquire);
@@ -85,14 +86,14 @@ static ERROR_THROTTLE: MessageThrottle =
 static WARNING_THROTTLE: MessageThrottle =
     MessageThrottle::new(storage::option_spec(OptionId::MaxWarnings).default);
 
-fn out_buf(msg: &[u8]) {
+fn out_buf<P: Pal>(msg: &[u8]) {
     let mut n = msg.len();
     if n == 0 || n >= MAX_DELAY_OUTPUT {
         return;
     }
 
     let already_flushed = {
-        let mut delayed = DELAYED_OUTPUT.lock();
+        let mut delayed = DELAYED_OUTPUT.lock::<P>();
         if delayed.flushed {
             true
         } else {
@@ -108,167 +109,173 @@ fn out_buf(msg: &[u8]) {
         }
     };
     if already_flushed {
-        out_stderr(msg);
+        out_stderr::<P>(msg);
     }
 }
 
-fn out_stderr(msg: &[u8]) {
+fn out_stderr<P: Pal>(msg: &[u8]) {
     if !msg.is_empty() {
-        pal::write_stderr(msg);
+        P::Services::write_stderr(msg);
     }
 }
 
-fn out(msg: &[u8]) {
+fn out<P: Pal>(msg: &[u8]) {
     if OUT_TO_STDERR.load(Ordering::Acquire) {
-        out_stderr(msg);
+        out_stderr::<P>(msg);
     } else {
-        out_buf(msg);
+        out_buf::<P>(msg);
     }
 }
 
-struct RecurseGuard;
+struct RecurseGuard<P: Pal>(PhantomData<fn() -> P>);
 
-impl RecurseGuard {
+impl<P: Pal> RecurseGuard<P> {
     fn try_enter() -> Option<Self> {
         // A lazy cold slot is created on first use, which is too early while
         // the process is still loading.
-        if pal::TLS_LAZY_COLD_SLOTS && is_preloading() {
+        if P::Tls::LAZY_COLD_SLOTS && is_preloading() {
             return None;
         }
-        if !pal::tls_get::<{ ThreadSlot::RECURSE }>().is_null() {
+        if !P::Tls::get::<{ ThreadSlot::RECURSE }>().is_null() {
             return None;
         }
-        pal::tls_set::<{ ThreadSlot::RECURSE }>(ptr::without_provenance_mut(1));
-        Some(Self)
+        P::Tls::set::<{ ThreadSlot::RECURSE }>(ptr::without_provenance_mut(1));
+        Some(Self(PhantomData))
     }
 }
 
-impl Drop for RecurseGuard {
+impl<P: Pal> Drop for RecurseGuard<P> {
     fn drop(&mut self) {
-        pal::tls_set::<{ ThreadSlot::RECURSE }>(ptr::null_mut());
+        P::Tls::set::<{ ThreadSlot::RECURSE }>(ptr::null_mut());
     }
 }
 
-fn write_parts(prefix: Option<&str>, message: &str) {
+fn write_parts<P: Pal>(prefix: Option<&str>, message: &str) {
     if let Some(prefix) = prefix {
-        out(prefix.as_bytes());
+        out::<P>(prefix.as_bytes());
     }
-    out(message.as_bytes());
+    out::<P>(message.as_bytes());
 }
 
 /// Writes `prefix`, if any, and `message` as one diagnostic message.
 #[cfg(rimalloc_os_process)]
 #[inline(never)]
-pub(crate) fn write_diagnostic_message(prefix: Option<&str>, message: &str) {
-    let Some(_guard) = RecurseGuard::try_enter() else {
+pub(crate) fn write_diagnostic_message<P: Pal>(prefix: Option<&str>, message: &str) {
+    let Some(_guard) = RecurseGuard::<P>::try_enter() else {
         return;
     };
-    write_parts(prefix, message);
+    write_parts::<P>(prefix, message);
 }
 
-fn write_fmt(prefix: Option<&str>, args: fmt::Arguments<'_>) {
-    let Some(_guard) = RecurseGuard::try_enter() else {
+fn write_fmt<P: Pal>(prefix: Option<&str>, args: fmt::Arguments<'_>) {
+    let Some(_guard) = RecurseGuard::<P>::try_enter() else {
         return;
     };
     let text = StackStr::<1024>::format(args);
-    write_parts(prefix, text.as_str());
+    write_parts::<P>(prefix, text.as_str());
 }
 
-fn write_thread_prefixed(prefix: &str, args: fmt::Arguments<'_>) {
-    if !is_main_thread() && prefix.len() <= 32 {
-        let tprefix =
-            StackStr::<64>::format(format_args!("{prefix}thread 0x{:x}: ", current_thread_id()));
-        write_fmt(Some(tprefix.as_str()), args);
+fn write_thread_prefixed<P: Pal>(prefix: &str, args: fmt::Arguments<'_>) {
+    let tid = P::Tls::thread_id().get();
+    if !is_main_thread_tid(tid) && prefix.len() <= 32 {
+        let tprefix = StackStr::<64>::format(format_args!("{prefix}thread 0x{tid:x}: "));
+        write_fmt::<P>(Some(tprefix.as_str()), args);
         return;
     }
-    write_fmt(Some(prefix), args);
+    write_fmt::<P>(Some(prefix), args);
 }
 
 #[inline(never)]
-pub(crate) fn verbose_message(args: fmt::Arguments<'_>) {
-    if !OptionId::Verbose.is_enabled() {
+pub(crate) fn verbose_message<P: Pal>(args: fmt::Arguments<'_>) {
+    if !OptionId::Verbose.is_enabled::<P>() {
         return;
     }
-    write_fmt(Some("rimalloc: "), args);
+    write_fmt::<P>(Some("rimalloc: "), args);
 }
 
 #[inline(never)]
-pub(crate) fn warning_message(args: fmt::Arguments<'_>) {
-    if !WARNING_THROTTLE.should_show() {
+pub(crate) fn warning_message<P: Pal>(args: fmt::Arguments<'_>) {
+    if !WARNING_THROTTLE.should_show::<P>() {
         return;
     }
-    write_thread_prefixed("rimalloc: warning: ", args);
+    write_thread_prefixed::<P>("rimalloc: warning: ", args);
 }
 
 #[inline(never)]
-pub(crate) fn error_message(err: DiagnosticError, args: fmt::Arguments<'_>) {
-    pal::probe::error(err as usize);
-    if ERROR_THROTTLE.should_show() {
-        write_thread_prefixed("rimalloc: error: ", args);
+pub(crate) fn error_message<P: Pal>(err: DiagnosticError, args: fmt::Arguments<'_>) {
+    crate::pal::probe::error(err as usize);
+    if ERROR_THROTTLE.should_show::<P>() {
+        write_thread_prefixed::<P>("rimalloc: error: ", args);
     }
     if err == DiagnosticError::Corruption && (DEBUG_MODE || cfg!(feature = "secure")) {
-        pal::abort();
+        P::Services::abort();
     }
 }
 
-pub(crate) fn print() {
-    write_fmt(
+pub(crate) fn print<P: Pal>() {
+    write_fmt::<P>(
         None,
         format_args!("rimalloc v{}\n", env!("CARGO_PKG_VERSION")),
     );
 
     for option in storage::all_options() {
-        let value = option.get();
+        let value = option.get::<P>();
         let spec = storage::option_spec(option);
         let unit = spec.display_unit();
-        write_fmt(
+        write_fmt::<P>(
             None,
             format_args!("option '{}': {value}{unit}\n", spec.name),
         );
     }
 
-    write_fmt(
+    write_fmt::<P>(
         None,
         format_args!(
             "debug level : {}\n",
             if cfg!(debug_assertions) { 2 } else { 0 }
         ),
     );
-    write_fmt(
+    write_fmt::<P>(
         None,
         format_args!(
             "secure level: {}\n",
             if crate::internal::SECURE_MODE { 4 } else { 0 }
         ),
     );
-    write_fmt(
+    write_fmt::<P>(
         None,
         format_args!("mem tracking: {}\n", crate::internal::TRACK_ENABLED),
     );
-    if super::guarded_sampling_enabled() {
-        write_fmt(None, format_args!("guarded build: enabled\n"));
+    if super::guarded_sampling_enabled::<P>() {
+        write_fmt::<P>(None, format_args!("guarded build: enabled\n"));
     } else {
-        write_fmt(None, format_args!("guarded build: disabled\n"));
+        write_fmt::<P>(None, format_args!("guarded build: disabled\n"));
     }
 }
 
 /// Logs an assertion failure directly to stderr and aborts the process.
 #[cold]
-pub(crate) fn assert_fail(assertion: &str, file: &str, line: u32, func: Option<&str>) -> ! {
+pub(crate) fn assert_fail<P: Pal>(assertion: &str, file: &str, line: u32, func: Option<&str>) -> ! {
     let func = func.unwrap_or("");
     // Write the failure straight to the platform's diagnostic output first:
     // the buffered output path below may itself be what is broken.
     let msg = StackStr::<512>::format(format_args!(
         "rimalloc PANIC or ASSERT FAILED: at {file}:{line}, {func}\n  assertion: {assertion}\n"
     ));
-    pal::write_stderr(msg.as_bytes());
-    write_fmt(
+    P::Services::write_stderr(msg.as_bytes());
+    write_fmt::<P>(
         None,
         format_args!(
             "rimalloc: assertion failed: at \"{file}\":{line}, {func}\n  assertion: \"{assertion}\"\n"
         ),
     );
-    pal::abort();
+    P::Services::abort();
+}
+
+#[cfg(debug_assertions)]
+#[cold]
+pub(crate) fn debug_assert_fail_handler<P: Pal>(assertion: &str, file: &str, line: u32) -> ! {
+    assert_fail::<P>(assertion, file, line, None)
 }
 
 pub(super) fn configure_warning_limit(max_warnings: i64) {
@@ -281,18 +288,18 @@ pub(super) fn configure_error_limit(max_errors: i64) {
 
 /// Writes delayed startup messages to stderr and switches subsequent messages
 /// directly to stderr under lock so concurrent callers cannot drop messages.
-pub(super) fn add_stderr_output() {
+pub(super) fn add_stderr_output<P: Pal>() {
     if OUT_TO_STDERR.load(Ordering::Acquire) {
         return;
     }
-    let mut delayed = DELAYED_OUTPUT.lock();
+    let mut delayed = DELAYED_OUTPUT.lock::<P>();
     if delayed.flushed {
         return;
     }
     let count = delayed.len.min(MAX_DELAY_OUTPUT);
     delayed.flushed = true;
     if count > 0 {
-        out_stderr(&delayed.buf[..count]);
+        out_stderr::<P>(&delayed.buf[..count]);
     }
     OUT_TO_STDERR.store(true, Ordering::Release);
 }
@@ -300,29 +307,30 @@ pub(super) fn add_stderr_output() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type P = crate::pal::ActivePal;
 
     #[test]
     fn message_throttle_zero_suppresses_and_positive_caps_exact_count() {
-        let mut options = super::storage::OptionOverrides::lock();
-        options.set_enabled(OptionId::Verbose, false);
-        options.set_enabled(OptionId::ShowErrors, true);
+        let mut options = super::storage::OptionOverrides::lock::<P>();
+        options.set_enabled::<P>(OptionId::Verbose, false);
+        options.set_enabled::<P>(OptionId::ShowErrors, true);
 
         let suppressed = MessageThrottle::new(0);
-        assert!(!suppressed.should_show());
-        assert!(!suppressed.should_show());
+        assert!(!suppressed.should_show::<P>());
+        assert!(!suppressed.should_show::<P>());
 
         let capped = MessageThrottle::new(2);
-        assert!(capped.should_show());
+        assert!(capped.should_show::<P>());
         // Reconfiguring the limit preserves the already-emitted count.
         capped.configure(2);
-        assert!(capped.should_show());
-        assert!(!capped.should_show());
-        assert!(!capped.should_show());
+        assert!(capped.should_show::<P>());
+        assert!(!capped.should_show::<P>());
+        assert!(!capped.should_show::<P>());
 
         let unlimited = MessageThrottle::new(1);
         unlimited.configure(-1);
         for _ in 0..8 {
-            assert!(unlimited.should_show());
+            assert!(unlimited.should_show::<P>());
         }
     }
 
@@ -333,8 +341,8 @@ mod tests {
         const TEST_NAME: &str = "allocator::options::diagnostics::tests::startup_max_warnings_zero_suppresses_invalid_env_warnings";
 
         if std::env::var_os(CHILD_ENV).is_some() {
-            crate::allocator::options::init();
-            crate::allocator::options::post_init();
+            crate::allocator::options::init::<P>();
+            crate::allocator::options::post_init::<P>();
             return;
         }
 

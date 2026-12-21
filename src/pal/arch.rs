@@ -25,7 +25,7 @@ pub(crate) unsafe fn memcpy_fast(dst: *mut u8, src: *const u8, n: usize) {
 /// memory when `P::SIMD_ZERO` is true on `aarch64`). For `n == 0`, `dst` is
 /// not accessed and may be null or dangling.
 #[inline(always)]
-pub(crate) unsafe fn memzero_fast_for<P: super::contract::Pal>(dst: *mut u8, n: usize) -> *mut u8 {
+pub(crate) unsafe fn memzero_fast<P: super::contract::Pal>(dst: *mut u8, n: usize) -> *mut u8 {
     if const { P::SIMD_ZERO } {
         // SAFETY: forwarded from caller.
         unsafe { zero::memzero_simd(dst, n) }
@@ -33,17 +33,6 @@ pub(crate) unsafe fn memzero_fast_for<P: super::contract::Pal>(dst: *mut u8, n: 
         // SAFETY: forwarded from caller.
         unsafe { zero::memzero_gpr(dst, n) }
     }
-}
-
-/// Zeroes `n` bytes starting at `dst` and returns `dst` for the active host
-/// platform (`HostPal`).
-///
-/// # Safety
-/// As for [`memzero_fast_for`].
-#[inline(always)]
-pub(crate) unsafe fn memzero_fast(dst: *mut u8, n: usize) -> *mut u8 {
-    // SAFETY: forwarded from caller.
-    unsafe { memzero_fast_for::<super::HostPal>(dst, n) }
 }
 
 /// Fills `n` bytes starting at `dst` with `val`.
@@ -55,10 +44,10 @@ pub(crate) unsafe fn memzero_fast(dst: *mut u8, n: usize) -> *mut u8 {
 /// For `n > 0`, `dst..dst + n` must be valid for writes. For `n == 0`, `dst` is
 /// not accessed and may be null or dangling.
 #[inline]
-pub(crate) unsafe fn memset_fast(dst: *mut u8, val: u8, n: usize) {
+pub(crate) unsafe fn memset_fast<P: super::contract::Pal>(dst: *mut u8, val: u8, n: usize) {
     if val == 0 {
         // SAFETY: forwarded from this function's contract.
-        let _ = unsafe { memzero_fast(dst, n) };
+        let _ = unsafe { memzero_fast::<P>(dst, n) };
         return;
     }
     // SAFETY: forwarded from this function's contract.
@@ -837,3 +826,36 @@ macro_rules! static_addr {
     };
 }
 pub(crate) use static_addr;
+
+/// Fallback trap if a debug assertion trips before `process_init` latches the
+/// platform failure handler.
+#[cfg(all(debug_assertions, not(test)))]
+#[cold]
+pub(crate) fn trap_abort() -> ! {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: intentional illegal instruction trap for unrecoverable debug failure.
+    unsafe {
+        core::arch::asm!("ud2", options(noreturn));
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: intentional software breakpoint trap for unrecoverable debug failure.
+    unsafe {
+        core::arch::asm!("brk #1", options(noreturn));
+    }
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    // SAFETY: intentional illegal instruction trap for unrecoverable debug failure.
+    unsafe {
+        core::arch::asm!("unimp", options(noreturn));
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        ))
+    ))]
+    loop {
+        core::hint::spin_loop();
+    }
+}

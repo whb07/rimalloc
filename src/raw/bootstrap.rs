@@ -8,6 +8,8 @@ use core::num::NonZeroUsize;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::pal::{ActivePal, Memory as _, Pal};
+
 const BOOTSTRAP_PAGE_SIZE: usize = 4096;
 const BOOTSTRAP_SLOT_COUNT: usize = 256;
 const BOOTSTRAP_MAGIC: usize = 0x6d69_626f;
@@ -109,7 +111,7 @@ pub(super) unsafe fn malloc(size: usize) -> *mut c_void {
             os_tag: 0,
             numa_node: None,
         };
-        let Ok(mapping) = crate::pal::alloc(request) else {
+        let Ok(mapping) = <<ActivePal as Pal>::Memory>::alloc(request) else {
             return ptr::null_mut();
         };
         let base = mapping.ptr;
@@ -125,7 +127,7 @@ pub(super) unsafe fn malloc(size: usize) -> *mut c_void {
         if register(user) {
             user
         } else {
-            let _ = crate::pal::free(base, map_size);
+            let _ = <<ActivePal as Pal>::Memory>::free(base, map_size);
             ptr::null_mut()
         }
     }
@@ -169,7 +171,7 @@ pub(super) unsafe fn free(p: *mut c_void) -> bool {
         (*header).magic = 0;
         let map_size = (*header).map_size;
         if let Some(base) = NonNull::new(header.cast::<u8>()) {
-            let _ = crate::pal::free(base, map_size);
+            let _ = <<ActivePal as Pal>::Memory>::free(base, map_size);
         }
         true
     }

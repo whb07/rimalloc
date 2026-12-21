@@ -3,6 +3,7 @@ use core::ptr::NonNull;
 use super::*;
 use crate::allocator::block::Block;
 use crate::allocator::page::{AvailablePage, LocalPage, OwnedAbandonedPage, Page};
+use crate::pal::ActivePal as P;
 
 const SYNTHETIC_CAPACITY: usize = 8;
 
@@ -17,13 +18,14 @@ impl SyntheticPage {
     fn new(used: u16) -> Self {
         unsafe {
             let page_storage: *mut Page =
-                crate::allocator::alloc::zalloc(core::mem::size_of::<Page>()).cast();
-            let blocks: *mut Block =
-                crate::allocator::alloc::zalloc(SYNTHETIC_CAPACITY * core::mem::size_of::<Block>())
-                    .cast();
+                crate::allocator::alloc::zalloc::<P>(core::mem::size_of::<Page>()).cast();
+            let blocks: *mut Block = crate::allocator::alloc::zalloc::<P>(
+                SYNTHETIC_CAPACITY * core::mem::size_of::<Block>(),
+            )
+            .cast();
             if page_storage.is_null() || blocks.is_null() {
-                crate::allocator::free::free(blocks.cast());
-                crate::allocator::free::free(page_storage.cast());
+                crate::allocator::free::free::<P>(blocks.cast());
+                crate::allocator::free::free::<P>(page_storage.cast());
                 panic!("synthetic page allocation failed");
             }
             Self {
@@ -106,8 +108,8 @@ impl SyntheticPage {
 impl Drop for SyntheticPage {
     fn drop(&mut self) {
         unsafe {
-            crate::allocator::free::free(self.blocks.cast());
-            crate::allocator::free::free(self.page_storage.cast());
+            crate::allocator::free::free::<P>(self.blocks.cast());
+            crate::allocator::free::free::<P>(self.page_storage.cast());
         }
     }
 }
@@ -238,7 +240,7 @@ impl SamePageBlocks {
             let mut selected_page: Option<PagePtr> = None;
 
             while selected_len < required {
-                let block = crate::allocator::alloc::malloc(16).cast::<Block>();
+                let block = crate::allocator::alloc::malloc::<P>(16).cast::<Block>();
                 assert!(!block.is_null());
                 assert!(
                     all_len < MAX_TRACKED_BLOCKS,
@@ -246,7 +248,7 @@ impl SamePageBlocks {
                 );
                 all[all_len] = block;
                 all_len += 1;
-                let page = crate::allocator::page_map::lookup(block);
+                let page = crate::allocator::page_map::lookup::<P, _>(block);
                 if selected_page.is_none() {
                     selected_page = page;
                 }
@@ -285,7 +287,7 @@ impl SamePageBlocks {
 
     fn full_page() -> Self {
         unsafe {
-            let heap = crate::allocator::heap::create();
+            let heap = crate::allocator::heap::create::<P>();
             let heap_ptr = crate::allocator::heap::HeapRef::new_unchecked(
                 crate::allocator::heap::HeapPtr::new(heap).expect("heap::create succeeded"),
             );
@@ -294,17 +296,20 @@ impl SamePageBlocks {
                 // Disable guarded sampling on this fixture's private thread heap so
                 // filling a full 4096-block page never diverts a sampled block onto
                 // a separate guarded page mid-fill.
-                let theap = heap_ptr.theap().expect("heap has a thread heap").as_ptr();
+                let theap = heap_ptr
+                    .theap::<P>()
+                    .expect("heap has a thread heap")
+                    .as_ptr();
                 *crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap)
                     .as_ref()
                     .guarded_ptr() = crate::allocator::alloc::GuardedSampler::DISABLED;
             }
             let first = heap_ptr
-                .alloc_with_usable(16, false)
+                .alloc_with_usable::<P>(16, false)
                 .expect("first fixture block")
                 .as_c_void()
                 .cast::<Block>();
-            let page = crate::allocator::page_map::lookup(first).expect("first block page");
+            let page = crate::allocator::page_map::lookup::<P, _>(first).expect("first block page");
             let mut fixture = Self {
                 all: [core::ptr::null_mut(); MAX_TRACKED_BLOCKS],
                 all_len: 1,
@@ -323,7 +328,7 @@ impl SamePageBlocks {
                     return fixture;
                 }
                 let block = heap_ptr
-                    .alloc_with_usable(16, false)
+                    .alloc_with_usable::<P>(16, false)
                     .expect("fixture block")
                     .as_c_void()
                     .cast::<Block>();
@@ -334,7 +339,7 @@ impl SamePageBlocks {
                 fixture.all[fixture.all_len] = block;
                 fixture.all_len += 1;
                 assert_eq!(
-                    crate::allocator::page_map::lookup(block),
+                    crate::allocator::page_map::lookup::<P, _>(block),
                     Some(fixture.page),
                     "dedicated heap changed page before capacity"
                 );
@@ -349,10 +354,10 @@ impl Drop for SamePageBlocks {
     fn drop(&mut self) {
         unsafe {
             for &block in &self.all[..self.all_len] {
-                crate::allocator::free::free(block.cast());
+                crate::allocator::free::free::<P>(block.cast());
             }
             if !self.heap.is_null() {
-                crate::allocator::heap::destroy(self.heap);
+                crate::allocator::heap::destroy::<P>(self.heap);
             }
         }
     }
@@ -365,7 +370,7 @@ fn scans_basic_detached_chain_lengths_exactly() {
         let capacity = fixture.page.as_held().capacity();
         for len in [1usize, 2, 3, 4, 7, 8, 15, 16] {
             fixture.link_prefix(len);
-            let core = scan_detached_chain(fixture.page, fixture.block(0), capacity)
+            let core = scan_detached_chain::<P>(fixture.page, fixture.block(0), capacity)
                 .expect("valid detached chain");
             assert_eq!(core.page, fixture.page);
             assert_eq!(core.head, fixture.block(0));
@@ -391,10 +396,11 @@ fn trusted_and_validating_scans_match_for_valid_chains() {
         let capacity = fixture.page.as_held().capacity();
         for len in [1usize, 2, 4, 8, 16] {
             fixture.link_prefix(len);
-            let validating = scan_detached_chain(fixture.page, fixture.block(0), capacity)
+            let validating = scan_detached_chain::<P>(fixture.page, fixture.block(0), capacity)
                 .expect("validating scan");
-            let trusted = scan_trusted_detached_chain(fixture.page, fixture.block(0), capacity)
-                .expect("trusted scan");
+            let trusted =
+                scan_trusted_detached_chain::<P>(fixture.page, fixture.block(0), capacity)
+                    .expect("trusted scan");
             assert_eq!(trusted.page, validating.page);
             assert_eq!(trusted.head, validating.head);
             assert_eq!(trusted.tail, validating.tail);
@@ -411,7 +417,7 @@ fn scans_capacity_boundary_lengths_exactly() {
         assert!(capacity.get() > 1);
         for len in [capacity.as_usize() - 1, capacity.as_usize()] {
             fixture.link_prefix(len);
-            let core = scan_detached_chain(fixture.page, fixture.block(0), capacity)
+            let core = scan_detached_chain::<P>(fixture.page, fixture.block(0), capacity)
                 .expect("capacity-bounded detached chain");
             assert_eq!(core.len.get() as usize, len);
             assert_eq!(core.tail, fixture.block(len - 1));
@@ -430,7 +436,7 @@ fn capacity_bound_rejects_cycles_self_loops_and_duplicate_nodes() {
             .block(0)
             .set_next(fixture.page, Some(fixture.block(0)));
         assert_eq!(
-            scan_detached_chain(fixture.page, fixture.block(0), capacity).unwrap_err(),
+            scan_detached_chain::<P>(fixture.page, fixture.block(0), capacity).unwrap_err(),
             BatchValidationError::TooLong {
                 observed_at_least: capacity.as_usize() + 1,
                 capacity,
@@ -447,7 +453,7 @@ fn capacity_bound_rejects_cycles_self_loops_and_duplicate_nodes() {
             .block(2)
             .set_next(fixture.page, Some(fixture.block(0)));
         assert!(matches!(
-            scan_detached_chain(fixture.page, fixture.block(0), capacity),
+            scan_detached_chain::<P>(fixture.page, fixture.block(0), capacity),
             Err(BatchValidationError::TooLong {
                 observed_at_least,
                 ..
@@ -461,7 +467,7 @@ fn capacity_bound_rejects_cycles_self_loops_and_duplicate_nodes() {
             .block(1)
             .set_next(fixture.page, Some(fixture.block(0)));
         assert!(matches!(
-            scan_detached_chain(fixture.page, fixture.block(0), capacity),
+            scan_detached_chain::<P>(fixture.page, fixture.block(0), capacity),
             Err(BatchValidationError::TooLong { .. })
         ));
     }
@@ -471,20 +477,20 @@ fn capacity_bound_rejects_cycles_self_loops_and_duplicate_nodes() {
 fn rejects_a_link_to_a_different_page_without_following_it() {
     unsafe {
         let first = SamePageBlocks::new(1);
-        let foreign_raw = crate::allocator::alloc::malloc(32768).cast::<Block>();
+        let foreign_raw = crate::allocator::alloc::malloc::<P>(32768).cast::<Block>();
         assert!(!foreign_raw.is_null());
         assert_ne!(
-            crate::allocator::page_map::lookup(foreign_raw),
+            crate::allocator::page_map::lookup::<P, _>(foreign_raw),
             Some(first.page)
         );
         let foreign = BlockPtr::new_unchecked(foreign_raw);
         first.block(0).set_next(first.page, Some(foreign));
         assert_eq!(
-            scan_detached_chain(first.page, first.block(0), first.page.as_held().capacity())
+            scan_detached_chain::<P>(first.page, first.block(0), first.page.as_held().capacity())
                 .unwrap_err(),
             BatchValidationError::DifferentPage
         );
-        crate::allocator::free::free(foreign_raw.cast());
+        crate::allocator::free::free::<P>(foreign_raw.cast());
     }
 }
 
@@ -496,7 +502,7 @@ fn rejects_a_misaligned_in_page_link_without_following_it() {
         let interior = BlockPtr::new_unchecked(interior);
         fixture.block(0).set_next(fixture.page, Some(interior));
         assert_eq!(
-            scan_detached_chain(
+            scan_detached_chain::<P>(
                 fixture.page,
                 fixture.block(0),
                 fixture.page.as_held().capacity()
@@ -514,7 +520,7 @@ fn rejects_an_arbitrary_non_heap_link_as_invalid_link() {
         let bogus = BlockPtr::new_unchecked(core::ptr::without_provenance_mut(0xdead_beef_0000));
         fixture.block(0).set_next(fixture.page, Some(bogus));
         assert_eq!(
-            scan_detached_chain(
+            scan_detached_chain::<P>(
                 fixture.page,
                 fixture.block(0),
                 fixture.page.as_held().capacity()
@@ -531,7 +537,7 @@ fn zero_capacity_rejects_a_nonempty_chain_before_traversal() {
         let fixture = SamePageBlocks::new(1);
         let capacity = PageCapacity::new_unchecked(0);
         assert_eq!(
-            scan_detached_chain(fixture.page, fixture.block(0), capacity).unwrap_err(),
+            scan_detached_chain::<P>(fixture.page, fixture.block(0), capacity).unwrap_err(),
             BatchValidationError::TooLong {
                 observed_at_least: 1,
                 capacity,
@@ -547,7 +553,7 @@ fn empty_local_list_converts_to_no_batch_without_mutation() {
     unsafe {
         let owner = LocalPage::new_unchecked(fixture.page());
         assert!(
-            detach_local_free_batch(&owner)
+            detach_local_free_batch::<P, _>(&owner)
                 .expect("empty local list is valid")
                 .is_none()
         );
@@ -586,7 +592,7 @@ fn remote_batch_splices_destinations_and_subtracts_used_once() {
             let capacity = fixture.page().as_held().capacity();
             let used = fixture.page().as_held().used();
             let page = fixture.page();
-            let batch = RemoteFreeBatch::from_detached(page, fixture.block(0), capacity, used)
+            let batch = RemoteFreeBatch::from_detached::<P>(page, fixture.block(0), capacity, used)
                 .expect("valid synthetic remote batch");
             let owner = LocalPage::new_unchecked(page);
             batch.collect_into(&owner, local);
@@ -616,7 +622,7 @@ fn local_batch_splices_destinations_without_changing_used() {
                 None => AvailableFreeList::empty(),
             };
             let owner = LocalPage::new_unchecked(fixture.page());
-            let batch = detach_local_free_batch(&owner)
+            let batch = detach_local_free_batch::<P, _>(&owner)
                 .expect("valid local chain")
                 .expect("nonempty local chain");
             assert!(fixture.page().as_held().local_free().is_empty());
@@ -643,7 +649,7 @@ fn full_collection_matches_c_local_list_cases() {
         (*empty.page_storage).free_is_zero.set(true);
         let links = empty.next_snapshot();
         let owner = LocalPage::new_unchecked(empty.page());
-        owner.collect_free_lists(false);
+        owner.collect_free_lists::<P>(false);
         assert_eq!(
             empty.head_index(empty.page().as_held().free().head()),
             Some(3)
@@ -670,7 +676,7 @@ fn full_collection_matches_c_local_list_cases() {
         (*transfer.page_storage).free_is_zero.set(true);
         let links = transfer.next_snapshot();
         let owner = LocalPage::new_unchecked(transfer.page());
-        owner.collect_free_lists(false);
+        owner.collect_free_lists::<P>(false);
         assert_eq!(
             transfer.head_index(transfer.page().as_held().free().head()),
             Some(0)
@@ -702,7 +708,7 @@ fn full_collection_matches_c_local_list_cases() {
                 .set_free(AvailableFreeList::from_head(fixture.block(3)));
             (*fixture.page_storage).free_is_zero.set(true);
             let owner = LocalPage::new_unchecked(fixture.page());
-            owner.collect_free_lists(force);
+            owner.collect_free_lists::<P>(force);
             if force {
                 assert!(fixture.page().as_held().local_free().is_empty());
                 assert_eq!(
@@ -741,7 +747,7 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
                 .page()
                 .as_held()
                 .set_local_free(LocalFreeList::from_head(fixture.block(0)));
-            let thread_id = crate::pal::thread_id();
+            let thread_id = crate::allocator::init::thread_id::<P>();
             let page_owner = if abandoned {
                 crate::allocator::page::PageOwnerId::Abandoned
             } else {
@@ -759,10 +765,10 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
 
             if abandoned {
                 let owner = OwnedAbandonedPage::new_unchecked(fixture.page());
-                owner.collect_free_lists(false);
+                owner.collect_free_lists::<P>(false);
             } else {
                 let owner = LocalPage::new_unchecked(fixture.page());
-                owner.collect_free_lists(false);
+                owner.collect_free_lists::<P>(false);
             }
 
             assert_eq!(
@@ -800,7 +806,7 @@ fn empty_available_transfer_preserves_secure_encoded_links() {
         (*fixture.page_storage).free_is_zero.set(true);
         let encoded_links = fixture.next_snapshot();
         let owner = LocalPage::new_unchecked(fixture.page());
-        owner.collect_free_lists(false);
+        owner.collect_free_lists::<P>(false);
         assert_eq!(fixture.next_snapshot(), encoded_links);
         assert_eq!(
             fixture.order_from(fixture.page().as_held().free().head()),
@@ -887,7 +893,7 @@ fn abandoned_owner_detaches_and_splices_local_batch_without_local_proof() {
             .set_local_free(LocalFreeList::from_head(fixture.block(0)));
         let available = AvailableFreeList::from_head(fixture.block(3));
         let owner = OwnedAbandonedPage::new_unchecked(fixture.page());
-        let batch = detach_local_free_batch(&owner)
+        let batch = detach_local_free_batch::<P, _>(&owner)
             .expect("valid abandoned local chain")
             .expect("nonempty abandoned local chain");
         let available = batch.prepend_to_available(&owner, available);
@@ -907,7 +913,7 @@ fn remote_batch_rejects_length_greater_than_used_without_mutation() {
     fixture.initialize();
     unsafe {
         fixture.link(&[0, 1, 2]);
-        let error = RemoteFreeBatch::from_detached(
+        let error = RemoteFreeBatch::from_detached::<P>(
             fixture.page(),
             fixture.block(0),
             fixture.page().as_held().capacity(),
@@ -965,7 +971,7 @@ fn randomized_reference_algorithms_match_batch_transitions() {
 
             reference_prepend_local_to_available(reference.page());
             let owner = LocalPage::new_unchecked(candidate.page());
-            let batch_result = detach_local_free_batch(&owner);
+            let batch_result = detach_local_free_batch::<P, _>(&owner);
             assert!(
                 matches!(batch_result, Ok(Some(_))),
                 "local diagnostic mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
@@ -1032,7 +1038,7 @@ fn randomized_reference_algorithms_match_batch_transitions() {
 
             reference_collect_remote_into_local(reference.page(), reference.block(indexes[0]));
             let head = candidate.block(indexes[0]);
-            let batch_result = RemoteFreeBatch::from_detached(
+            let batch_result = RemoteFreeBatch::from_detached::<P>(
                 candidate.page(),
                 head,
                 candidate.page().as_held().capacity(),
@@ -1098,7 +1104,7 @@ fn randomized_reference_algorithms_match_batch_transitions() {
             }
             let reference_block = reference_available_pop(reference.page());
             let available = AvailablePage::new_unchecked(candidate.page());
-            let (candidate_block, _) = available.pop_free_block();
+            let (candidate_block, _) = available.pop_free_block::<P>();
 
             assert_eq!(
                 reference_block,

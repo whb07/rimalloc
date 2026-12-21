@@ -5,6 +5,7 @@ use crate::allocator::os;
 use crate::allocator::page::model::SharedPage;
 use crate::allocator::scalar::{Bin, BlockSize, DirectBin, PaddedSize, RequestedSize, UsableSize};
 use crate::internal::{align_up, alloc_debug_assert, words_for_bytes};
+use crate::pal::Pal;
 
 #[inline(always)]
 pub(crate) fn direct_bin_from_size(size: usize) -> DirectBin {
@@ -174,7 +175,7 @@ pub(crate) fn direct_cache_start(bin: usize, direct_idx: usize) -> usize {
     start.min(direct_idx)
 }
 
-pub(crate) fn rounded_alloc_size_typed(size: RequestedSize) -> usize {
+pub(crate) fn rounded_alloc_size_typed<P: Pal>(size: RequestedSize) -> usize {
     let sz = size.get();
     if sz == 0 {
         return size_of::<usize>();
@@ -188,13 +189,13 @@ pub(crate) fn rounded_alloc_size_typed(size: RequestedSize) -> usize {
     if sz <= super::LARGE_MAX_OBJ_SIZE {
         bin_block_size(bin_from_padded(padded).as_usize())
     } else {
-        align_up(padded.get(), os::page_size())
+        align_up(padded.get(), os::page_size::<P>())
     }
 }
 
 #[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
-pub(crate) fn rounded_alloc_size(size: usize) -> usize {
-    rounded_alloc_size_typed(RequestedSize::new(size))
+pub(crate) fn rounded_alloc_size<P: Pal>(size: usize) -> usize {
+    rounded_alloc_size_typed::<P>(RequestedSize::new(size))
 }
 
 impl SharedPage {

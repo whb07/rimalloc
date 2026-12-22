@@ -319,7 +319,7 @@ pub(crate) unsafe fn process_done() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::allocator::thread_heap::ThreadHeapPtr;
     #[cfg(all(target_os = "linux", not(rimalloc_pal = "hooks")))]
     #[test]
@@ -328,16 +328,17 @@ mod tests {
         assert!(crate::allocator::os::can_use_large_page(1 << 30, 2 << 20));
     }
 
-    /// Reruns the named test of this module in a process of its own, with
-    /// `marker` set in its environment, and returns whether this is that process.
+    /// Reruns the test with this full path in a process of its own, with `marker`
+    /// and `envs` set in its environment, and returns whether this is that process.
     #[cfg(rimalloc_os_process)]
-    fn is_child_running(marker: &str, test: &str) -> bool {
+    pub(crate) fn is_child_running(marker: &str, test: &str, envs: &[(&str, &str)]) -> bool {
         if std::env::var_os(marker).is_some() {
             return true;
         }
         let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .env(marker, "1")
-            .args(["--exact", &std::format!("allocator::init::tests::{test}")])
+            .envs(envs.iter().copied())
+            .args(["--exact", test])
             .status()
             .expect("spawn test child");
         assert!(status.success(), "{test} child failed: {status}");
@@ -348,8 +349,8 @@ mod tests {
     #[test]
     fn interposed_allocation_uses_the_allocator_after_an_ordinary_teardown() {
         use super::{InterposedAlloc, interposed_alloc};
-        const TEST: &str = "interposed_allocation_uses_the_allocator_after_an_ordinary_teardown";
-        if !is_child_running("RIMALLOC_TEST_AFTER_DONE_CHILD", TEST) {
+        const TEST: &str = "allocator::init::tests::interposed_allocation_uses_the_allocator_after_an_ordinary_teardown";
+        if !is_child_running("RIMALLOC_TEST_AFTER_DONE_CHILD", TEST, &[]) {
             return;
         }
         unsafe {
@@ -376,9 +377,8 @@ mod tests {
     #[test]
     fn interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown() {
         use super::{InterposedAlloc, interposed_alloc};
-        const TEST: &str =
-            "interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown";
-        if !is_child_running("RIMALLOC_TEST_AFTER_DESTROY_CHILD", TEST) {
+        const TEST: &str = "allocator::init::tests::interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown";
+        if !is_child_running("RIMALLOC_TEST_AFTER_DESTROY_CHILD", TEST, &[]) {
             return;
         }
         unsafe {

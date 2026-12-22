@@ -10,8 +10,11 @@
 // their bindings unused.
 #![cfg_attr(miri, allow(dead_code))]
 
-#[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
-use core::ffi::c_ulong;
+#[cfg(any(
+    all(target_os = "linux", not(miri)),
+    all(target_arch = "aarch64", target_feature = "lse")
+))]
+pub(crate) use core::ffi::c_ulong;
 use core::ffi::{c_char, c_int, c_long, c_void};
 
 // The combinations every fact below has been checked for. A new one adds its
@@ -34,6 +37,8 @@ pub(crate) type pthread_key_t = core::ffi::c_uint;
 pub(crate) type pthread_key_t = c_int;
 
 // Kernel: errno.
+#[cfg(target_os = "linux")]
+pub(crate) const EPERM: c_int = 1;
 pub(crate) const EINTR: c_int = 4;
 pub(crate) const EAGAIN: c_int = 11;
 #[cfg(any(test, rimalloc_errno))]
@@ -57,13 +62,33 @@ pub(crate) const MADV_DONTNEED: c_int = 4;
 pub(crate) const MADV_FREE: c_int = 8;
 pub(crate) const MADV_HUGEPAGE: c_int = 14;
 pub(crate) const MADV_COLLAPSE: c_int = 25;
+// Kernel: NUMA memory policy (`include/uapi/linux/mempolicy.h`).
+#[cfg(target_os = "linux")]
+pub(crate) const MPOL_DEFAULT: c_int = 0;
+#[cfg(target_os = "linux")]
+pub(crate) const MPOL_PREFERRED: c_int = 1;
+#[cfg(target_os = "linux")]
+pub(crate) const MPOL_BIND: c_int = 2;
+#[cfg(target_os = "linux")]
+pub(crate) const MPOL_INTERLEAVE: c_int = 3;
+#[cfg(target_os = "linux")]
+pub(crate) const MPOL_LOCAL: c_int = 4;
+#[cfg(target_os = "linux")]
+pub(crate) const MPOL_PREFERRED_MANY: c_int = 5;
+#[cfg(target_os = "linux")]
+pub(crate) const MPOL_WEIGHTED_INTERLEAVE: c_int = 6;
+#[cfg(target_os = "linux")]
+pub(crate) const MPOL_F_MEMS_ALLOWED: c_int = 1 << 2;
+#[cfg(target_os = "linux")]
+pub(crate) const MPOL_MODE_FLAGS: c_int = (1 << 13) | (1 << 14) | (1 << 15);
 
 // Kernel: files, clocks, entropy, resource usage.
 pub(crate) const O_RDONLY: c_int = 0;
 pub(crate) const O_CLOEXEC: c_int = 0x80000;
-pub(crate) const R_OK: c_int = 4;
 pub(crate) type clockid_t = c_int;
-pub(crate) const CLOCK_MONOTONIC: clockid_t = 1;
+/// The monotonic clock as of the last timer tick (1 to 10 ms ago): read without
+/// the time stamp counter, for a quarter of the cost.
+pub(crate) const CLOCK_MONOTONIC_COARSE: clockid_t = 6;
 #[cfg(target_os = "linux")]
 pub(crate) const GRND_NONBLOCK: core::ffi::c_uint = 1;
 pub(crate) const RUSAGE_SELF: c_int = 0;
@@ -81,6 +106,13 @@ pub(crate) const FUTEX_WAKE_PRIVATE: c_int = 1 | 128;
 // Kernel: system call numbers.
 #[cfg(target_arch = "x86_64")]
 pub(crate) const SYS_futex: c_long = 202;
+#[cfg(target_os = "linux")]
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SYS_mbind: c_long = 237;
+#[cfg(target_os = "linux")]
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SYS_get_mempolicy: c_long = 239;
+#[cfg(target_os = "linux")]
 #[cfg(target_arch = "x86_64")]
 pub(crate) const SYS_getcpu: c_long = 309;
 #[cfg(target_os = "linux")]
@@ -89,6 +121,13 @@ pub(crate) const SYS_getrandom: c_long = 318;
 // aarch64 and riscv64 share the kernel's generic system call table.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) const SYS_futex: c_long = 98;
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) const SYS_mbind: c_long = 235;
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(crate) const SYS_get_mempolicy: c_long = 236;
+#[cfg(target_os = "linux")]
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) const SYS_getcpu: c_long = 168;
 #[cfg(target_os = "linux")]
@@ -167,7 +206,6 @@ unsafe extern "C" {
     pub(crate) fn read(fd: c_int, buf: *mut c_void, count: usize) -> ssize_t;
     pub(crate) fn write(fd: c_int, buf: *const c_void, count: usize) -> ssize_t;
     pub(crate) fn close(fd: c_int) -> c_int;
-    pub(crate) fn access(path: *const c_char, amode: c_int) -> c_int;
 
     #[cfg(target_os = "android")]
     pub(crate) fn getenv(name: *const c_char) -> *const c_char;
@@ -175,8 +213,11 @@ unsafe extern "C" {
     pub(crate) fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> c_int;
     pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
     pub(crate) fn sched_yield() -> c_int;
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sched_getcpu() -> c_int;
     #[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
     pub(crate) fn getauxval(kind: c_ulong) -> c_ulong;
+    #[cfg(target_os = "linux")]
     pub(crate) fn syscall(num: c_long, ...) -> c_long;
 
     pub(crate) fn pthread_key_create(

@@ -6,10 +6,12 @@ use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ops::ControlFlow;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
-use crate::allocator::arena::{Arena, ArenaPages, ArenaRingIter};
-use crate::allocator::config::{BIN_COUNT, MAX_ARENAS};
+use crate::allocator::arena::{
+    AllowPinned, Arena, ArenaPages, ArenaRingIter, MatchNuma, arena_matches_request,
+};
+use crate::allocator::config::{BIN_COUNT, MAX_ARENAS, MIB};
 use crate::allocator::free::free;
 use crate::allocator::init::{
     default_theap_safe, heap_main, heap_main_stats, main_theap_safe, theap_cached_set, thread_init,
@@ -21,7 +23,7 @@ use crate::allocator::page::{AbandonedPage, HeldPage, OwnedAbandonedPage, Page, 
 use crate::allocator::page_map;
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{
-    ArenaIndex, AtomicPurgeExpire, Bin, DiagnosticError, ThreadLocalKey,
+    ArenaIndex, AtomicPurgeExpire, Bin, DiagnosticError, NumaNode, ThreadLocalKey,
 };
 use crate::allocator::stats::AtomicStats;
 use crate::allocator::thread_heap::HeapThreadLinks;
@@ -30,6 +32,55 @@ use crate::internal::atomic::{AllocLock, AllocMutex};
 use crate::internal::intrusive::{IntrusiveLinks, IntrusiveList, Link};
 use crate::internal::{DEBUG_MODE, GUARDED_MODE, alloc_debug_assert};
 
+/// Abandoned-page counters are sharded per bin into one bucket for each NUMA
+/// node (`node % NUMA_NODE_BUCKETS`) and a last one for `NumaNode::Any`.
+const NUMA_NODE_BUCKETS: usize = 8;
+const NUMA_ABANDONED_ANY_BUCKET: usize = NUMA_NODE_BUCKETS;
+const NUMA_ABANDONED_BUCKETS: usize = NUMA_NODE_BUCKETS + 1;
+
+/// How much memory the abandoned pages of a bin may take up before a thread that
+/// found none on its own node takes another node's rather than fresh memory. In
+/// bytes, because pages are 64 KiB to 4 MiB: the bound holds for every bin.
+pub(crate) const ABANDONED_BACKLOG_BYTES: usize = 2 * MIB;
+
+/// Bit-packed immutable arena summary stored in [`Subproc::arena_meta`] so
+/// NUMA/pinned filtering reads 5 local cache lines instead of dereferencing
+/// remote-socket [`Arena`] headers.
+///
+/// Encoding: `0` = unpublished; bit 15 = published; bit 14 = `is_pinned`;
+/// bit 8 = `NumaNode::Any`; bits 0..8 = node ID (`0..=255`).
+const ARENA_META_PUBLISHED: u16 = 1 << 15;
+const ARENA_META_PINNED: u16 = 1 << 14;
+const ARENA_META_NUMA_ANY: u16 = 1 << 8;
+
+#[inline(always)]
+const fn encode_arena_meta(numa_node: NumaNode, is_pinned: bool) -> u16 {
+    let numa_bits = match numa_node {
+        NumaNode::Any => ARENA_META_NUMA_ANY,
+        NumaNode::Node(n) => n as u16,
+    };
+    ARENA_META_PUBLISHED | (if is_pinned { ARENA_META_PINNED } else { 0 }) | numa_bits
+}
+
+#[inline(always)]
+const fn decode_arena_meta(raw: u16) -> Option<(NumaNode, bool)> {
+    if (raw & ARENA_META_PUBLISHED) == 0 {
+        return None;
+    }
+    let is_pinned = (raw & ARENA_META_PINNED) != 0;
+    let numa_node = if (raw & ARENA_META_NUMA_ANY) != 0 {
+        NumaNode::Any
+    } else {
+        NumaNode::Node((raw & 0x00FF) as u8)
+    };
+    Some((numa_node, is_pinned))
+}
+
+/// Cache-line-isolated purge timer so concurrent purge writes do not false-share
+/// with read-mostly subprocess counters (`heap_count`, `arena_reserve_lock`).
+#[repr(C, align(64))]
+struct AlignedPurgeExpire(AtomicPurgeExpire);
+
 /// Process-wide allocator state. `#[repr(C)]` keeps each lock adjacent to the
 /// list head it protects and prevents `#[repr(Rust)]` from packing all
 /// `AllocLock` fields onto a single cache line on Unix.
@@ -37,18 +88,21 @@ use crate::internal::{DEBUG_MODE, GUARDED_MODE, alloc_debug_assert};
 pub struct Subproc {
     arena_count: AtomicUsize,
     arenas: [AtomicPtr<Arena>; MAX_ARENAS],
+    arena_meta: [AtomicU16; MAX_ARENAS],
     arena_reserve_lock: AllocLock,
-    purge_expire: AtomicPurgeExpire,
     heaps: AllocMutex<IntrusiveList<SubprocHeapLinks>>,
     thread_total_count: AtomicUsize,
     heap_count: AtomicUsize,
     heap_total_count: AtomicUsize,
+    purge_expire: AlignedPurgeExpire,
     stats: AtomicStats,
 }
 
 /// Per-heap metadata shared across threads. `#[repr(C)]` keeps each lock on the
 /// same cache line as the list it guards, separates independent locks across
-/// cache lines, and keeps hot `abandoned_count[1]` off read-mostly cache line 0.
+/// cache lines, and shards abandoned counts by NUMA bucket so idle remote
+/// abandoned pages do not trigger local arena scans or cross-socket RFOs.
+/// The counts start past cache line 0, which every arena walk reads.
 ///
 /// Once a heap is published only its atomics, the lists under its locks, and
 /// its subprocess-list links change, so a live heap is read through `&HeapMeta`.
@@ -63,7 +117,8 @@ pub struct HeapMeta {
     prev: UnsafeCell<Link<HeapMeta>>,
     theap: Option<ThreadLocalKey>,
     theaps: AllocMutex<IntrusiveList<HeapThreadLinks>>,
-    abandoned_count: [AtomicUsize; BIN_COUNT],
+    _line0_pad: [u8; 8],
+    abandoned_count: [[AtomicU32; BIN_COUNT]; NUMA_ABANDONED_BUCKETS],
     os_abandoned_pages: AllocMutex<IntrusiveList<OsAbandonedLinks>>,
     arena_pages: [AtomicPtr<ArenaPages>; MAX_ARENAS],
     arena_pages_lock: AllocLock,
@@ -111,12 +166,13 @@ impl Subproc {
         Self {
             arena_count: AtomicUsize::new(0),
             arenas: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
+            arena_meta: [const { AtomicU16::new(0) }; MAX_ARENAS],
             arena_reserve_lock: AllocLock::new(),
-            purge_expire: AtomicPurgeExpire::unscheduled(),
             heaps: AllocMutex::new(IntrusiveList::new()),
             thread_total_count: AtomicUsize::new(1),
             heap_count: AtomicUsize::new(0),
             heap_total_count: AtomicUsize::new(0),
+            purge_expire: AlignedPurgeExpire(AtomicPurgeExpire::unscheduled()),
             stats: AtomicStats::new(),
         }
     }
@@ -133,7 +189,9 @@ impl HeapMeta {
             prev: UnsafeCell::new(None),
             theap: None,
             theaps: AllocMutex::new(IntrusiveList::new()),
-            abandoned_count: [const { AtomicUsize::new(0) }; BIN_COUNT],
+            _line0_pad: [0; 8],
+            abandoned_count: [const { [const { AtomicU32::new(0) }; BIN_COUNT] };
+                NUMA_ABANDONED_BUCKETS],
             os_abandoned_pages: AllocMutex::new(IntrusiveList::new()),
             arena_pages: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
             arena_pages_lock: AllocLock::new(),
@@ -177,6 +235,45 @@ impl Subproc {
         &self.arenas[idx.get() as usize]
     }
 
+    /// Publishes an arena's immutable `(numa_node, is_pinned)` summary in the
+    /// compact side-table after its pointer slot is published.
+    #[inline(always)]
+    pub(crate) fn set_arena_meta(&self, idx: ArenaIndex, numa_node: NumaNode, is_pinned: bool) {
+        self.arena_meta[idx.get() as usize]
+            .store(encode_arena_meta(numa_node, is_pinned), Ordering::Release);
+    }
+
+    #[cfg(rimalloc_os_process)]
+    #[inline(always)]
+    pub(crate) fn clear_arena_meta(&self, idx: ArenaIndex) {
+        self.arena_meta[idx.get() as usize].store(0, Ordering::Release);
+    }
+
+    /// Checks whether slot `idx` holds a published arena matching `(match_numa,
+    /// numa_node, allow_pinned)` without dereferencing remote-NUMA arena headers
+    /// on the steady-state path.
+    #[inline]
+    pub(crate) fn arena_slot_matches(
+        &self,
+        idx: ArenaIndex,
+        match_numa: MatchNuma,
+        numa_node: NumaNode,
+        allow_pinned: AllowPinned,
+    ) -> bool {
+        let raw = self.arena_meta[idx.get() as usize].load(Ordering::Acquire);
+        if let Some((arena_numa, is_pinned)) = decode_arena_meta(raw) {
+            return arena_matches_request(
+                arena_numa,
+                is_pinned,
+                match_numa,
+                numa_node,
+                allow_pinned,
+            );
+        }
+        self.arena_at(idx)
+            .is_some_and(|arena| arena.matches_request(match_numa, numa_node, allow_pinned))
+    }
+
     #[inline(always)]
     pub(crate) fn arena_count_cell(&self) -> &AtomicUsize {
         &self.arena_count
@@ -184,7 +281,7 @@ impl Subproc {
 
     #[inline(always)]
     pub(crate) fn purge_expire_cell(&self) -> &AtomicPurgeExpire {
-        &self.purge_expire
+        &self.purge_expire.0
     }
 
     #[inline(always)]
@@ -274,9 +371,70 @@ impl HeapMeta {
         &self.stats
     }
 
+    /// The bucket that counts the abandoned pages of arenas on `arena_numa`.
     #[inline(always)]
-    pub(crate) fn abandoned_count_cell(&self, bin: Bin) -> &AtomicUsize {
-        &self.abandoned_count[bin.as_usize()]
+    const fn abandoned_bucket(arena_numa: NumaNode) -> usize {
+        match arena_numa {
+            NumaNode::Any => NUMA_ABANDONED_ANY_BUCKET,
+            NumaNode::Node(n) => n as usize % NUMA_NODE_BUCKETS,
+        }
+    }
+
+    /// Counts a page abandoned in an arena on `arena_numa` (the node of the
+    /// page's arena, not of the calling thread).
+    #[inline(always)]
+    pub(crate) fn inc_abandoned_count(&self, bin: Bin, arena_numa: NumaNode) {
+        self.abandoned_count[Self::abandoned_bucket(arena_numa)][bin.as_usize()]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Undoes [`Self::inc_abandoned_count`] for the same arena node.
+    #[inline(always)]
+    pub(crate) fn dec_abandoned_count(&self, bin: Bin, arena_numa: NumaNode) {
+        self.abandoned_count[Self::abandoned_bucket(arena_numa)][bin.as_usize()]
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Fast pre-filter before scanning arenas for an abandoned page in `bin`:
+    /// checks only the NUMA buckets that could hold a matching arena so idle
+    /// abandoned pages on other sockets never trigger remote arena scans.
+    #[inline]
+    pub(crate) fn has_abandoned(
+        &self,
+        bin: Bin,
+        numa_node: NumaNode,
+        match_numa: MatchNuma,
+    ) -> bool {
+        let any_in = |bucket: usize| {
+            self.abandoned_count[bucket][bin.as_usize()].load(Ordering::Relaxed) != 0
+        };
+        match numa_node {
+            NumaNode::Any if os::numa_node_count() <= 1 => any_in(NUMA_ABANDONED_ANY_BUCKET),
+            NumaNode::Any => (0..NUMA_ABANDONED_BUCKETS).any(any_in),
+            NumaNode::Node(_) if match_numa.get() => {
+                any_in(Self::abandoned_bucket(numa_node)) || any_in(NUMA_ABANDONED_ANY_BUCKET)
+            }
+            // `MatchNuma(false)` never matches `NumaNode::Any` arenas; check all
+            // node buckets, since nodes that share a bucket cannot be told apart.
+            NumaNode::Node(_) => (0..NUMA_NODE_BUCKETS).any(any_in),
+        }
+    }
+
+    /// Whether so many abandoned pages of `bin` lie idle that a thread which
+    /// found none on its own node should take another node's. Without this, work
+    /// that moves to another node leaves its half-empty pages behind for as long
+    /// as they hold a live block, once for every node it visits.
+    #[inline]
+    pub(crate) fn has_abandoned_backlog(&self, bin: Bin, page_size: usize) -> bool {
+        self.abandoned_total(bin).saturating_mul(page_size) >= ABANDONED_BACKLOG_BYTES
+    }
+
+    pub(crate) fn abandoned_total(&self, bin: Bin) -> usize {
+        let b = bin.as_usize();
+        self.abandoned_count
+            .iter()
+            .map(|bucket| bucket[b].load(Ordering::Relaxed) as usize)
+            .sum()
     }
 
     #[inline(always)]
@@ -650,7 +808,7 @@ impl DrainedHeap {
                     alloc_debug_assert!(false);
                     continue;
                 };
-                alloc_debug_assert!(heap.abandoned_count_cell(bin).load(Ordering::Relaxed) == 0);
+                alloc_debug_assert!(heap.abandoned_total(bin) == 0);
             }
         }
     }

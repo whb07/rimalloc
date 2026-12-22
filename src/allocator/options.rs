@@ -55,6 +55,7 @@ pub(crate) enum OptionId {
     MinimalPurgeSize,
     ArenaMaxObjectSize,
     ArenaIsNumaLocal,
+    ArenaNumaBind,
 }
 
 impl OptionId {

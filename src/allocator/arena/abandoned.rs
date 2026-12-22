@@ -208,9 +208,7 @@ impl OwnedAbandonedPage<Unpublished> {
             let was_clear = arena_pages.abandoned(bin).set_bit(slice_index);
             let _ = was_clear;
             alloc_debug_assert!(was_clear);
-            heap_ptr
-                .abandoned_count_cell(bin)
-                .fetch_add(1, Ordering::Relaxed);
+            heap_ptr.inc_abandoned_count(bin, membership.arena().numa_node());
         } else if !is_arena {
             // SAFETY: `heap` owns this live detached non-arena page; tracking
             // every OS-backed abandoned page guarantees `Heap::drop` and
@@ -299,9 +297,7 @@ impl OwnedAbandonedPage<Published> {
             unsafe { page_ptr.clear_abandoned_mapped() };
             model_event!(Unmap, page_ptr.addr());
             // Decremented after the bitmap removal above.
-            heap_ptr
-                .abandoned_count_cell(bin)
-                .fetch_sub(1, Ordering::Relaxed);
+            heap_ptr.dec_abandoned_count(bin, membership.arena().numa_node());
         } else if !is_arena {
             // SAFETY: `heap` owns this live claimed non-arena page; the helper
             // serializes removal from its OS-abandoned list before claim release.

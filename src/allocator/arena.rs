@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::allocator::block::ThreadFreeWord;
 use crate::allocator::config::{
-    ARENA_MAX_SIZE, ARENA_MIN_OBJ_SIZE, BIN_COUNT, MIB, PAGE_ALIGN, PAGE_MAX_OVERALLOC_ALIGN,
-    PAGE_MAX_START_BLOCK_ALIGN2, PAGE_MIN_COMMIT_SIZE,
+    ARENA_MAX_SIZE, ARENA_MIN_OBJ_SIZE, BIN_COUNT, MAX_ARENAS, MIB, PAGE_ALIGN,
+    PAGE_MAX_OVERALLOC_ALIGN, PAGE_MAX_START_BLOCK_ALIGN2, PAGE_MIN_COMMIT_SIZE,
 };
 use crate::allocator::heap::{HeapRef, Subproc};
 use crate::allocator::init::is_preloading;
@@ -67,12 +67,14 @@ pub(crate) use metadata::max_slice_count;
 pub(crate) use model::set_slice_count_for_test;
 pub(crate) use model::{
     AllowPinned, Arena, ArenaAllocation, ArenaPages, ArenaPagesRef, ArenaRef, MatchNuma,
-    PageArenaMembership, SliceRange,
+    PageArenaMembership, SliceRange, arena_matches_request,
 };
 #[cfg(rimalloc_pal = "hooks")]
 pub(crate) use os_memory::manage_os_memory;
-use os_memory::{ArenaOsAllocRequest, arena_os_alloc_aligned};
+use os_memory::{ARENA_RESERVE_MAX_COUNT, ArenaOsAllocRequest, arena_os_alloc_aligned};
 pub(crate) use os_memory::{eager_commit_enabled, reserve_os_memory};
+#[cfg(all(test, rimalloc_os_process, not(miri)))]
+pub(crate) use purge::{GROWTH_STEP_SLICES, IDLE_ELSEWHERE_SLICES};
 pub(crate) use purge::{PurgeMode, VisitScope, free_slices, on_purge_delay_changed};
 
 fn arena_max_object_size() -> usize {
@@ -563,17 +565,19 @@ impl ArenaRef {
         Some((p, claim.publish()))
     }
 
-    fn matches_request(
+    pub(crate) fn matches_request(
         self,
         match_numa: MatchNuma,
         numa_node: NumaNode,
         allow_pinned: AllowPinned,
     ) -> bool {
-        if !allow_pinned.get() && self.memid().is_pinned() {
-            return false;
-        }
-        let arena_numa = self.numa_node();
-        arena_numa.is_suitable_for(numa_node) == match_numa.get()
+        arena_matches_request(
+            self.numa_node(),
+            self.memid().is_pinned(),
+            match_numa,
+            numa_node,
+            allow_pinned,
+        )
     }
 }
 
@@ -611,6 +615,29 @@ fn arena_start_index(
     unsafe { ArenaIndex::new_unchecked(start as u16) }
 }
 
+/// Where `heap`'s walk over `count` arenas begins: `(cycle, start)`, for a
+/// walk that rotates the first `cycle = count - 1` of them to begin at
+/// `start` and visits the last one last. `None` if `count` is no arena count.
+fn ring_start(heap: HeapRef<'_>, tseq: usize, count: usize) -> Option<(usize, usize)> {
+    let cycle = count.saturating_sub(1);
+    let cycle_idx = ArenaIndex::from_usize(cycle)?;
+    let hcount = heap.subproc().heap_count_cell().load(Ordering::Relaxed);
+    let start = arena_start_index(heap.heap_seq(), hcount, tseq, cycle_idx);
+    Some((cycle, start.get() as usize))
+}
+
+/// The `i`-th position of the walk that [`ring_start`] describes.
+#[inline(always)]
+const fn ring_position(i: usize, cycle: usize, start: usize) -> usize {
+    if i >= cycle {
+        i
+    } else if i + start >= cycle {
+        i + start - cycle
+    } else {
+        i + start
+    }
+}
+
 /// Zero-cost ring iterator over a subprocess's published arena registry in
 /// allocation or purge preference order.
 pub(super) struct ArenaRingIter {
@@ -637,17 +664,11 @@ impl ArenaRingIter {
     /// The iterator keeps the subprocess, not the heap.
     pub(super) fn for_heap(heap: HeapRef<'_>, tseq: usize) -> Self {
         let subproc = heap.subproc();
-        let (hseq, hcount) = (
-            heap.heap_seq(),
-            subproc.heap_count_cell().load(Ordering::Relaxed),
-        );
         let count = subproc.arena_count(Ordering::Relaxed);
-        let cycle = count.saturating_sub(1);
-        let Some(arena_cycle_idx) = ArenaIndex::from_usize(cycle) else {
+        let Some((cycle, start)) = ring_start(heap, tseq, count) else {
             alloc_debug_assert!(false);
             return Self::empty();
         };
-        let start = arena_start_index(hseq, hcount, tseq, arena_cycle_idx).get() as usize;
         Self {
             subproc: Some(subproc),
             count,
@@ -678,15 +699,7 @@ impl Iterator for ArenaRingIter {
         while self.offset < self.count {
             let i = self.offset;
             self.offset += 1;
-            let idx = if i < self.cycle {
-                let mut idx = i + self.start;
-                if idx >= self.cycle {
-                    idx -= self.cycle;
-                }
-                idx
-            } else {
-                i
-            };
+            let idx = ring_position(i, self.cycle, self.start);
             let Some(arena_idx) = ArenaIndex::from_usize(idx) else {
                 alloc_debug_assert!(false);
                 continue;
@@ -699,23 +712,115 @@ impl Iterator for ArenaRingIter {
     }
 }
 
-/// Iterate arenas matching the requested pinned and NUMA policy.
-fn suitable_arenas(
+/// Visits arenas matching `(match_numa, numa_node, allow_large)` in uniform
+/// per-node ring order and returns the first `Some` produced by `visit`.
+///
+/// On the unrestricted single-node fast path, iterates `ArenaRingIter` directly
+/// with zero stack filtering array. On filtered/multi-node paths, filters via
+/// [`Subproc::arena_slot_matches`] (zero remote-socket arena header reads) and
+/// applies [`arena_start_index`] over the matching subset for uniform per-node
+/// distribution.
+#[inline]
+fn find_suitable_arena<T>(
     heap: HeapRef<'_>,
     tseq: usize,
-    match_numa: bool,
+    match_numa: MatchNuma,
     numa_node: NumaNode,
     allow_large: bool,
-) -> impl Iterator<Item = ArenaRef> {
-    let match_numa = MatchNuma::new(match_numa);
+    visit: impl FnMut(ArenaRef) -> Option<T>,
+) -> Option<T> {
+    if numa_node.is_any() && allow_large && match_numa.get() {
+        return ArenaRingIter::for_heap(heap, tseq).find_map(visit);
+    }
+    find_suitable_arena_filtered(heap, tseq, match_numa, numa_node, allow_large, visit)
+}
+
+#[inline(never)]
+fn find_suitable_arena_filtered<T>(
+    heap: HeapRef<'_>,
+    tseq: usize,
+    match_numa: MatchNuma,
+    numa_node: NumaNode,
+    allow_large: bool,
+    visit: impl FnMut(ArenaRef) -> Option<T>,
+) -> Option<T> {
+    let subproc = heap.subproc();
+    let total = subproc.arena_count(Ordering::Acquire);
     let allow_pinned = AllowPinned::new(allow_large);
-    ArenaRingIter::for_heap(heap, tseq)
-        .filter(move |&arena| arena.matches_request(match_numa, numa_node, allow_pinned))
+    let mut matching = [ArenaIndex::new(0)?; MAX_ARENAS];
+    let mut count = 0usize;
+    for arena_idx in ArenaIndex::iter_up_to(total) {
+        if subproc.arena_slot_matches(arena_idx, match_numa, numa_node, allow_pinned) {
+            matching[count] = arena_idx;
+            count += 1;
+        }
+    }
+    // `count <= MAX_ARENAS`, so there is always a start.
+    let (cycle, start) = ring_start(heap, tseq, count)?;
+    (0..count)
+        .filter_map(|i| subproc.arena_at(matching[ring_position(i, cycle, start)]))
+        .find_map(visit)
+}
+
+/// Returns whether an arena published in `since..current` matches
+/// `(numa_node, allow_large)` and has room for `slice_count` slices at all.
+/// A claim can still miss (it does not cross bitmap chunks, and others may
+/// fill the arena first); the caller then reserves its own.
+fn has_suitable_arena_since(
+    subproc: &'static Subproc,
+    since: usize,
+    current: usize,
+    slice_count: SliceCount,
+    numa_node: NumaNode,
+    allow_large: bool,
+) -> bool {
+    let needed = slice_count.get() as usize;
+    let allow_pinned = AllowPinned::new(allow_large);
+    ArenaIndex::iter_up_to(current)
+        .skip(since)
+        .filter_map(|i| subproc.arena_at(i))
+        .any(|arena| {
+            arena.matches_request(MatchNuma::new(true), numa_node, allow_pinned)
+                && (arena.slice_count().get() as usize).saturating_sub(arena.info_slices())
+                    >= needed
+        })
+}
+
+/// Which backing sources `alloc_fresh_page_backing` may draw from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageBackingScope {
+    /// Unrestricted (`NumaNode::Any` or singleton pages): local arenas + local
+    /// reservation, foreign arenas if needed, then raw OS fallback.
+    AnyArenaAndOs,
+    /// Multi-node regular page pass 1: local arenas + local reservation only
+    /// (leaves foreign abandoned reclaim ahead of foreign slices and raw OS).
+    LocalArenaOnly,
+    /// Multi-node regular page pass 2 (after foreign abandoned reclaim failed):
+    /// foreign arenas, then raw OS fallback.
+    ForeignArenaAndOs,
 }
 
 impl HeapRef<'_> {
-    /// Allocate from the first suitable arena of this heap that has room.
-    fn try_find_free_arena(
+    /// Allocate from the first arena matching `match_numa` that has room.
+    fn try_find_free_arena_matching(
+        self,
+        slice_count: SliceCount,
+        commit: bool,
+        allow_large: bool,
+        tseq: usize,
+        numa_node: NumaNode,
+        match_numa: MatchNuma,
+    ) -> Option<(NonNull<u8>, ArenaAllocation)> {
+        find_suitable_arena(self, tseq, match_numa, numa_node, allow_large, |arena| {
+            let (start, allocation) = arena.try_alloc_at(slice_count, commit, tseq)?;
+            arena.note_growth(allocation.range());
+            Some((start, allocation))
+        })
+    }
+
+    /// Allocate from a NUMA-local arena of this heap, reserving a fresh local
+    /// arena when needed (without falling back to foreign NUMA arenas).
+    fn try_alloc_arena_local(
         self,
         slice_count: SliceCount,
         commit: bool,
@@ -723,18 +828,77 @@ impl HeapRef<'_> {
         tseq: usize,
         numa_node: NumaNode,
     ) -> Option<(NonNull<u8>, ArenaAllocation)> {
-        let found = suitable_arenas(self, tseq, true, numa_node, allow_large)
-            .find_map(|arena| arena.try_alloc_at(slice_count, commit, tseq));
-        if found.is_some() || numa_node.is_any() {
-            return found;
+        let subproc = self.subproc();
+        // Snapshot `arena_count` before scanning so a concurrent reservation
+        // racing with Step 1 is noticed under the reserve lock instead of
+        // causing a duplicate reservation.
+        let mut arena_count = subproc.arena_count(Ordering::Acquire);
+        let claim_local = || {
+            self.try_find_free_arena_matching(
+                slice_count,
+                commit,
+                allow_large,
+                tseq,
+                numa_node,
+                MatchNuma::new(true),
+            )
+        };
+
+        // 1. Fast path: claim from an existing arena suitable for `numa_node`.
+        if let Some(found) = claim_local() {
+            return Some(found);
+        }
+        if is_preloading() || options::disallow_os_alloc() {
+            return None;
         }
 
-        suitable_arenas(self, tseq, false, numa_node, allow_large)
-            .find_map(|arena| arena.try_alloc_at(slice_count, commit, tseq))
+        // 2. Reserve a new arena for `numa_node` (while the registry has room)
+        //    instead of stealing from a foreign NUMA node.
+        while arena_count <= ARENA_RESERVE_MAX_COUNT {
+            let published_meanwhile = {
+                let _lock = subproc.arena_reserve_lock().lock();
+                let current_count = subproc.arena_count(Ordering::Acquire);
+                let published = has_suitable_arena_since(
+                    subproc,
+                    arena_count,
+                    current_count,
+                    slice_count,
+                    numa_node,
+                    allow_large,
+                );
+                if !published {
+                    // SAFETY: the reserve lock and function contract keep the subprocess
+                    // registry/stats live; reserve callbacks remain valid and non-unwinding
+                    // for the synchronous growth attempt.
+                    unsafe {
+                        subproc.reserve_arena(
+                            ReservedBytes::new(size_of_slices(slice_count.get() as usize)),
+                            numa_node,
+                            allow_large,
+                        )
+                    }
+                    .ok()?;
+                }
+                arena_count = current_count;
+                published
+            };
+
+            // 3. Claim from the arena published just now, by this thread or another.
+            if let Some(found) = claim_local() {
+                return Some(found);
+            }
+            // Another thread's arena filled before this one reached it: look
+            // again from there, and reserve our own if nothing else appeared.
+            if !published_meanwhile {
+                return None;
+            }
+        }
+        None
     }
 
-    /// Allocate from an arena of this heap, reserving a new arena if none has
-    /// room.
+    /// Allocate from the arenas that `scope` allows: a NUMA-local one, reserving it
+    /// when needed, before a foreign one, which serves when the arena cap or a failed
+    /// reservation leaves no local room.
     fn try_alloc_arena(
         self,
         slice_count: SliceCount,
@@ -742,44 +906,29 @@ impl HeapRef<'_> {
         allow_large: bool,
         tseq: usize,
         numa_node: NumaNode,
+        scope: PageBackingScope,
     ) -> Option<(NonNull<u8>, ArenaAllocation)> {
         if (slice_count.get() as usize).saturating_mul(ARENA_SLICE_SIZE) > ARENA_MAX_SIZE {
             return None;
         }
-        if let Some((p, allocation)) =
-            self.try_find_free_arena(slice_count, commit, allow_large, tseq, numa_node)
-        {
-            return Some((p, allocation));
-        }
-        if is_preloading() {
-            return None;
-        }
-        if options::disallow_os_alloc() {
-            return None;
-        }
-
-        let subproc = self.subproc();
-        let arena_count = subproc.arena_count(Ordering::Relaxed);
-        {
-            let _lock = subproc.arena_reserve_lock().lock();
-            // SAFETY: the held reserve lock stabilizes registry growth while the live subprocess count
-            // is compared with the pre-lock snapshot.
-            if arena_count == subproc.arena_count(Ordering::Relaxed) {
-                // SAFETY: the reserve lock and function contract keep the subprocess registry/stats live;
-                // reserve callbacks remain valid and non-unwinding for the synchronous growth attempt.
-                // A failed reservation leaves the second claim below to fail or to find an
-                // arena another thread reserved meanwhile.
-                let _ = unsafe {
-                    subproc.reserve_arena(
-                        ReservedBytes::new(size_of_slices(slice_count.get() as usize)),
-                        NumaNode::Any,
-                        allow_large,
-                    )
-                };
+        if scope != PageBackingScope::ForeignArenaAndOs {
+            let local =
+                self.try_alloc_arena_local(slice_count, commit, allow_large, tseq, numa_node);
+            if local.is_some() || scope == PageBackingScope::LocalArenaOnly {
+                return local;
             }
         }
-
-        self.try_find_free_arena(slice_count, commit, allow_large, tseq, numa_node)
+        if numa_node.is_any() {
+            return None;
+        }
+        self.try_find_free_arena_matching(
+            slice_count,
+            commit,
+            allow_large,
+            tseq,
+            numa_node,
+            MatchNuma::new(false),
+        )
     }
 
     /// # Safety
@@ -793,6 +942,7 @@ impl HeapRef<'_> {
         alignment: usize,
         commit: bool,
         allow_large: bool,
+        numa_node: NumaNode,
     ) -> Option<OsAllocation> {
         alloc_debug_assert!(size > 0);
 
@@ -804,8 +954,14 @@ impl HeapRef<'_> {
                 && req_size.get() <= arena_max_object_size()
                 && req_align_raw <= ARENA_SLICE_ALIGN
                 && let Some(slice_count) = SliceCount::from_usize(slices_for_size(req_size.get()))
-                && let Some((p, allocation)) =
-                    self.try_alloc_arena(slice_count, commit, allow_large, 0, NumaNode::Any)
+                && let Some((p, allocation)) = self.try_alloc_arena(
+                    slice_count,
+                    commit,
+                    allow_large,
+                    0,
+                    numa_node,
+                    PageBackingScope::AnyArenaAndOs,
+                )
             {
                 return Some(OsAllocation {
                     ptr: p,
@@ -822,6 +978,7 @@ impl HeapRef<'_> {
                     size,
                     alignment,
                     align_offset: 0,
+                    numa_node,
                 },
                 commit,
                 allow_large,
@@ -831,14 +988,16 @@ impl HeapRef<'_> {
 }
 
 impl<'t> HeapToken<'t> {
-    /// Search the current heap's suitable arenas for a matching abandoned page and
-    /// return its claimed ownership capability.
+    /// Search the current heap's arenas matching `match_numa` for an abandoned
+    /// page and return its claimed ownership capability.
     /// The pages of a bin all have its block size, which is at least
     /// `block_size`; `slice_count` is only checked against in debug builds.
     fn try_find_abandoned_page(
         &mut self,
         slice_count: SliceCount,
         block_size: BlockSize,
+        numa_node: NumaNode,
+        match_numa: MatchNuma,
     ) -> Option<OwnedAbandonedPage<Unpublished>> {
         let Some(heap_ptr) = self.heap() else {
             alloc_debug_assert!(false);
@@ -849,25 +1008,18 @@ impl<'t> HeapToken<'t> {
 
         let bin = bin_from_block_size(block_size);
         alloc_debug_assert!(bin.as_usize() < BIN_COUNT);
-        if heap_ptr.abandoned_count_cell(bin).load(Ordering::Relaxed) == 0 {
+        if !heap_ptr.has_abandoned(bin, numa_node, match_numa) {
             return None;
         }
 
-        let any_numa = NumaNode::Any;
-        for arena in suitable_arenas(heap_ptr, tseq, true, any_numa, true) {
-            let Some(arena_pages) = heap_ptr.arena_pages(arena) else {
-                continue;
-            };
-            let Some(slice_index) = arena_pages.find_and_claim_abandoned(bin, tseq) else {
-                continue;
-            };
+        find_suitable_arena(heap_ptr, tseq, match_numa, numa_node, true, |arena| {
+            let arena_pages = heap_ptr.arena_pages(arena)?;
+            let slice_index = arena_pages.find_and_claim_abandoned(bin, tseq)?;
             // SAFETY: the live bitmap's atomic claim transfers ownership of
             // one matching abandoned page; this epoch projects and records it.
             let owned_page = unsafe {
                 let page = arena.page_at_slice(slice_index);
-                heap_ptr
-                    .abandoned_count_cell(bin)
-                    .fetch_sub(1, Ordering::Relaxed);
+                heap_ptr.dec_abandoned_count(bin, arena.numa_node());
                 let stats = self.stats();
                 stats.pages_reclaim_on_alloc.increase(1);
                 stats.pages_abandoned.decrease(1);
@@ -901,14 +1053,13 @@ impl<'t> HeapToken<'t> {
                 alloc_debug_assert!(page_ptr.block_size().get() == block_size.get());
                 alloc_debug_assert!(!page_ptr.is_full());
             }
-            return Some(owned_page);
-        }
-        None
+            Some(owned_page)
+        })
     }
 
-    /// Arena slices when the request fits an arena (claimed from one of this
-    /// heap's arenas, reserving a new arena if needed), else an OS allocation
-    /// aligned for `block_alignment`. The page bit is set in the heap's table.
+    /// Arena slices when the request fits an arena (according to `scope`), else
+    /// an OS allocation aligned for `block_alignment` (unless `scope` is
+    /// [`PageBackingScope::LocalArenaOnly`]). The page bit is set in the heap's table.
     // `&mut` is the token's exclusivity: it changes the heap's page tables.
     #[allow(clippy::needless_pass_by_ref_mut)]
     fn alloc_fresh_page_backing(
@@ -916,13 +1067,14 @@ impl<'t> HeapToken<'t> {
         slice_count: SliceCount,
         block_alignment: Option<Alignment>,
         commit: bool,
+        numa_node: NumaNode,
+        scope: PageBackingScope,
     ) -> Option<PendingFreshPage<'t>> {
         let block_alignment = block_alignment.map_or(0, Alignment::get);
         let os_align = block_alignment > PAGE_MAX_OVERALLOC_ALIGN;
         let allow_large = true;
         let page_alignment = ARENA_SLICE_ALIGN;
         let tld = self.tld();
-        let numa_node = tld.numa_node();
 
         let slice_count_usize = slice_count.get() as usize;
         let alloc_size = size_of_slices(slice_count_usize);
@@ -935,8 +1087,14 @@ impl<'t> HeapToken<'t> {
                 return None;
             };
             let thread_seq = tld.thread_seq();
-            let arena_allocation =
-                heap_ptr.try_alloc_arena(slice_count, commit, allow_large, thread_seq, numa_node);
+            let arena_allocation = heap_ptr.try_alloc_arena(
+                slice_count,
+                commit,
+                allow_large,
+                thread_seq,
+                numa_node,
+                scope,
+            );
             if let Some((arena_start, allocation)) = arena_allocation {
                 let arena = allocation.arena();
                 let memid = allocation.memid();
@@ -959,19 +1117,19 @@ impl<'t> HeapToken<'t> {
 
         let pending = if let Some(pending) = arena_pending {
             pending
+        } else if scope == PageBackingScope::LocalArenaOnly {
+            return None;
         } else {
-            let request = if os_align {
-                ArenaOsAllocRequest {
-                    size: alloc_size,
-                    alignment: block_alignment,
-                    align_offset: page_alignment,
-                }
+            let (alignment, align_offset) = if os_align {
+                (block_alignment, page_alignment)
             } else {
-                ArenaOsAllocRequest {
-                    size: alloc_size,
-                    alignment: page_alignment,
-                    align_offset: 0,
-                }
+                (page_alignment, 0)
+            };
+            let request = ArenaOsAllocRequest {
+                size: alloc_size,
+                alignment,
+                align_offset,
+                numa_node,
             };
             // OS-backed fallback pages do not support arena slice-level
             // commit-on-demand, so always request committed backing here.
@@ -1041,13 +1199,16 @@ impl HeapToken<'_> {
         block_size: BlockSize,
         block_alignment: Option<Alignment>,
         commit: bool,
+        numa_node: NumaNode,
+        scope: PageBackingScope,
     ) -> Option<PageHandle<Uninit>> {
         let block_size_raw = block_size.get();
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
         let os_align = block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN;
         let slice_count_usize = slice_count.get() as usize;
         let alloc_size = size_of_slices(slice_count_usize);
-        let mut pending = self.alloc_fresh_page_backing(slice_count, block_alignment, commit)?;
+        let mut pending =
+            self.alloc_fresh_page_backing(slice_count, block_alignment, commit, numa_node, scope)?;
         let slice_start = pending.start();
         let mut memid = pending.memid();
 
@@ -1258,8 +1419,30 @@ impl HeapToken<'_> {
         &mut self,
         slice_count: SliceCount,
         block_size: BlockSize,
+        numa_node: NumaNode,
     ) -> Option<ArenaPageAllocation<'h>> {
-        if let Some(page) = self.try_find_abandoned_page(slice_count, block_size) {
+        // 1. Local abandoned page (or any abandoned page on single-node).
+        if let Some(page) =
+            self.try_find_abandoned_page(slice_count, block_size, numa_node, MatchNuma::new(true))
+        {
+            return Some(ArenaPageAllocation::Claimed(page));
+        }
+
+        // 2. Another node's abandoned page, once many of this size lie idle.
+        if !numa_node.is_any()
+            && self.heap().is_some_and(|heap| {
+                heap.has_abandoned_backlog(
+                    bin_from_block_size(block_size),
+                    size_of_slices(slice_count.get() as usize),
+                )
+            })
+            && let Some(page) = self.try_find_abandoned_page(
+                slice_count,
+                block_size,
+                numa_node,
+                MatchNuma::new(false),
+            )
+        {
             return Some(ArenaPageAllocation::Claimed(page));
         }
 
@@ -1268,7 +1451,43 @@ impl HeapToken<'_> {
             // Allocator OS configuration is initialized and stable for this
             // policy read during fresh-page selection.
             || options::page_commit_on_demand().commits_up_front(os::has_overcommit());
-        let page_uninit = self.alloc_fresh_page(slice_count, block_size, None, commit)?;
+
+        // 3. Fresh local arena page (on single-node, also covers raw OS fallback).
+        let primary_scope = if numa_node.is_any() {
+            PageBackingScope::AnyArenaAndOs
+        } else {
+            PageBackingScope::LocalArenaOnly
+        };
+        let mut fresh = self.alloc_fresh_page(
+            slice_count,
+            block_size,
+            None,
+            commit,
+            numa_node,
+            primary_scope,
+        );
+        if fresh.is_none() && !numa_node.is_any() {
+            // 4. Any foreign abandoned page: reuse already-committed remote pages
+            //    before carving fresh foreign arena slices or raw OS mappings.
+            if let Some(page) = self.try_find_abandoned_page(
+                slice_count,
+                block_size,
+                numa_node,
+                MatchNuma::new(false),
+            ) {
+                return Some(ArenaPageAllocation::Claimed(page));
+            }
+            // 5. Last-resort fallback: borrow from a foreign arena or map raw OS backing.
+            fresh = self.alloc_fresh_page(
+                slice_count,
+                block_size,
+                None,
+                commit,
+                numa_node,
+                PageBackingScope::ForeignArenaAndOs,
+            );
+        }
+        let page_uninit = fresh?;
         alloc_debug_assert!(
             page_uninit
                 .held()
@@ -1292,6 +1511,7 @@ impl HeapToken<'_> {
         &mut self,
         block_size: BlockSize,
         block_alignment: Option<Alignment>,
+        numa_node: NumaNode,
     ) -> Option<ArenaPageAllocation<'h>> {
         let block_size_raw = block_size.get();
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
@@ -1300,7 +1520,14 @@ impl HeapToken<'_> {
         let full_size = info_size.checked_add(block_size_raw)?;
         let slice_count = slices_for_size(full_size);
         let slice_count = SliceCount::from_usize(slice_count)?;
-        let page_uninit = self.alloc_fresh_page(slice_count, block_size, block_alignment, true)?;
+        let page_uninit = self.alloc_fresh_page(
+            slice_count,
+            block_size,
+            block_alignment,
+            true,
+            numa_node,
+            PageBackingScope::AnyArenaAndOs,
+        )?;
         alloc_debug_assert!(page_uninit.held().reserved().get() == 1);
         // SAFETY: the singleton-allocation contract keeps the current thread heap
         // and returned registered page stable through consuming init-or-cleanup.
@@ -1321,19 +1548,22 @@ impl HeapToken<'_> {
     ) -> Option<ArenaPageAllocation<'h>> {
         let block_size_raw = block_size.get();
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
+        let numa_node = os::effective_numa_node();
         let allocation = if block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN {
-            unsafe { self.alloc_singleton_page(block_size, block_alignment) }
+            unsafe { self.alloc_singleton_page(block_size, block_alignment, numa_node) }
         } else if block_size_raw <= SMALL_MAX_OBJ_SIZE {
-            unsafe { self.alloc_regular_page(SMALL_PAGE_SLICE_COUNT, block_size) }
+            unsafe { self.alloc_regular_page(SMALL_PAGE_SLICE_COUNT, block_size, numa_node) }
         } else if block_size_raw <= MEDIUM_MAX_OBJ_SIZE {
-            unsafe { self.alloc_regular_page(MEDIUM_PAGE_SLICE_COUNT, block_size) }
+            unsafe { self.alloc_regular_page(MEDIUM_PAGE_SLICE_COUNT, block_size, numa_node) }
         } else if block_size_raw <= LARGE_MAX_OBJ_SIZE {
             // Fall back to a singleton page when an arena cannot fit a full 4 MiB
             // large page (for example 2-4 MiB fixed-region kernel heaps).
-            unsafe { self.alloc_regular_page(LARGE_PAGE_SLICE_COUNT, block_size) }
-                .or_else(|| unsafe { self.alloc_singleton_page(block_size, block_alignment) })
+            unsafe { self.alloc_regular_page(LARGE_PAGE_SLICE_COUNT, block_size, numa_node) }
+                .or_else(|| unsafe {
+                    self.alloc_singleton_page(block_size, block_alignment, numa_node)
+                })
         } else {
-            unsafe { self.alloc_singleton_page(block_size, block_alignment) }
+            unsafe { self.alloc_singleton_page(block_size, block_alignment, numa_node) }
         };
         let allocation = allocation?;
         let page = allocation.held();
@@ -1529,19 +1759,79 @@ const THP_ARENA_THRESHOLD: usize = 32 * MIB;
 static ARENA_PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static THP_ARMED: AtomicBool = AtomicBool::new(false);
 
+/// The size of a huge page.
+const THP_REGION_SIZE: usize = 2 * MIB;
+const THP_REGION_SLICES: usize = THP_REGION_SIZE / ARENA_SLICE_SIZE;
+
+impl ArenaRef {
+    /// Turn the 2 MiB regions of this arena whose slices have all been handed out
+    /// into huge pages, at most `budget` of them.
+    ///
+    /// The kernel copies each region while the caller waits, so the budget is what
+    /// was in use when huge pages were armed, not what the arena can hold. A region
+    /// in partial use is left alone: collapsing it would make the rest resident.
+    fn collapse_dense_regions(self, budget: &mut usize) {
+        let slices = self.slice_count().get() as usize;
+        let start = self.start().as_non_null().addr().get();
+        // An arena is slice-aligned, which need not be region-aligned.
+        let mut index = (start.next_multiple_of(THP_REGION_SIZE) - start) / ARENA_SLICE_SIZE;
+        while *budget > 0 && index + THP_REGION_SLICES <= slices {
+            if self.slices_dirty().all_set(index, THP_REGION_SLICES) {
+                // SAFETY: the region lies in this live arena's mapping.
+                unsafe {
+                    crate::pal::thp_collapse(
+                        self.slice_start(index).as_non_null(),
+                        THP_REGION_SIZE,
+                    );
+                }
+                *budget -= 1;
+            }
+            index += THP_REGION_SLICES;
+        }
+    }
+}
+
 impl Subproc {
     /// Arm transparent huge pages on all existing arenas and future reservations.
     fn arm_thp_arenas(&'static self) {
-        let count = self.arena_count(Ordering::Acquire);
-        if count == 0 || THP_ARMED.swap(true, Ordering::AcqRel) {
+        if self.arena_count(Ordering::Acquire) == 0 || THP_ARMED.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Pairs with the fence in `advise_published_arena`: either this sees an arena
+        // that is being published now, or its publisher sees `THP_ARMED`.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let count = self.arena_count(Ordering::Acquire);
         // SAFETY: registered arenas stay live, and each arena's header starts its mapping.
         unsafe {
             for arena in ArenaRingIter::for_subproc(self, count, 0) {
                 let slices = arena.slice_count().get() as usize;
                 crate::pal::thp_enable(arena.start().as_non_null(), size_of_slices(slices));
             }
+        }
+        // Only now, with every arena advised: other threads keep faulting memory in
+        // meanwhile, and whatever they touch before the advice has to be copied.
+        let mut budget = THP_ARENA_THRESHOLD / THP_REGION_SIZE;
+        for arena in ArenaRingIter::for_subproc(self, count, 0) {
+            arena.collapse_dense_regions(&mut budget);
+        }
+    }
+
+    /// Ask for huge pages on a mapping whose arenas were just published, if they were
+    /// armed after the OS layer mapped it and before `arm_thp_arenas` could see it.
+    /// The arenas of several NUMA nodes are reserved at about the time a process that
+    /// starts many threads crosses the threshold, and one that is missed stays on
+    /// base pages for good.
+    ///
+    /// # Safety
+    /// `start..start + size` must be the live mapping of published arenas.
+    unsafe fn advise_published_arena(start: NonNull<u8>, size: usize) {
+        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES {
+            return;
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if THP_ARMED.load(Ordering::Relaxed) {
+            // SAFETY: the caller's live mapping. Advising it twice changes nothing.
+            unsafe { crate::pal::thp_enable(start, size) };
         }
     }
 
@@ -1638,6 +1928,9 @@ mod claim_tests {
         use crate::Rimalloc;
         use crate::internal::atomic::{fork_prepare, fork_reopen};
 
+        if !crate::pal::HAS_FORK {
+            return;
+        }
         let (ready, is_ready) = mpsc::channel();
         let (go, may_go) = mpsc::channel::<()>();
         let (done, is_done) = mpsc::channel();
@@ -1874,6 +2167,20 @@ mod claim_tests {
         }
     }
 
+    /// Arming collapses only regions whose slices are all in use, which an arena's own
+    /// metadata is.
+    #[test]
+    fn arena_metadata_counts_as_used() {
+        // SAFETY: the block is freed once.
+        unsafe { crate::allocator::free::free(crate::allocator::alloc::malloc(1)) };
+        let subproc = crate::allocator::init::current_subproc();
+        let count = subproc.arena_count(Ordering::Acquire);
+        assert!(count > 0);
+        for arena in ArenaRingIter::for_subproc(subproc, count, 0) {
+            assert!(arena.slices_dirty().all_set(0, arena.info_slices()));
+        }
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn thp_armed_waits_for_allow_thp_and_arms_when_enabled() {
@@ -1923,5 +2230,285 @@ mod claim_tests {
             status.success(),
             "THP latch child process failed with status {status}"
         );
+    }
+
+    /// Runs `test` with a subprocess and a heap of their own, so that it can
+    /// publish stub arenas without touching the process's registry.
+    fn with_stub_registry(test: impl FnOnce(&'static Subproc, HeapRef<'_>)) {
+        use crate::allocator::heap::{HeapMeta, HeapPtr};
+
+        let subproc = Box::into_raw(Box::new(Subproc::new_main()));
+        // SAFETY: both boxes are live and reached only through `test` until
+        // they are dropped below.
+        unsafe {
+            let heap = Box::into_raw(Box::new(HeapMeta::new_main(NonNull::new_unchecked(
+                subproc,
+            ))));
+            test(
+                &*subproc,
+                HeapRef::new_unchecked(HeapPtr::new(heap).unwrap()),
+            );
+            drop(Box::from_raw(heap));
+            drop(Box::from_raw(subproc));
+        }
+    }
+
+    /// Writes the header of an unpinned, committed stub arena of `slices`
+    /// slices on `node`, ready for `Subproc::register_arena`. Its bitmaps stay
+    /// unset.
+    ///
+    /// # Safety
+    /// `raw` must be zeroed and writable for one `Arena`.
+    unsafe fn init_stub_arena(
+        raw: *mut Arena,
+        subproc: &'static Subproc,
+        node: NumaNode,
+        slices: usize,
+    ) {
+        use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, Pinned};
+        use crate::allocator::scalar::AtomicPurgeExpire;
+
+        // SAFETY: the caller's `raw` is writable for each field.
+        unsafe {
+            ptr::addr_of_mut!((*raw).subproc).write(Some(NonNull::from(subproc)));
+            ptr::addr_of_mut!((*raw).slice_count).write(slices);
+            ptr::addr_of_mut!((*raw).info_slices).write(1);
+            ptr::addr_of_mut!((*raw).numa_node).write(node);
+            ptr::addr_of_mut!((*raw).purge_expire).write(AtomicPurgeExpire::unscheduled());
+            ptr::addr_of_mut!((*raw).memid).write(MemId::os(
+                None,
+                ReservedBytes::new(slices * ARENA_SLICE_SIZE),
+                InitiallyCommitted(true),
+                InitiallyZero(false),
+                Pinned(false),
+            ));
+        }
+    }
+
+    #[test]
+    fn multi_node_arena_selection_prefers_local_and_falls_back_on_exhaustion() {
+        use core::alloc::Layout;
+
+        use crate::allocator::config::MAX_ARENAS;
+
+        const SLICES: usize = 8;
+
+        let backing_layout =
+            Layout::from_size_align(SLICES * ARENA_SLICE_SIZE, ARENA_SLICE_ALIGN).unwrap();
+        let backing0 = unsafe { std::alloc::alloc_zeroed(backing_layout) };
+        let backing2 = unsafe { std::alloc::alloc_zeroed(backing_layout) };
+        assert!(!backing0.is_null() && !backing2.is_null());
+        let mut free0 = TestBinnedBitmap::<1>::zeroed();
+        let mut comm0 = TestBitmap::<1>::zeroed();
+        let mut dirty0 = TestBitmap::<1>::zeroed();
+        let mut free2 = TestBinnedBitmap::<1>::zeroed();
+        let mut comm2 = TestBitmap::<1>::zeroed();
+        let mut dirty2 = TestBitmap::<1>::zeroed();
+
+        // Arena 0 on Node 0 has slices 1..8 free; Arena 1 on sparse Node 2 has slices 1..2 free.
+        free0.init(SLICES).init_set_range(1, SLICES - 1);
+        comm0.init(SLICES).init_set_range(0, SLICES);
+        dirty0.init(SLICES).init_set_range(0, SLICES);
+        free2.init(SLICES).init_set_range(1, 1);
+        comm2.init(SLICES).init_set_range(0, SLICES);
+        dirty2.init(SLICES).init_set_range(0, SLICES);
+
+        with_stub_registry(|subproc_ref, heap_ref| unsafe {
+            for (arena, node, free_bm, comm_bm, dirty_bm) in [
+                (
+                    backing0.cast::<Arena>(),
+                    NumaNode::Node(0),
+                    free0.as_mut_ptr(),
+                    comm0.as_mut_ptr(),
+                    dirty0.as_mut_ptr(),
+                ),
+                (
+                    backing2.cast::<Arena>(),
+                    NumaNode::Node(2),
+                    free2.as_mut_ptr(),
+                    comm2.as_mut_ptr(),
+                    dirty2.as_mut_ptr(),
+                ),
+            ] {
+                init_stub_arena(arena, subproc_ref, node, SLICES);
+                ptr::addr_of_mut!((*arena).slices_free).write(NonNull::new(free_bm));
+                ptr::addr_of_mut!((*arena).slices_committed).write(NonNull::new(comm_bm));
+                ptr::addr_of_mut!((*arena).slices_dirty).write(NonNull::new(dirty_bm));
+                assert!(subproc_ref.register_arena(arena));
+            }
+
+            // NUMA-sharded `abandoned_count` avoids scanning Node 2 when only Node 0
+            // has abandoned pages, while still spotting foreign pages on fallback.
+            let bin = crate::allocator::scalar::Bin::new(1).unwrap();
+            assert!(!heap_ref.has_abandoned(bin, NumaNode::Node(2), MatchNuma::new(true)));
+            heap_ref.inc_abandoned_count(bin, NumaNode::Node(0));
+            assert!(heap_ref.has_abandoned(bin, NumaNode::Node(0), MatchNuma::new(true)));
+            assert!(!heap_ref.has_abandoned(bin, NumaNode::Node(2), MatchNuma::new(true)));
+            assert!(heap_ref.has_abandoned(bin, NumaNode::Node(2), MatchNuma::new(false)));
+            heap_ref.dec_abandoned_count(bin, NumaNode::Node(0));
+            assert_eq!(heap_ref.abandoned_total(bin), 0);
+
+            // `has_suitable_arena_since`:
+            // - A Node 2 waiter that saw count=0 while Node 0 reserved (0..1) still needs its own reservation.
+            let one = SliceCount::from_usize(1).unwrap();
+            let too_big = SliceCount::from_usize(SLICES).unwrap();
+            assert!(!has_suitable_arena_since(
+                subproc_ref,
+                0,
+                1,
+                one,
+                NumaNode::Node(2),
+                true
+            ));
+            // - Once Node 2's arena is published (0..2), another Node 2 waiter avoids double-reserving
+            //   for a request it could hold, but not for one larger than the whole arena.
+            assert!(has_suitable_arena_since(
+                subproc_ref,
+                0,
+                2,
+                one,
+                NumaNode::Node(2),
+                true
+            ));
+            assert!(!has_suitable_arena_since(
+                subproc_ref,
+                0,
+                2,
+                too_big,
+                NumaNode::Node(2),
+                true
+            ));
+
+            // Simulate a full arena registry in this isolated `Subproc` (`> MAX_ARENAS - 4`)
+            // so `reserve_arena` fails cleanly without touching process-global options or OS memory.
+            subproc_ref
+                .arena_count_cell()
+                .store(MAX_ARENAS - 3, Ordering::Release);
+
+            // Local-only allocation for Node 2 claims from Arena 1 (Node 2), NOT Arena 0 (Node 0).
+            let (_, alloc_n2) = heap_ref
+                .try_alloc_arena(
+                    one,
+                    true,
+                    true,
+                    0,
+                    NumaNode::Node(2),
+                    PageBackingScope::LocalArenaOnly,
+                )
+                .expect("local Node 2 slice must be claimed");
+            assert_eq!(alloc_n2.arena().numa_node(), NumaNode::Node(2));
+
+            // Arena 1 (Node 2) is now full and registry growth is capped:
+            // - `LocalArenaOnly` must return `None` (letting `alloc_regular_page`
+            //   reclaim foreign abandoned pages before carving fresh foreign slices).
+            assert!(
+                heap_ref
+                    .try_alloc_arena(
+                        one,
+                        true,
+                        true,
+                        0,
+                        NumaNode::Node(2),
+                        PageBackingScope::LocalArenaOnly
+                    )
+                    .is_none()
+            );
+            // - `AnyArenaAndOs` gracefully falls back to Arena 0 (Node 0) instead of OOM.
+            let (_, fallback_n2) = heap_ref
+                .try_alloc_arena(
+                    one,
+                    true,
+                    true,
+                    0,
+                    NumaNode::Node(2),
+                    PageBackingScope::AnyArenaAndOs,
+                )
+                .expect("foreign fallback must prevent spurious OOM");
+            assert_eq!(fallback_n2.arena().numa_node(), NumaNode::Node(0));
+
+            // Allocation for Node 0 always claims from Arena 0 (Node 0).
+            let (_, alloc_n0) = heap_ref
+                .try_alloc_arena(
+                    one,
+                    true,
+                    true,
+                    0,
+                    NumaNode::Node(0),
+                    PageBackingScope::AnyArenaAndOs,
+                )
+                .expect("local Node 0 slice must be claimed");
+            assert_eq!(alloc_n0.arena().numa_node(), NumaNode::Node(0));
+        });
+        // SAFETY: the registry that held the two arenas is gone.
+        unsafe {
+            std::alloc::dealloc(backing0, backing_layout);
+            std::alloc::dealloc(backing2, backing_layout);
+        }
+    }
+
+    #[test]
+    fn arena_search_distributes_uniformly_across_clustered_node_arenas() {
+        use core::alloc::Layout;
+
+        // Clustered layout: Node 0 owns [0, 1, 2], Node 2 owns [3, 4, 5].
+        let nodes = [
+            NumaNode::Node(0),
+            NumaNode::Node(0),
+            NumaNode::Node(0),
+            NumaNode::Node(2),
+            NumaNode::Node(2),
+            NumaNode::Node(2),
+        ];
+        let layout = Layout::from_size_align(size_of::<Arena>(), 64).unwrap();
+        let mut ptrs = [ptr::null_mut::<Arena>(); 6];
+        with_stub_registry(|subproc_ref, heap_ref| unsafe {
+            for (raw, node) in ptrs.iter_mut().zip(nodes) {
+                *raw = std::alloc::alloc_zeroed(layout).cast::<Arena>();
+                assert!(!raw.is_null());
+                init_stub_arena(*raw, subproc_ref, node, 8);
+                assert!(subproc_ref.register_arena(*raw));
+            }
+
+            // For Node 2 ([3, 4, 5]), `cycle = 2`, so `tseq = 0` starts on Arena 3
+            // and `tseq = 1` starts on Arena 4 (zero bias toward Arena 3).
+            let first_t0 = find_suitable_arena(
+                heap_ref,
+                0,
+                MatchNuma::new(true),
+                NumaNode::Node(2),
+                true,
+                Some,
+            )
+            .expect("Node 2 has arenas");
+            let first_t1 = find_suitable_arena(
+                heap_ref,
+                1,
+                MatchNuma::new(true),
+                NumaNode::Node(2),
+                true,
+                Some,
+            )
+            .expect("Node 2 has arenas");
+            assert_eq!(first_t0.index().get(), 3);
+            assert_eq!(first_t1.index().get(), 4);
+            // All 3 Node 2 arenas are visited and none of Node 0's.
+            let mut visited = Vec::new();
+            let _: Option<()> = find_suitable_arena(
+                heap_ref,
+                1,
+                MatchNuma::new(true),
+                NumaNode::Node(2),
+                true,
+                |arena| {
+                    visited.push(arena.index().get());
+                    None
+                },
+            );
+            assert_eq!(visited, [4, 3, 5]);
+        });
+        for p in ptrs {
+            // SAFETY: the registry that held the arenas is gone.
+            unsafe { std::alloc::dealloc(p.cast::<u8>(), layout) };
+        }
     }
 }

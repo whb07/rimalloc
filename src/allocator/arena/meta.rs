@@ -12,6 +12,7 @@ use crate::allocator::model_trace::model_event;
 use crate::allocator::options;
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::ptr::{ptr_align_down, ptr_is_aligned};
+use crate::allocator::scalar::NumaNode;
 use crate::internal::bitmap::{
     BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap, BinnedBitmapRef,
 };
@@ -24,6 +25,7 @@ pub const META_MAX_SIZE: usize = BCHUNK_SIZE * META_BLOCK_SIZE;
 #[repr(C)]
 pub(crate) struct MetaPage {
     next: Option<NonNull<MetaPage>>,
+    numa_node: NumaNode,
     blocks_free: BinnedBitmap,
 }
 
@@ -53,6 +55,14 @@ impl MetaPage {
     #[inline]
     unsafe fn next(mpage: NonNull<Self>) -> Option<NonNull<Self>> {
         unsafe { (*mpage.as_ptr()).next }
+    }
+
+    /// # Safety
+    ///
+    /// `mpage` must point to a live meta page from the published stack.
+    #[inline]
+    unsafe fn numa_node(mpage: NonNull<Self>) -> NumaNode {
+        unsafe { (*mpage.as_ptr()).numa_node }
     }
 
     /// # Safety
@@ -116,13 +126,14 @@ impl MetaPage {
         unsafe { NonNull::new_unchecked(p) }
     }
 
-    unsafe fn alloc() -> Option<NonNull<Self>> {
+    unsafe fn alloc(numa_node: NumaNode) -> Option<NonNull<Self>> {
         unsafe {
             let alloc = heap_main().alloc_aligned_from_arenas(
                 META_PAGE_SIZE,
                 ARENA_SLICE_ALIGN,
                 true,
                 !SECURE_MODE,
+                numa_node,
             )?;
             let base = alloc.as_ptr();
             let memid = alloc.memid;
@@ -140,6 +151,21 @@ impl MetaPage {
             }
 
             let mpage = NonNull::new_unchecked(base.add(guard_size).cast::<Self>());
+            // Record the backing arena's locality when it matches the request;
+            // if allocation already fell back to a foreign arena (e.g. under
+            // `MAX_ARENAS` or `disallow_os_alloc`), mark `Any` so later callers
+            // on `numa_node` reuse this page instead of carving another one.
+            (*mpage.as_ptr()).numa_node = memid.as_arena().map_or_else(
+                || numa_node,
+                |a| {
+                    let arena_numa = a.arena().numa_node();
+                    if arena_numa.is_suitable_for(numa_node) {
+                        arena_numa
+                    } else {
+                        NumaNode::Any
+                    }
+                },
+            );
             BinnedBitmap::init_in_place(
                 ptr::addr_of_mut!((*mpage.as_ptr()).blocks_free),
                 META_BLOCKS_PER_PAGE,
@@ -171,6 +197,9 @@ fn meta_block_count(block_count: usize) -> NonZeroU32 {
     unsafe { NonZeroU32::new_unchecked(block_count as u32) }
 }
 
+/// Allocates zeroed metadata, from a meta page on the calling thread's NUMA
+/// node when there is one.
+///
 /// # Safety
 ///
 /// The returned allocation, when `Some`, must be released with `meta::free`
@@ -194,22 +223,40 @@ pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
             })
         };
 
-        loop {
-            let mpage0 = MetaPage::list_head();
-            let mut mpage = mpage0;
+        // The first block free in a meta page suitable for `wanted`, from `mpage` on.
+        let alloc_from_list = |mut mpage: Option<NonNull<MetaPage>>, wanted: NumaNode| {
             while let Some(cur) = mpage {
-                if let Some(alloc) = try_alloc_from_meta_page(cur) {
+                if MetaPage::numa_node(cur).is_suitable_for(wanted)
+                    && let Some(alloc) = try_alloc_from_meta_page(cur)
+                {
                     return Some(alloc);
                 }
                 mpage = MetaPage::next(cur);
+            }
+            None
+        };
+
+        let numa_node = os::effective_numa_node();
+        loop {
+            let mpage0 = MetaPage::list_head();
+            if let Some(alloc) = alloc_from_list(mpage0, numa_node) {
+                return Some(alloc);
             }
 
             if MetaPage::list_changed_since(mpage0) {
                 continue;
             }
 
-            if let Some(fresh) = MetaPage::alloc()
+            if let Some(fresh) = MetaPage::alloc(numa_node)
                 && let Some(alloc) = try_alloc_from_meta_page(fresh)
+            {
+                return Some(alloc);
+            }
+
+            // Graceful fallback before raw OS allocation or OOM: reuse a meta
+            // page from another NUMA node if allocating a local one failed.
+            if !numa_node.is_any()
+                && let Some(alloc) = alloc_from_list(MetaPage::list_head(), NumaNode::Any)
             {
                 return Some(alloc);
             }
@@ -217,7 +264,7 @@ pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
             if options::disallow_os_alloc() {
                 return None;
             }
-            return os::zalloc(size);
+            return os::zalloc(size, numa_node);
         }
     }
 }

@@ -22,7 +22,7 @@ use crate::allocator::page::{
 };
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{
-    Bin, DiagnosticError, DirectBin, EffectiveSize, NumaNode, PaddedSize, PageFullRetain,
+    Bin, DiagnosticError, DirectBin, EffectiveSize, PaddedSize, PageFullRetain,
 };
 use crate::allocator::stats::{AtomicStatCounter, ThreadStats};
 use crate::internal::alloc_debug_assert;
@@ -40,7 +40,6 @@ pub struct Tld {
     /// during process initialization.
     thread_id: AtomicUsize,
     thread_seq: usize,
-    numa_node: NumaNode,
     subproc: Option<NonNull<Subproc>>,
     theaps: AllocMutex<IntrusiveList<TldThreadLinks>>,
     is_in_threadpool: bool,
@@ -87,7 +86,6 @@ impl Tld {
         Self {
             thread_id: AtomicUsize::new(0),
             thread_seq: 0,
-            numa_node: NumaNode::Node(0),
             subproc: Some(subproc),
             theaps: AllocMutex::new(match theaps {
                 Some(theap) => IntrusiveList::with_head(theap),
@@ -107,7 +105,6 @@ impl Tld {
         Self {
             thread_id: AtomicUsize::new(crate::pal::thread_id().get()),
             thread_seq,
-            numa_node: crate::allocator::os::current_numa_node(),
             subproc: Some(NonNull::from(subproc)),
             theaps: AllocMutex::new(IntrusiveList::new()),
             is_in_threadpool: crate::pal::thread_is_in_threadpool(),
@@ -219,11 +216,6 @@ impl Tld {
     #[inline(always)]
     pub(crate) fn thread_seq(&self) -> usize {
         self.thread_seq
-    }
-
-    #[inline(always)]
-    pub(crate) fn numa_node(&self) -> NumaNode {
-        self.numa_node
     }
 
     #[inline(always)]

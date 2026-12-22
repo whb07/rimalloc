@@ -115,6 +115,14 @@ pub(crate) struct PROCESSOR_NUMBER {
     pub(crate) Reserved: u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GROUP_AFFINITY {
+    pub(crate) Mask: usize,
+    pub(crate) Group: u16,
+    pub(crate) Reserved: [u16; 3],
+}
+
 /// An `SRWLOCK`: one pointer-sized word, zero when unlocked.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +146,14 @@ unsafe extern "system" {
         size: usize,
         allocation_type: DWORD,
         protect: DWORD,
+    ) -> *mut c_void;
+    pub(crate) fn VirtualAllocExNuma(
+        process: HANDLE,
+        addr: *mut c_void,
+        size: usize,
+        allocation_type: DWORD,
+        protect: DWORD,
+        preferred: DWORD,
     ) -> *mut c_void;
     pub(crate) fn VirtualFree(addr: *mut c_void, size: usize, free_type: DWORD) -> BOOL;
     pub(crate) fn VirtualQuery(
@@ -199,6 +215,7 @@ unsafe extern "system" {
         node: *mut u16,
     ) -> BOOL;
     pub(crate) fn GetNumaHighestNodeNumber(highest_node: *mut u32) -> BOOL;
+    pub(crate) fn GetNumaNodeProcessorMaskEx(node: u16, mask: *mut GROUP_AFFINITY) -> BOOL;
 }
 
 #[link(name = "bcryptprimitives", kind = "raw-dylib")]

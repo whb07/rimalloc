@@ -40,6 +40,23 @@ pub(super) struct ArenaOsAllocRequest {
     pub(super) size: usize,
     pub(super) alignment: usize,
     pub(super) align_offset: usize,
+    pub(super) numa_node: NumaNode,
+}
+
+/// Arena count past which no further arena is reserved automatically, which
+/// leaves the last registry slots free.
+pub(super) const ARENA_RESERVE_MAX_COUNT: usize = MAX_ARENAS - 4;
+
+/// The size to reserve for the next arena when there are `arena_count`: `base`,
+/// doubled for every 8 arenas. The caller caps it at the largest arena.
+///
+/// The count is the total, also when arenas belong to NUMA nodes, so the slots
+/// of the registry cover as much memory however the arenas are spread over the
+/// nodes. C 3.3.2 goes back to `base` past 128 arenas, where slots are scarcest;
+/// this does not.
+fn scaled_arena_reserve(base: usize, arena_count: usize) -> usize {
+    base.checked_mul(1 << (arena_count / 8).min(16))
+        .unwrap_or(base)
 }
 
 /// Allocate aligned OS backing and return its matching initialized MemId.
@@ -66,10 +83,19 @@ pub(super) unsafe fn arena_os_alloc_aligned(
                 request.align_offset,
                 commit,
                 allow_large,
+                request.numa_node,
             )
         }
     } else {
-        unsafe { os::alloc_aligned(request.size, request.alignment, commit, allow_large) }
+        unsafe {
+            os::alloc_aligned(
+                request.size,
+                request.alignment,
+                commit,
+                allow_large,
+                request.numa_node,
+            )
+        }
     }
 }
 
@@ -91,7 +117,7 @@ impl Subproc {
     ) -> Result<(), crate::AllocError> {
         let req_size = req_size.get();
         let arena_count = self.arena_count(Ordering::Relaxed);
-        if arena_count > (MAX_ARENAS - 4) {
+        if arena_count > ARENA_RESERVE_MAX_COUNT {
             return Err(crate::AllocError);
         }
 
@@ -103,13 +129,7 @@ impl Subproc {
             arena_reserve /= 4;
         }
         arena_reserve = align_up(arena_reserve, ARENA_SLICE_SIZE);
-
-        if (1..=128).contains(&arena_count) {
-            let multiplier = 1usize << (arena_count / 8).clamp(0, 16);
-            if let Some(reserve) = multiplier.checked_mul(arena_reserve) {
-                arena_reserve = reserve;
-            }
-        }
+        arena_reserve = scaled_arena_reserve(arena_reserve, arena_count);
 
         let min_reserve = crate::pal::arena_min_size();
         let small_meta_headroom = ARENA_SLICE_SIZE * 4;
@@ -209,7 +229,7 @@ impl Subproc {
             self.stats().committed.adjust_decrease(size);
         }
         let Some(alloc) =
-            (unsafe { os::alloc_aligned(size, ARENA_SLICE_ALIGN, commit, allow_large) })
+            (unsafe { os::alloc_aligned(size, ARENA_SLICE_ALIGN, commit, allow_large, numa_node) })
         else {
             if adjust {
                 self.stats().committed.adjust_increase(size);
@@ -237,6 +257,10 @@ impl Subproc {
                 memid,
             )
         } {
+            if !memid.is_pinned() {
+                // SAFETY: the registry now holds the arenas in this mapping.
+                unsafe { Self::advise_published_arena(alloc.ptr, size) };
+            }
             verbose_message(format_args!(
                 "reserved {} KiB memory{}\n",
                 size.div_ceil(1024),
@@ -413,5 +437,32 @@ mod tests {
 
         let overflowing = OsMemPtr::new(ptr::without_provenance_mut::<u8>(usize::MAX)).unwrap();
         assert_eq!(align_managed_memory(overflowing, usize::MAX), None);
+    }
+
+    #[test]
+    fn arena_reserve_doubles_every_eight_arenas_and_never_drops_back() {
+        const BASE: usize = ARENA_SLICE_SIZE;
+        for (arena_count, multiplier) in [(0, 1), (7, 1), (8, 2), (31, 8), (32, 16), (128, 1 << 16)]
+        {
+            // The largest multiplier overflows a 32-bit size: `base` stays.
+            let expected = BASE.checked_mul(multiplier).unwrap_or(BASE);
+            assert_eq!(scaled_arena_reserve(BASE, arena_count), expected);
+        }
+        assert_eq!(scaled_arena_reserve(usize::MAX / 2, 16), usize::MAX / 2);
+
+        // From 32 arenas on, a 1 GiB base stays at the 16 GiB cap up to the last
+        // arena reserved automatically, which is what lets the registry cover 2 TiB.
+        #[cfg(target_pointer_width = "64")]
+        {
+            const GIB: usize = 1 << 30;
+            let reserve = |count| scaled_arena_reserve(GIB, count).min(16 * GIB);
+            assert!((32..=ARENA_RESERVE_MAX_COUNT).all(|count| reserve(count) == 16 * GIB));
+            let total: usize = (0..=ARENA_RESERVE_MAX_COUNT).map(reserve).sum();
+            assert!(
+                total >= 2048 * GIB,
+                "the registry covers {} GiB",
+                total / GIB
+            );
+        }
     }
 }

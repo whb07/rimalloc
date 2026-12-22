@@ -2,7 +2,7 @@
 
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{ARENA_SLICE_SIZE, size_of_slices};
 use crate::allocator::config::{ARENA_BIN_COUNT, MAX_ARENAS};
@@ -92,7 +92,8 @@ impl<'a> ArenaPagesRef<'a> {
 
 /// Arena metadata header at the 64 KiB-aligned start of an arena. `#[repr(C)]`
 /// keeps cache line 0 (`0..64`, including `numa_node`) 100% immutable after
-/// initialization and isolates mutable `purge_expire` on cache line 1 (`offset 64`).
+/// initialization and isolates the mutable `purge_expire` and `grown_slices` on
+/// cache line 1 (`offset 64`).
 #[repr(C)]
 pub struct Arena {
     pub(in crate::allocator::arena) memid: MemId,
@@ -102,6 +103,9 @@ pub struct Arena {
     pub(in crate::allocator::arena) info_slices: usize,
     pub(in crate::allocator::arena) numa_node: NumaNode,
     pub(in crate::allocator::arena) purge_expire: AtomicPurgeExpire,
+    /// Slices handed out that held no memory yet (see `ArenaRef::note_growth`).
+    pub(in crate::allocator::arena) grown_slices: AtomicUsize,
+    _purge_pad: [u8; 48],
     pub(in crate::allocator::arena) slices_free: Option<NonNull<BinnedBitmap>>,
     pub(in crate::allocator::arena) slices_committed: Option<NonNull<Bitmap>>,
     pub(in crate::allocator::arena) slices_dirty: Option<NonNull<Bitmap>>,
@@ -123,8 +127,8 @@ pub struct Arena {
 #[repr(transparent)]
 pub(crate) struct ArenaRef(NonNull<Arena>);
 
-// SAFETY: once an arena is set up only its atomics change: `purge_expire` and
-// the words of the bitmaps its pointer fields lead to. Every other field is
+// SAFETY: once an arena is set up only its atomics change: `purge_expire`,
+// `grown_slices` and the words of the bitmaps its pointer fields lead to. Every other field is
 // written during setup, before the release store that publishes the arena, and
 // only read afterwards. The page metadata behind `pages_meta` is reached as raw
 // `PagePtr`s and follows the page protocol.
@@ -217,6 +221,11 @@ impl ArenaRef {
     #[inline(always)]
     pub(crate) fn purge_expire_cell(self) -> &'static AtomicPurgeExpire {
         &self.header().purge_expire
+    }
+
+    #[inline(always)]
+    pub(in crate::allocator::arena) fn grown_slices(self) -> &'static AtomicUsize {
+        &self.header().grown_slices
     }
 
     // The bitmaps live in the arena's metadata slices, which live as long as
@@ -433,6 +442,20 @@ impl AllowPinned {
     }
 }
 
+/// Whether an arena that is on `arena_numa`, pinned or not, may serve a
+/// request for `numa_node`: `match_numa` selects the arenas suitable for that
+/// node or the rest, and `allow_pinned` admits the pinned ones.
+#[inline(always)]
+pub(crate) const fn arena_matches_request(
+    arena_numa: NumaNode,
+    is_pinned: bool,
+    match_numa: MatchNuma,
+    numa_node: NumaNode,
+    allow_pinned: AllowPinned,
+) -> bool {
+    (allow_pinned.get() || !is_pinned) && arena_numa.is_suitable_for(numa_node) == match_numa.get()
+}
+
 impl ArenaRef {
     pub(super) fn range_is_after_info_slices(self, range: SliceRange) -> bool {
         range.start_usize() >= self.info_slices()
@@ -623,12 +646,15 @@ mod tests {
     use super::*;
 
     /// Cache line 0 of the 64 KiB-aligned arena header stays immutable after
-    /// initialization; the mutable `purge_expire` sits alone on cache line 1.
+    /// initialization; the mutable fields sit on cache line 1, isolated from the
+    /// read-only bitmap pointers on cache line 2+.
     #[test]
-    fn arena_header_isolates_mutable_purge_expire() {
+    fn arena_header_isolates_mutable_fields() {
         use core::mem::offset_of;
         assert!(offset_of!(Arena, numa_node) < 64);
         assert_eq!(offset_of!(Arena, purge_expire), 64);
+        assert!(offset_of!(Arena, grown_slices) < 128);
+        assert_eq!(offset_of!(Arena, slices_free), 128);
     }
     use crate::allocator::arena::Arena;
     use crate::allocator::heap::{HeapMeta, HeapPtr};

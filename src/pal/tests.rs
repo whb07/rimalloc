@@ -9,7 +9,7 @@ mod sys_apple;
 #[cfg(all(target_os = "freebsd", rimalloc_os_process))]
 mod sys_freebsd;
 #[cfg(all(any(target_os = "linux", target_os = "android"), rimalloc_os_process))]
-mod sys_linux;
+pub(crate) mod sys_linux;
 #[cfg(all(windows, rimalloc_os_process))]
 mod sys_windows;
 
@@ -17,6 +17,14 @@ use core::ptr;
 
 use super::{ThreadSlot, thread_id, tls_get, tls_set};
 use crate::allocator::config::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
+
+pub(crate) fn node_mask(nodes: &[u8]) -> super::NumaNodeMask {
+    let mut mask = super::NumaNodeMask::EMPTY;
+    for &node in nodes {
+        mask.set(node);
+    }
+    mask
+}
 
 fn slots() -> [*mut u8; ThreadSlot::COUNT] {
     [

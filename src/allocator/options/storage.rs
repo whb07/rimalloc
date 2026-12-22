@@ -452,9 +452,15 @@ const OPTION_SPECS: &[OptionSpec] = &[
     ),
     OptionSpec::bool_opt(
         OptionId::ArenaIsNumaLocal,
-        0,
+        1,
         OptionLifetime::Dynamic,
         "arena_is_numa_local",
+    ),
+    OptionSpec::bool_opt(
+        OptionId::ArenaNumaBind,
+        0,
+        OptionLifetime::Dynamic,
+        "arena_numa_bind",
     ),
 ];
 
@@ -467,7 +473,7 @@ const _: () = {
         assert!(RIMALLOC_ENV_PREFIX.len() + OPTION_SPECS[i].name.len() < ENV_BUF_LEN);
         i += 1;
     }
-    assert!(OPTION_SPECS[OPTION_COUNT - 1].option.index() == OptionId::ArenaIsNumaLocal.index());
+    assert!(OPTION_SPECS[OPTION_COUNT - 1].option.index() == OptionId::ArenaNumaBind.index());
 };
 
 #[repr(u8)]

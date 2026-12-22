@@ -414,6 +414,8 @@ fn cross_thread_free_does_not_adopt_an_abandoned_page_into_an_empty_queue() {
     use crate::allocator::options::reclaim_on_free_mode;
     use crate::allocator::scalar::PageReclaimOnFree;
     use std::sync::mpsc;
+    // Keeps the mode as it is while the test runs.
+    let _options = crate::allocator::options::OptionOverrides::lock();
     if reclaim_on_free_mode() != PageReclaimOnFree::SameThreadOnly {
         return;
     }
@@ -473,4 +475,63 @@ fn cross_thread_free_does_not_adopt_an_abandoned_page_into_an_empty_queue() {
     .unwrap();
     freed_tx.send(()).unwrap();
     owner.join().unwrap();
+}
+
+/// With cross-thread reclaim on, a free adopts another thread's OS-backed page
+/// as it does an arena page, so its free blocks are used again: the search for
+/// abandoned pages at allocation covers arenas only.
+#[test]
+fn cross_thread_reclaim_adopts_an_os_backed_page() {
+    use crate::allocator::alloc::malloc;
+    use crate::allocator::init::default_theap;
+    use crate::allocator::options::{OptionId, OptionOverrides};
+    use std::vec::Vec;
+
+    const SIZE: usize = 2048;
+    let mut options = OptionOverrides::lock();
+    options.set(OptionId::PageReclaimOnFree, 1);
+    options.set_enabled(OptionId::DisallowArenaAlloc, true);
+    // A sampled guarded block would not share its page with the other one.
+    #[cfg(feature = "guarded")]
+    options.set(OptionId::GuardedSampleRate, 0);
+
+    // SAFETY: only called on live blocks, whose page stays registered.
+    let page_of = |block: usize| unsafe { page_map::lookup(block as *mut c_void) }.unwrap();
+    // Only a thread that has allocated reclaims.
+    let mine = malloc(SIZE);
+    // The thread leaves an OS-backed page with most of its blocks free. It may
+    // first be given blocks of arena pages that other tests abandoned.
+    let blocks = std::thread::spawn(move || {
+        let (mut blocks, mut others) = (Vec::new(), Vec::new());
+        while blocks.len() < 2 {
+            let block = malloc(SIZE) as usize;
+            // SAFETY: the block is live, and its page this thread's.
+            if unsafe { page_of(block).as_held() }.memid().is_arena() {
+                others.push(block);
+            } else {
+                blocks.push(block);
+            }
+        }
+        for block in others {
+            // SAFETY: a live block, freed once.
+            unsafe { free(block as *mut c_void) };
+        }
+        blocks
+    })
+    .join()
+    .unwrap();
+    // SAFETY: the exited thread left its blocks live; each block is freed once,
+    // and the page is only read while it has live blocks.
+    unsafe {
+        let page = page_of(blocks[0]);
+        assert_eq!(page, page_of(blocks[1]));
+        assert!(page.as_live().is_abandoned());
+
+        free(blocks[0] as *mut c_void);
+        assert!(!page.as_live().is_abandoned());
+        assert_eq!(page.as_held().theap(), default_theap());
+
+        free(blocks[1] as *mut c_void);
+        free(mine);
+    }
 }

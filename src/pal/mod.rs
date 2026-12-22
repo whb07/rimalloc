@@ -17,8 +17,8 @@ use backend::Os;
 #[cfg(rimalloc_os_process)]
 pub(crate) use contract::ProcessInfo;
 pub(crate) use contract::{
-    CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, OsAlloc, OsAllocRequest, OsError,
-    OsMemConfig, PageAccess, RawLock, ThreadSlot,
+    CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, NumaNodeMask, OsAlloc,
+    OsAllocRequest, OsError, OsMemConfig, PageAccess, RawLock, ThreadSlot,
 };
 use contract::{Memory, Services, Threads, Tls};
 
@@ -343,6 +343,16 @@ pub(crate) unsafe fn thp_enable(addr: NonNull<u8>, size: usize) {
     unsafe { <Os as Memory>::thp_enable(addr, size) }
 }
 
+/// See [`Memory::thp_collapse`].
+///
+/// # Safety
+///
+/// `addr..addr + size` must be memory this allocator manages.
+#[inline(always)]
+pub(crate) unsafe fn thp_collapse(addr: NonNull<u8>, size: usize) {
+    unsafe { <Os as Memory>::thp_collapse(addr, size) }
+}
+
 // Threads.
 
 /// # Safety
@@ -428,8 +438,18 @@ pub(crate) fn numa_node() -> usize {
 }
 
 #[inline(always)]
-pub(crate) fn numa_node_count() -> usize {
-    <Os as Services>::numa_node_count()
+pub(crate) fn numa_node_mask() -> NumaNodeMask {
+    <Os as Services>::numa_node_mask()
+}
+
+#[inline(always)]
+pub(crate) fn numa_cpu_node_mask() -> Option<NumaNodeMask> {
+    <Os as Services>::numa_cpu_node_mask()
+}
+
+#[inline(always)]
+pub(crate) fn numa_nearest_node(node: u8, candidates: NumaNodeMask) -> Option<u8> {
+    <Os as Services>::numa_nearest_node(node, candidates)
 }
 
 #[cfg(rimalloc_os_process)]
@@ -451,6 +471,9 @@ pub(crate) fn get_errno() -> c_int {
 pub(crate) fn set_errno(err: c_int) {
     <Os as Services>::set_errno(err);
 }
+
+/// See [`Services::HAS_FORK`].
+pub(crate) const HAS_FORK: bool = <Os as Services>::HAS_FORK;
 
 /// See [`Services::register_fork_handlers`]. Miri has no `fork`.
 #[inline(always)]
@@ -487,4 +510,4 @@ pub(crate) unsafe extern "C" fn process_detach() {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

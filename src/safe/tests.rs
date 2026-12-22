@@ -527,6 +527,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
                 64 * 1024,
                 true,
                 false,
+                crate::allocator::scalar::NumaNode::Any,
             )
             .expect("offset OS allocation should succeed");
             crate::allocator::os::free(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);

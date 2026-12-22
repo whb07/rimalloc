@@ -21,11 +21,182 @@ use crate::allocator::scalar::{NumaNode, OsPageSize, PurgeDelay, ThpPolicy};
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
 use crate::internal::atomic::{ReentrantOnce, SyncCell};
 use crate::internal::{DEBUG_MODE, SECURE_MODE, TRACK_ENABLED, align_up, alloc_debug_assert};
-use crate::pal::{self, CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, PageAccess};
+use crate::pal::{
+    self, CommitMode, LargePageRequest, NumaNodeMask, OsAllocRequest, OsMemConfig, PageAccess,
+};
 
 use geometry::{OsAlignment, OsCommitChargeMode, OsFreeBackingRange, OsPageRange};
 
+/// Fast-path cached effective NUMA node count (`0` = uninitialized, `1` = single-node fast path).
 static NUMA_NODE_COUNT: AtomicU8 = AtomicU8::new(0);
+
+/// Resolved process-wide NUMA topology: the nodes that arenas are split
+/// across, and the one of them that each OS node's threads use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NumaTopology {
+    /// How many nodes arenas are split across.
+    count: u8,
+    /// `home[n]` is the one of those nodes used by threads running on OS node `n`.
+    home: [u8; 256],
+}
+
+impl NumaTopology {
+    const SINGLE_ZERO: Self = Self {
+        count: 1,
+        home: [0; 256],
+    };
+
+    /// Resolves the topology from the nodes the OS allows memory on, an
+    /// optional `use_numa_nodes` upper bound, and what the platform knows
+    /// about CPUs and distances (asked only when more than one node is allowed).
+    ///
+    /// Arenas are split across the nodes that threads call home, so:
+    /// - a node with CPUs but no allowed memory sends its threads to the
+    ///   `nearest` allowed node, where the kernel places their pages anyway;
+    /// - a node with memory but no CPUs is nobody's home and gets no arenas.
+    ///
+    /// Never invents nodes: `cap` can only narrow the set (`Some(1)` turns
+    /// NUMA partitioning off on a multi-socket host). A node left without a
+    /// known nearest home folds onto the active nodes by its number.
+    pub(super) fn resolve(
+        allowed: NumaNodeMask,
+        cap: Option<u8>,
+        cpu_nodes: impl FnOnce() -> Option<NumaNodeMask>,
+        nearest: impl Fn(u8, NumaNodeMask) -> Option<u8>,
+    ) -> Self {
+        if allowed.count() <= 1 {
+            return Self::SINGLE_ZERO;
+        }
+        let nearest_in = |node: u8, among: NumaNodeMask| {
+            nearest(node, among).filter(|&home| among.contains(home))
+        };
+
+        let cpus = cpu_nodes().unwrap_or(NumaNodeMask::EMPTY);
+        let mut mask = NumaNodeMask::EMPTY;
+        for node in cpus.iter() {
+            if allowed.contains(node) {
+                mask.set(node);
+            } else if let Some(home) = nearest_in(node, allowed) {
+                mask.set(home);
+            }
+        }
+        if mask.is_empty() {
+            mask = allowed;
+        }
+        if let Some(limit) = cap {
+            mask = mask.truncate_to(usize::from(limit));
+        }
+        let count = mask.count().min(usize::from(u8::MAX));
+        if count <= 1 {
+            return Self::SINGLE_ZERO;
+        }
+
+        let mut home = [0u8; 256];
+        for node in 0..=u8::MAX {
+            home[usize::from(node)] = if mask.contains(node) {
+                node
+            } else if cpus.contains(node)
+                && let Some(nearest_home) = nearest_in(node, mask)
+            {
+                nearest_home
+            } else {
+                mask.nth(usize::from(node) % count).unwrap_or(0)
+            };
+        }
+        Self {
+            count: count as u8,
+            home,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn count(&self) -> u8 {
+        self.count
+    }
+
+    /// Maps an OS-reported NUMA node ID to the node its threads allocate from.
+    ///
+    /// A topology with one active node (including a multi-socket host confined
+    /// to one node by `cpuset.mems`, or with CPUs on one node only) resolves
+    /// to `NumaNode::Any`, so arena placement pays no NUMA overhead.
+    #[inline]
+    pub(super) fn resolve_raw_node(&self, raw_node: usize) -> NumaNode {
+        if self.count <= 1 {
+            return NumaNode::Any;
+        }
+        // An ID past the table (no platform reports one) shares an entry of it.
+        NumaNode::Node(self.home[raw_node % self.home.len()])
+    }
+}
+
+/// Process-global lazy once cell: `value` is written once inside
+/// `once.call_once`, before `once.is_done()` becomes true, and is read-only
+/// thereafter.
+struct OnceCell<T> {
+    once: ReentrantOnce,
+    value: SyncCell<T>,
+}
+
+impl<T> OnceCell<T> {
+    const fn new(default: T) -> Self {
+        Self {
+            once: ReentrantOnce::new(),
+            value: SyncCell::new(default),
+        }
+    }
+
+    #[inline]
+    fn get(&self, init: impl FnOnce() -> T) -> &T {
+        if !self.once.is_done() {
+            self.init_slow(init);
+        }
+        // SAFETY: `init_slow` published the initialized value before returning
+        // (and same-thread reentrant calls observe the static default before
+        // `init()` writes and do not retain the reference across `init()`).
+        unsafe { &*self.value.as_ptr() }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slow(&self, init: impl FnOnce() -> T) {
+        self.once.call_once(|| {
+            let value = init();
+            // SAFETY: initializing a stack-local copy avoids any aliasing
+            // hazard if initialization ever re-enters; the single write below
+            // happens before `ReentrantOnce` publishes completion.
+            unsafe {
+                *self.value.as_ptr() = value;
+            }
+        });
+    }
+}
+
+/// Resolves the topology and publishes its node count for the fast paths. A
+/// thread that reads a count above one goes on to the cell, and waits there
+/// until this has returned.
+fn init_numa_topology() -> NumaTopology {
+    let topology = NumaTopology::resolve(
+        pal::numa_node_mask(),
+        options::numa_node_override(),
+        pal::numa_cpu_node_mask,
+        pal::numa_nearest_node,
+    );
+    NUMA_NODE_COUNT.store(topology.count(), Ordering::Release);
+    if topology.count() > 1 {
+        verbose_message(format_args!(
+            "using {} numa regions\n",
+            usize::from(topology.count())
+        ));
+    }
+    topology
+}
+
+static NUMA_TOPOLOGY: OnceCell<NumaTopology> = OnceCell::new(NumaTopology::SINGLE_ZERO);
+
+#[inline]
+fn numa_topology() -> &'static NumaTopology {
+    NUMA_TOPOLOGY.get(init_numa_topology)
+}
 
 /// A successful primitive OS allocation result.
 ///
@@ -51,47 +222,7 @@ impl OsAllocation {
     }
 }
 
-/// `config` is written once inside `once.call_once`, before `once.is_done()`
-/// becomes true, and is read-only thereafter.
-struct OsMemConfigCell {
-    once: ReentrantOnce,
-    config: SyncCell<OsMemConfig>,
-}
-
-impl OsMemConfigCell {
-    const fn new() -> Self {
-        Self {
-            once: ReentrantOnce::new(),
-            config: SyncCell::new(OsMemConfig::DEFAULT),
-        }
-    }
-
-    #[inline]
-    fn get(&self) -> &OsMemConfig {
-        if !self.once.is_done() {
-            self.init_slow();
-        }
-        // SAFETY: `init_slow` published the initialized configuration before
-        // returning; no further writes occur.
-        unsafe { &*self.config.as_ptr() }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn init_slow(&self) {
-        self.once.call_once(|| {
-            let cfg = pal::mem_init();
-            // SAFETY: initializing a stack-local copy avoids any aliasing
-            // hazard if initialization ever re-enters; the single write below
-            // happens before `ReentrantOnce` publishes completion.
-            unsafe {
-                *self.config.as_ptr() = cfg;
-            }
-        });
-    }
-}
-
-static OS_MEM_CONFIG: OsMemConfigCell = OsMemConfigCell::new();
+static OS_MEM_CONFIG: OnceCell<OsMemConfig> = OnceCell::new(OsMemConfig::DEFAULT);
 
 /// Return the initialized process-global OS memory configuration.
 ///
@@ -100,7 +231,7 @@ static OS_MEM_CONFIG: OsMemConfigCell = OsMemConfigCell::new();
 /// (e.g. 16 KiB on Apple Silicon) without racing `os::init`.
 #[inline]
 fn mem_config() -> &'static OsMemConfig {
-    OS_MEM_CONFIG.get()
+    OS_MEM_CONFIG.get(pal::mem_init)
 }
 
 #[inline]
@@ -183,7 +314,11 @@ pub(crate) fn round_up_alloc_size(size: usize) -> usize {
 
 #[inline]
 pub(crate) fn init() {
-    let _ = OS_MEM_CONFIG.get();
+    let _ = mem_config();
+    // Read the NUMA topology now, from the process's own memory policy (what
+    // `numactl` set before `exec`). At the first allocation it could instead be
+    // one that a thread has set for itself for a while.
+    let _ = numa_topology();
 }
 
 /// # Safety
@@ -641,6 +776,7 @@ unsafe fn alloc_raw(
     mut try_alignment: usize,
     commit: bool,
     mut allow_large: bool,
+    numa_node: NumaNode,
 ) -> Option<PrimitiveOsAllocation> {
     // SAFETY: the caller supplies initialized OS configuration and page-sized
     // geometry; raw primitive outputs remain local to this allocation epoch.
@@ -694,6 +830,7 @@ unsafe fn alloc_raw(
                 transparent_huge_pages: large_page_eligible && options::thp_policy().is_enabled(),
             },
             os_tag: options::os_tag(),
+            numa_node: numa_node.node().filter(|_| options::arena_numa_bind()),
         };
         let result = pal::alloc(req);
         if let Err(err) = result {
@@ -734,6 +871,7 @@ unsafe fn alloc_aligned_overreserve(
     alignment: OsAlignment,
     commit_mem: bool,
     cfg: &OsMemConfig,
+    numa_node: NumaNode,
 ) -> Option<OsAllocation> {
     let over_size = alignment.overreserve(size)?;
     // Without partial free: if virtual reserve is available, reserve
@@ -751,7 +889,7 @@ unsafe fn alloc_aligned_overreserve(
         base,
         mut initially_zero,
         pinned,
-    } = unsafe { alloc_raw(over_size, 1, over_commit, false) }?;
+    } = unsafe { alloc_raw(over_size, 1, over_commit, false, numa_node) }?;
     let raw_p = base.as_ptr();
 
     let aligned_p = ptr_align_up(raw_p, alignment.get());
@@ -854,6 +992,7 @@ pub(crate) unsafe fn alloc_aligned(
     alignment: usize,
     commit: bool,
     allow_large: bool,
+    numa_node: NumaNode,
 ) -> Option<OsAllocation> {
     if size == 0 {
         return None;
@@ -875,37 +1014,39 @@ pub(crate) unsafe fn alloc_aligned(
     let direct = if try_direct_alloc {
         // SAFETY: normalized `size` is a nonzero page multiple; OS configuration
         // and current subprocess statistics remain live for the attempt.
-        unsafe { alloc_raw(size, alignment.get(), commit, allow_large) }.and_then(|alloc| {
-            if ptr_is_aligned(alloc.base.as_ptr(), alignment.get()) {
-                Some(OsAllocation {
-                    ptr: alloc.base.as_non_null(),
-                    memid: MemId::os(
-                        Some(alloc.base),
-                        ReservedBytes::new(size),
-                        InitiallyCommitted(commit),
-                        alloc.initially_zero,
-                        alloc.pinned,
-                    ),
-                })
-            } else {
-                // SAFETY: this rejected direct mapping is exactly `size` bytes;
-                // committed accounting matches the allocation request.
-                unsafe {
-                    free_raw_range(
-                        alloc.base.as_non_null(),
-                        ReservedBytes::new(size),
-                        CommittedBytes::new(if commit { size } else { 0 }),
-                        None,
-                    )
-                };
-                None
-            }
-        })
+        unsafe { alloc_raw(size, alignment.get(), commit, allow_large, numa_node) }.and_then(
+            |alloc| {
+                if ptr_is_aligned(alloc.base.as_ptr(), alignment.get()) {
+                    Some(OsAllocation {
+                        ptr: alloc.base.as_non_null(),
+                        memid: MemId::os(
+                            Some(alloc.base),
+                            ReservedBytes::new(size),
+                            InitiallyCommitted(commit),
+                            alloc.initially_zero,
+                            alloc.pinned,
+                        ),
+                    })
+                } else {
+                    // SAFETY: this rejected direct mapping is exactly `size` bytes;
+                    // committed accounting matches the allocation request.
+                    unsafe {
+                        free_raw_range(
+                            alloc.base.as_non_null(),
+                            ReservedBytes::new(size),
+                            CommittedBytes::new(if commit { size } else { 0 }),
+                            None,
+                        )
+                    };
+                    None
+                }
+            },
+        )
     } else {
         None
     };
 
-    direct.or_else(|| unsafe { alloc_aligned_overreserve(size, alignment, commit, cfg) })
+    direct.or_else(|| unsafe { alloc_aligned_overreserve(size, alignment, commit, cfg, numa_node) })
 }
 
 /// # Safety
@@ -913,7 +1054,7 @@ pub(crate) unsafe fn alloc_aligned(
 /// remain live and initialized. On success, the caller must eventually release
 /// the returned mapping with its paired [`MemId`].
 #[inline(never)]
-pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
+pub(crate) unsafe fn zalloc(size: usize, numa_node: NumaNode) -> Option<OsAllocation> {
     if size == 0 {
         return None;
     }
@@ -924,7 +1065,7 @@ pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
         base,
         initially_zero,
         pinned,
-    } = unsafe { alloc_raw(backing_size, 0, true, false) }?;
+    } = unsafe { alloc_raw(backing_size, 0, true, false, numa_node) }?;
     let ptr = base.as_non_null();
     if !initially_zero.0 {
         // SAFETY: the successful committed mapping is writable for at least the
@@ -950,6 +1091,7 @@ pub(crate) unsafe fn alloc_aligned_at_offset(
     offset: usize,
     commit: bool,
     allow_large: bool,
+    numa_node: NumaNode,
 ) -> Option<OsAllocation> {
     let os_page_size = page_size_typed();
     if offset > size {
@@ -957,7 +1099,7 @@ pub(crate) unsafe fn alloc_aligned_at_offset(
     }
     let alignment = OsAlignment::from_page_multiple(alignment, os_page_size)?;
     if offset == 0 {
-        return unsafe { alloc_aligned(size, alignment.get(), commit, allow_large) };
+        return unsafe { alloc_aligned(size, alignment.get(), commit, allow_large, numa_node) };
     }
 
     let extra = alignment
@@ -968,7 +1110,7 @@ pub(crate) unsafe fn alloc_aligned_at_offset(
         .filter(|total| *total < usize::MAX)?;
     // Do not request pinned large OS pages when `offset > 0`: a sub-hugepage
     // leading `extra` prefix cannot be partially decommitted from a pinned mapping.
-    let alloc = unsafe { alloc_aligned(oversize, alignment.get(), commit, false) }?;
+    let alloc = unsafe { alloc_aligned(oversize, alignment.get(), commit, false, numa_node) }?;
     let start = alloc.as_ptr();
 
     let p = unsafe { start.add(extra) };
@@ -998,49 +1140,39 @@ pub(crate) unsafe fn alloc_aligned_at_offset(
     })
 }
 
-/// Return the process-wide NUMA node count, initializing its atomic cache when needed.
-///
-/// The allocator lifecycle completes `os::init` and primitive dispatch
-/// initialization before NUMA queries become reachable, and never mutates the
-/// platform NUMA dispatch statics afterward.
-#[inline(never)]
+/// Return the process-wide effective NUMA node count, initializing the cached
+/// topology when needed.
+#[inline]
 pub(crate) fn numa_node_count() -> u8 {
-    let mut count = NUMA_NODE_COUNT.load(Ordering::Acquire);
-    if count == 0 {
-        count = if let Some(configured) = options::numa_node_override() {
-            configured
-        } else {
-            // SAFETY: allocator lifecycle completed `os::init` and primitive
-            // initialization, and excludes concurrent or subsequent mutation of
-            // Windows dynamic-dispatch statics. The primitive synchronously owns
-            // every syscall/path/output buffer used by this query.
-            let n = pal::numa_node_count();
-            n.clamp(1, usize::from(u8::MAX)) as u8
-        };
-        NUMA_NODE_COUNT.store(count, Ordering::Release);
-        if count > 1 {
-            verbose_message(format_args!("using {} numa regions\n", usize::from(count)));
-        }
+    let count = NUMA_NODE_COUNT.load(Ordering::Relaxed);
+    if count != 0 {
+        return count;
     }
+    let count = numa_topology().count();
     alloc_debug_assert!(count > 0);
     count
 }
 
-/// Return the current process NUMA node in its scalar domain type. Allocator
-/// lifecycle guarantees primitive initialization before this API is used.
 #[inline(never)]
-pub(crate) fn current_numa_node() -> NumaNode {
-    let node = if NUMA_NODE_COUNT.load(Ordering::Relaxed) == 1 {
-        0
-    } else {
-        let numa_count = usize::from(numa_node_count());
-        if numa_count <= 1 {
-            0
-        } else {
-            let n = pal::numa_node();
-            let numa_node = if n < numa_count { n } else { n % numa_count };
-            numa_node as u8
-        }
-    };
-    NumaNode::Node(node)
+fn effective_numa_node_slow() -> NumaNode {
+    if !options::arena_is_numa_local() {
+        return NumaNode::Any;
+    }
+    numa_topology().resolve_raw_node(pal::numa_node())
+}
+
+/// Return the calling thread's effective NUMA node affinity, honoring
+/// `options::arena_is_numa_local()`.
+///
+/// This is where a request gets its node: nothing else reads that option or
+/// makes a `NumaNode::Node`, so the arena layer passes the node on as given.
+///
+/// On single-node systems (and containers restricted to one memory node),
+/// returns `NumaNode::Any` after a single relaxed byte load with zero OS calls.
+#[inline]
+pub(crate) fn effective_numa_node() -> NumaNode {
+    if NUMA_NODE_COUNT.load(Ordering::Relaxed) == 1 {
+        return NumaNode::Any;
+    }
+    effective_numa_node_slow()
 }

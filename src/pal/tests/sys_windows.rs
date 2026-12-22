@@ -113,6 +113,15 @@ const _: () = {
             && align_of::<sys::PROCESSOR_NUMBER>() == align_of::<kernel::PROCESSOR_NUMBER>()
     );
     assert!(
+        size_of::<sys::GROUP_AFFINITY>() == size_of::<system_information::GROUP_AFFINITY>()
+            && align_of::<sys::GROUP_AFFINITY>()
+                == align_of::<system_information::GROUP_AFFINITY>()
+            && offset_of!(sys::GROUP_AFFINITY, Mask)
+                == offset_of!(system_information::GROUP_AFFINITY, Mask)
+            && offset_of!(sys::GROUP_AFFINITY, Group)
+                == offset_of!(system_information::GROUP_AFFINITY, Group)
+    );
+    assert!(
         size_of::<sys::SRWLOCK>() == size_of::<threading::SRWLOCK>()
             && align_of::<sys::SRWLOCK>() == align_of::<threading::SRWLOCK>()
     );

@@ -253,10 +253,10 @@ pub(crate) unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsErro
 }
 
 #[inline]
-pub(crate) fn clock_now_ms() -> Option<i64> {
+pub(crate) fn clock_now_ms(clock: sys::clockid_t) -> Option<i64> {
     let mut t = MaybeUninit::<sys::timespec>::uninit();
     // SAFETY: `t` is writable storage for one `timespec`.
-    if unsafe { sys::clock_gettime(sys::CLOCK_MONOTONIC, t.as_mut_ptr()) } != 0 {
+    if unsafe { sys::clock_gettime(clock, t.as_mut_ptr()) } != 0 {
         return None;
     }
     // SAFETY: a successful `clock_gettime` initialized `t`.

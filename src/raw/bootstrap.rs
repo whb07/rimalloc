@@ -107,6 +107,7 @@ pub(super) unsafe fn malloc(size: usize) -> *mut c_void {
             overcommit: false,
             large_pages: crate::pal::LargePageRequest::default(),
             os_tag: 0,
+            numa_node: None,
         };
         let Ok(mapping) = crate::pal::alloc(request) else {
             return ptr::null_mut();

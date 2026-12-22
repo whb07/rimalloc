@@ -25,6 +25,24 @@ cargo build -p rimalloc-capi --release --features c-abi
 cargo build -p rimalloc-capi --release --features interpose
 ```
 
+## NUMA
+
+On a machine with more than one memory node, each node gets its own arenas and a
+thread allocates from those of the node it runs on, so the kernel's first-touch
+placement keeps its memory local. Nothing needs configuring: `numactl` and
+`cpuset` limits are honored, and on a single node this is off.
+These environment variables (0 or 1 unless noted) change it:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `RIMALLOC_ARENA_IS_NUMA_LOCAL` | 1 | 0 shares all arenas between the nodes: less memory held per node, more remote accesses. |
+| `RIMALLOC_USE_NUMA_NODES` | all | Use at most this many nodes (a count); 1 turns NUMA support off. |
+| `RIMALLOC_ARENA_NUMA_BIND` | 0 | 1 also sets a preferred-node policy on each arena (Linux). Pages then land on the arena's node even if another node touches them first, and automatic NUMA balancing no longer moves them. |
+
+Memory freed on one node is not reused by another node's threads right away. When
+one node grows, idle memory beyond 128 MiB on the others is returned to the OS;
+the rest follows `RIMALLOC_PURGE_DELAY` (milliseconds, default 1000).
+
 ## Verification
 
 ```sh

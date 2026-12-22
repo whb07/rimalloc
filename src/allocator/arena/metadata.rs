@@ -18,7 +18,9 @@ use crate::allocator::heap::Subproc;
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::{MemId, ReservedBytes};
 use crate::allocator::model_trace::model_event;
-use crate::allocator::options::{self, warning_message};
+#[cfg(rimalloc_model_trace)]
+use crate::allocator::options;
+use crate::allocator::options::warning_message;
 use crate::allocator::os;
 use crate::allocator::page::Page;
 use crate::allocator::ptr::OsMemPtr;
@@ -196,6 +198,7 @@ impl Subproc {
             };
             self.arena_slot(arena_idx)
                 .store(ptr::null_mut(), Ordering::Release);
+            self.clear_arena_meta(arena_idx);
             let memid = arena_ptr.memid();
             if memid.is_os() {
                 // SAFETY: this OS-owned arena was unlinked exactly once; its
@@ -224,7 +227,7 @@ impl Subproc {
     /// `arena` must be a fully set-up but unpublished arena belonging to this
     /// subprocess, with no reference to it live: its index and subproc fields are
     /// written here until publication. Arena destruction must not race.
-    unsafe fn register_arena(&self, arena: *mut Arena) -> bool {
+    pub(super) unsafe fn register_arena(&self, arena: *mut Arena) -> bool {
         // SAFETY: the caller's set-up arena has its slice count.
         alloc_debug_assert!(unsafe { (*arena).slice_count } > 0);
 
@@ -239,6 +242,7 @@ impl Subproc {
                     .compare_exchange(ptr::null_mut(), arena, Ordering::Release, Ordering::Relaxed)
                     .is_ok()
                 {
+                    self.set_arena_meta(arena_idx, (*arena).numa_node, (*arena).memid.is_pinned());
                     self.stats().arena_count.increase(1);
                     true
                 } else {
@@ -388,15 +392,11 @@ impl Subproc {
             (*arena).memid = memid;
             (*arena).slice_count = slice_count_usize;
             (*arena).info_slices = info_slices;
-            let numa_node = if numa_node.is_any() && options::arena_is_numa_local() {
-                os::current_numa_node()
-            } else {
-                numa_node
-            };
-            // This unpublished arena is exclusively initialized here; write the
-            // complete typed NUMA value before registry publication.
+            // Caller passes the NUMA node the backing mapping was reserved for
+            // (or `Any` for globally shared / donated arenas).
             (*arena).numa_node = numa_node;
             (*arena).purge_expire.clear(Ordering::Relaxed);
+            (*arena).grown_slices.store(0, Ordering::Relaxed);
         }
 
         // SAFETY: the caller's slice-aligned live arena base and validated layout
@@ -431,10 +431,15 @@ impl Subproc {
             // MemId proves every backing slice was initially committed.
             slices_committed.init_set_range(0, slice_count_usize);
         }
-        if !memid.initially_zero() {
-            // MemId proves the caller-provided backing was not initially zero.
-            slices_dirty.init_set_range(0, slice_count_usize);
-        }
+        // Backing that did not start zeroed is dirty throughout. Otherwise only the
+        // metadata itself is in use: `collapse_dense_regions` would leave it on base
+        // pages if it did not count, and every thread reads the page metadata here.
+        let used = if memid.initially_zero() {
+            info_slices
+        } else {
+            slice_count_usize
+        };
+        slices_dirty.init_set_range(0, used);
         model_event!(
             CArena,
             arena.addr(),

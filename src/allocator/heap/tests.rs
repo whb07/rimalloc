@@ -277,7 +277,8 @@ mod regression_tests {
             let bin_abandoned_sum: usize = (*heap)
                 .abandoned_count
                 .iter()
-                .map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
+                .flat_map(|bucket| bucket.iter())
+                .map(|c| c.load(core::sync::atomic::Ordering::Relaxed) as usize)
                 .sum();
             destroy(heap);
             (stats_abandoned, bin_abandoned_sum)
@@ -304,4 +305,6 @@ fn shared_metadata_keeps_heap_locks_on_distinct_cache_lines() {
         offset_of!(HeapMeta, os_abandoned_pages) / 64,
         offset_of!(HeapMeta, arena_pages_lock) / 64
     );
+    // Abandon and reclaim write the counts; arena walks read line 0.
+    assert!(offset_of!(HeapMeta, abandoned_count) >= 64);
 }

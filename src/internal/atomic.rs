@@ -293,27 +293,45 @@ impl ReentrantOnce {
     }
 }
 
-// Fork gate. Every held allocator lock holds an entry in `FORK_GATE`. Before
+// Fork gate. Every held allocator lock holds an entry in the gate. Before
 // `fork`, `fork_prepare` waits until no thread holds an allocator lock and
 // closes the gate, so the child never inherits a lock owned by a thread that
-// does not exist there. The gate closes only at zero, so a thread already
-// holding a lock can always take nested ones. The forking thread may still
-// take locks while the gate is closed: fork handlers run on it and allocate.
+// does not exist there. The forking thread may still take locks while the gate
+// is closed: fork handlers run on it and allocate.
 //
 // Lock-free transitions whose steps the child must see all of or none of hold
 // an entry too. `fork` copies memory while the other threads keep running, so
 // the child can get one page from before a step and another from after it.
-static FORK_GATE: AtomicUsize = AtomicUsize::new(0);
+//
+// Entering is frequent and forking is rare, so the entries are counted in
+// shards, each on its own cache line, and the forking thread pays for visiting
+// them all. A thread always uses the same shard, and a shard closes only at
+// zero: a thread that holds an entry finds its shard open, so it can always
+// take nested ones, and the thread closing the gate waits for it.
+#[repr(C, align(128))]
+struct ForkGateShard(AtomicUsize);
+
+const FORK_GATE_SHARD_BITS: u32 = if pal::HAS_FORK { 6 } else { 0 };
+static FORK_GATE: [ForkGateShard; 1 << FORK_GATE_SHARD_BITS] =
+    [const { ForkGateShard(AtomicUsize::new(0)) }; 1 << FORK_GATE_SHARD_BITS];
 static FORK_OWNER: AtomicUsize = AtomicUsize::new(0);
 const FORK_GATE_CLOSED: usize = 1 << (usize::BITS - 1);
 
-/// RAII scope holding one entry in `FORK_GATE` so non-lock critical sections
+/// The gate shard of the thread `tid`. Thread ids are addresses a fixed stride
+/// apart, which a multiplicative hash spreads evenly.
+#[inline(always)]
+fn fork_gate_shard(tid: usize) -> &'static AtomicUsize {
+    let hash = (tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    &FORK_GATE[(hash >> (32 - FORK_GATE_SHARD_BITS)) as usize & (FORK_GATE.len() - 1)].0
+}
+
+/// RAII scope holding one entry in the fork gate so non-lock critical sections
 /// such as `PURGE_GUARD` quiesce cleanly across `fork`.
 ///
 /// The private field means only [`Self::try_enter`] can make one: dropping a
-/// guard that never entered would underflow the gate into its closed state and
-/// make every later `AllocLock::lock` spin forever.
-pub(crate) struct ForkGateGuard(());
+/// guard that never entered would underflow a shard into its closed state and
+/// make every later `AllocLock::lock` on it spin forever.
+pub(crate) struct ForkGateGuard(&'static AtomicUsize);
 
 impl ForkGateGuard {
     /// Enters the gate, waiting out a fork in progress on another thread.
@@ -329,20 +347,23 @@ impl ForkGateGuard {
 
     #[inline]
     pub(crate) fn try_enter() -> Option<Self> {
-        let mut state = FORK_GATE.load(Ordering::Acquire);
+        if !pal::HAS_FORK {
+            return Some(Self(&FORK_GATE[0].0));
+        }
+        let tid = pal::thread_id().get();
+        let shard = fork_gate_shard(tid);
+        let mut state = shard.load(Ordering::Relaxed);
         loop {
-            if state & FORK_GATE_CLOSED != 0
-                && FORK_OWNER.load(Ordering::Acquire) != pal::thread_id().get()
-            {
+            if state & FORK_GATE_CLOSED != 0 && FORK_OWNER.load(Ordering::Acquire) != tid {
                 return None;
             }
-            match FORK_GATE.compare_exchange_weak(
+            match shard.compare_exchange_weak(
                 state,
                 state + 1,
                 Ordering::Acquire,
-                Ordering::Acquire,
+                Ordering::Relaxed,
             ) {
-                Ok(_) => return Some(Self(())),
+                Ok(_) => return Some(Self(shard)),
                 Err(current) => state = current,
             }
         }
@@ -352,7 +373,10 @@ impl ForkGateGuard {
 impl Drop for ForkGateGuard {
     #[inline]
     fn drop(&mut self) {
-        let prev = FORK_GATE.fetch_sub(1, Ordering::Release);
+        if !pal::HAS_FORK {
+            return;
+        }
+        let prev = self.0.fetch_sub(1, Ordering::Release);
         alloc_debug_assert!((prev & !FORK_GATE_CLOSED) > 0);
     }
 }
@@ -371,18 +395,25 @@ pub(crate) extern "C" fn fork_prepare() {
     {
         crate::pal::thread_yield();
     }
-    while FORK_GATE
-        .compare_exchange_weak(0, FORK_GATE_CLOSED, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        crate::pal::thread_yield();
+    // A thread kept out of a closed shard holds no entry, so it cannot be what
+    // an entry in a later shard waits for.
+    for shard in &FORK_GATE {
+        while shard
+            .0
+            .compare_exchange_weak(0, FORK_GATE_CLOSED, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            crate::pal::thread_yield();
+        }
     }
 }
 
 /// `pthread_atfork` / Darwin zone `force_unlock` & `reinit_lock` handler:
 /// reopens the gate and releases fork-prepare serialization.
 pub(crate) extern "C" fn fork_reopen() {
-    FORK_GATE.store(0, Ordering::Release);
+    for shard in &FORK_GATE {
+        shard.0.store(0, Ordering::Release);
+    }
     FORK_OWNER.store(0, Ordering::Release);
 }
 

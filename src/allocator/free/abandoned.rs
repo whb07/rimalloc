@@ -167,7 +167,8 @@ impl OwnedAbandonedPage {
         // page's heap, which stays so through the reclaim decision and transition.
         let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, associated) };
 
-        let max_reclaim = if associated.as_ptr() == page_ptr.theap_raw() {
+        let own_page = associated.as_ptr() == page_ptr.theap_raw();
+        let max_reclaim = if own_page {
             let context = if owner.tld().is_in_threadpool() {
                 ReclaimContext::ThreadPool
             } else {
@@ -177,20 +178,23 @@ impl OwnedAbandonedPage {
         } else if reclaim_on_free.is_cross_thread_allowed()
             && !owner.tld().is_in_threadpool()
             && !page_ptr.is_mostly_used()
-            && page_ptr.memid().is_arena()
         {
             options::reclaim_limit(ReclaimContext::CrossThreadHeap)
         } else {
             // Another thread's page that this mode or the page itself rules
-            // out: it stays abandoned for a thread that allocates its size
-            // (`try_find_abandoned_page`). C 3.3.2 falls through here with a
-            // limit of 0, which adopts the page whenever this thread has none
+            // out: it stays abandoned. A thread that allocates its size can
+            // still take an arena page (`try_find_abandoned_page`), but that
+            // search does not see an OS-backed one, which goes unused until a
+            // later free adopts or empties it. C 3.3.2 falls through here with
+            // a limit of 0, which adopts the page whenever this thread has none
             // of its size, past every check above.
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::abandoned_reclaim_fail_reclaim_disabled();
             return Err(self);
         };
 
+        // Check the L1 thread-local queue cap before consulting NUMA locality
+        // so full queues reject immediately with zero OS/topology lookups.
         if let PageReclaimLimit::Bounded(max_reclaim) = max_reclaim {
             // SAFETY: `owner` retains the live current-thread heap witness. The validated block
             // size selects its matching live queue, whose count remains stable under exclusive
@@ -204,6 +208,21 @@ impl OwnedAbandonedPage {
                 bench_diagnostics::abandoned_reclaim_fail_queue_limit();
                 return Err(self);
             }
+        }
+
+        // Another thread's page is adopted only from a local arena. A thread takes
+        // its own page back wherever it now runs: a refusal would send every later
+        // free of the page through this path again.
+        let numa_local = own_page
+            || page_ptr.memid().as_arena().is_none_or(|a| {
+                let arena_numa = a.arena().numa_node();
+                arena_numa.is_any()
+                    || arena_numa.is_suitable_for(crate::allocator::os::effective_numa_node())
+            });
+        if !numa_local {
+            #[cfg(feature = "bench-diagnostics")]
+            bench_diagnostics::abandoned_reclaim_fail_reclaim_disabled();
+            return Err(self);
         }
 
         // SAFETY: the unique claimed page, its backing/MemId and abandoned publication, and

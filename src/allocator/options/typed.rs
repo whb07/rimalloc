@@ -139,9 +139,20 @@ pub(crate) fn arena_max_object_size() -> usize {
     OptionId::ArenaMaxObjectSize.get_size()
 }
 
+/// Whether arenas are split per NUMA node, each serving the threads that run
+/// on its node.
 #[inline]
 pub(crate) fn arena_is_numa_local() -> bool {
     OptionId::ArenaIsNumaLocal.is_enabled()
+}
+
+/// Whether memory mapped for a NUMA node also gets an OS placement policy
+/// preferring that node. Off by default: the policy overrides where the
+/// application first touches the memory, takes it out of the kernel's
+/// automatic NUMA balancing, and outlasts a policy the process sets later.
+#[inline]
+pub(crate) fn arena_numa_bind() -> bool {
+    OptionId::ArenaNumaBind.is_enabled()
 }
 
 #[inline]

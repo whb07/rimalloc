@@ -435,7 +435,15 @@ pub(crate) unsafe fn init() -> bool {
     let reserve_size = page_map_size + submap_size;
     let commit = page_map_size <= 64 * KIB || options::page_map_commit() || os::has_overcommit();
 
-    let Some(alloc) = (unsafe { os::alloc_aligned(reserve_size, 1, commit, true) }) else {
+    let Some(alloc) = (unsafe {
+        os::alloc_aligned(
+            reserve_size,
+            1,
+            commit,
+            true,
+            crate::allocator::scalar::NumaNode::Any,
+        )
+    }) else {
         drop(meta);
         error_message(
             DiagnosticError::OutOfMemory,
@@ -630,7 +638,9 @@ unsafe fn ensure_submap_at(idx: PageMapIndex) -> Option<PublishedSubmap> {
     if let Some(existing) = unsafe { PublishedSubmap::from_raw(slot.load(Ordering::Acquire)) } {
         return Some(existing);
     }
-    let Some(alloc) = (unsafe { os::zalloc(PAGE_MAP_SUB_SIZE) }) else {
+    let Some(alloc) =
+        (unsafe { os::zalloc(PAGE_MAP_SUB_SIZE, crate::allocator::scalar::NumaNode::Any) })
+    else {
         drop(guard);
         warning_message(format_args!(
             "internal error: unable to extend the page map\n"

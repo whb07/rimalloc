@@ -117,6 +117,8 @@ fn numa_node_models_any_and_normalized_affinity() {
 
     assert!(any.is_any());
     assert!(!node.is_any());
+    assert_eq!(any.node(), None);
+    assert_eq!(node.node(), Some(5));
     assert!(NumaNode::Node(2).is_suitable_for(any));
     assert!(any.is_suitable_for(node));
     assert!(NumaNode::Node(5).is_suitable_for(node));

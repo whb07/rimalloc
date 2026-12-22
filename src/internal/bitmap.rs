@@ -832,6 +832,21 @@ impl BitmapRef<'_> {
             .sum()
     }
 
+    /// Counts the bits set both here and in `other`.
+    pub(crate) fn popcount_shared(&self, other: &BinnedBitmapRef<'_>) -> usize {
+        let mut total = 0;
+        let _ = self.for_each_nonempty_chunk(|chunk_idx, chunk| {
+            if let Some(other) = other.base.chunks.get(chunk_idx) {
+                for (a, b) in chunk.bfields.iter().zip(&other.bfields) {
+                    let both = a.load(Ordering::Relaxed) & b.load(Ordering::Relaxed);
+                    total += both.count_ones() as usize;
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        total
+    }
+
     fn all_in_state(&self, idx: usize, n: usize, expected_set: bool) -> bool {
         let Some(n) = self.clamp_range(idx, n) else {
             return false;

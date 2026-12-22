@@ -112,6 +112,7 @@ fn darwin_decommit_marks_pages_reusable_and_reuse_clears_it() {
             overcommit: true,
             large_pages: LargePageRequest::default(),
             os_tag: 254,
+            numa_node: None,
         };
         let mapped = alloc(req).expect("Darwin alloc must succeed");
         let p = mapped.ptr;

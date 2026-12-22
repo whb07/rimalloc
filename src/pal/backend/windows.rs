@@ -25,7 +25,6 @@ use core::ffi::c_char;
 use core::ffi::{CStr, c_int, c_void};
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
-#[cfg(not(miri))]
 use core::sync::atomic::Ordering;
 
 use crate::allocator::config::MIB;
@@ -33,13 +32,18 @@ use crate::allocator::thread_heap::ThreadHeap;
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+    self, CommitOutcome, CpuNodeCache, DecommitOutcome, NumaNodeMask, OsAlloc, OsAllocRequest,
+    OsError, OsMemConfig, PageAccess,
 };
 
 pub(crate) use lock::Lock;
 #[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
+
+/// Indexed by `group * 64 + number`. `GetCurrentProcessorNumberEx` runs in
+/// userspace without touching `LastError`, so a hit costs no kernel trap.
+static CPU_TO_NODE: CpuNodeCache = CpuNodeCache::new();
 
 /// The calling thread's last Win32 error as a non-zero [`OsError`].
 fn last_error() -> OsError {
@@ -123,17 +127,39 @@ impl contract::Memory for Os {
             crate::pal::CommitMode::Commit => sys::MEM_RESERVE | sys::MEM_COMMIT,
             crate::pal::CommitMode::ReserveOnly => sys::MEM_RESERVE,
         };
-        let try_alloc = |addr: *mut c_void| -> Option<NonNull<u8>> {
-            // SAFETY: `VirtualAlloc` treats the address as a placement request.
-            NonNull::new(
-                unsafe { sys::VirtualAlloc(addr, size, flags, sys::PAGE_READWRITE) }.cast::<u8>(),
-            )
+        let alloc_at = |addr: *mut c_void, numa_node: Option<u8>| -> Option<NonNull<u8>> {
+            let p = match numa_node {
+                Some(node) => {
+                    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `VirtualAllocExNuma`
+                    // treats `addr` as a placement hint and prefers physical memory on `node`.
+                    unsafe {
+                        sys::VirtualAllocExNuma(
+                            sys::GetCurrentProcess(),
+                            addr,
+                            size,
+                            flags,
+                            sys::PAGE_READWRITE,
+                            u32::from(node),
+                        )
+                    }
+                }
+                None => {
+                    // SAFETY: `VirtualAlloc` treats the address as a placement request.
+                    unsafe { sys::VirtualAlloc(addr, size, flags, sys::PAGE_READWRITE) }
+                }
+            };
+            NonNull::new(p.cast::<u8>())
         };
-        let ptr = req
-            .hint
-            .and_then(|hint| try_alloc(hint.as_ptr().cast::<c_void>()))
-            .or_else(|| try_alloc(ptr::null_mut()))
-            .ok_or_else(last_error)?;
+        let try_with_hint = |numa_node: Option<u8>| {
+            req.hint
+                .and_then(|hint| alloc_at(hint.as_ptr().cast::<c_void>(), numa_node))
+                .or_else(|| alloc_at(ptr::null_mut(), numa_node))
+        };
+        let ptr = match req.numa_node {
+            Some(node) => try_with_hint(Some(node)).or_else(|| try_with_hint(None)),
+            None => try_with_hint(None),
+        }
+        .ok_or_else(last_error)?;
         Ok(OsAlloc {
             ptr,
             is_large: false,
@@ -417,29 +443,46 @@ impl contract::Services for Os {
 
     fn numa_node() -> usize {
         let mut processor = sys::PROCESSOR_NUMBER::default();
+        // SAFETY: `GetCurrentProcessorNumberEx` writes `processor` in userspace
+        // and does not alter `LastError`.
+        unsafe { sys::GetCurrentProcessorNumberEx(&raw mut processor) };
+        let idx = usize::from(processor.Group) * 64 + usize::from(processor.Number);
+        if let Some(node) = CPU_TO_NODE.get(idx) {
+            return node;
+        }
+        let _preserve = PreserveLastError::enter();
         let mut node = 0_u16;
-        // SAFETY: both calls write the structures they are given.
-        unsafe {
-            sys::GetCurrentProcessorNumberEx(&raw mut processor);
-            if sys::GetNumaProcessorNodeEx(&raw const processor, &raw mut node) == 0 {
-                return 0;
-            }
+        // SAFETY: `GetNumaProcessorNodeEx` reads `processor` and writes `node`.
+        if unsafe { sys::GetNumaProcessorNodeEx(&raw const processor, &raw mut node) } == 0 {
+            return 0;
         }
         // The system reports an unknown node as 0xffff.
         if node == u16::MAX {
-            0
-        } else {
-            usize::from(node)
+            return 0;
         }
+        CPU_TO_NODE.set(idx, usize::from(node));
+        usize::from(node)
     }
 
-    fn numa_node_count() -> usize {
+    fn numa_node_mask() -> NumaNodeMask {
+        let _preserve = PreserveLastError::enter();
         let mut highest = 0_u32;
         // SAFETY: the call writes the one `u32` it is given.
-        if unsafe { sys::GetNumaHighestNodeNumber(&raw mut highest) } == 0 {
-            return 1;
+        if unsafe { sys::GetNumaHighestNodeNumber(&raw mut highest) } == 0 || highest == 0 {
+            return NumaNodeMask::SINGLE_ZERO;
         }
-        highest as usize + 1
+        let max_node = highest.min(u32::from(u8::MAX)) as u16;
+        let mut mask = NumaNodeMask::EMPTY;
+        for node in 0..=max_node {
+            let mut affinity = sys::GROUP_AFFINITY::default();
+            // SAFETY: `affinity` is writable storage for one `GROUP_AFFINITY`.
+            if unsafe { sys::GetNumaNodeProcessorMaskEx(node, &raw mut affinity) } != 0
+                && affinity.Mask != 0
+            {
+                mask.set(node as u8);
+            }
+        }
+        mask
     }
 
     #[cfg(not(miri))]

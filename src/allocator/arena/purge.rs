@@ -3,18 +3,20 @@
 //! These helpers keep delayed purge state and OS decommit handoff together
 //! while the parent arena module retains page allocation and lifecycle logic.
 
+use core::ops::ControlFlow;
 use core::sync::atomic::Ordering;
 
 use super::{
     ARENA_SLICE_SIZE, ArenaRef, ArenaRingIter, SliceRange, meta, size_of_slices, slices_for_size,
 };
+use crate::allocator::config::MIB;
 use crate::allocator::heap::Subproc;
 use crate::allocator::init::is_preloading;
 use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{error_message, purge_delay};
 use crate::allocator::os;
-use crate::allocator::scalar::{DiagnosticError, PurgeDelay, PurgeExpire};
+use crate::allocator::scalar::{DiagnosticError, NumaNode, PurgeDelay, PurgeExpire};
 use crate::allocator::thread_heap::Tld;
 use crate::allocator::tracking;
 use crate::internal::alloc_debug_assert;
@@ -336,21 +338,9 @@ impl ArenaRef {
             });
         } else {
             let _ = purge_map.drain_aligned_ranges(minslices, |slice_index, slice_count| {
-                let action =
-                    if let Ok(range) = SliceRange::new(slice_index, slice_count, arena_slices) {
-                        if self.try_purge_range(range) {
-                            any_purged = true;
-                            DrainAction::Consumed
-                        } else {
-                            // Aligned multi-slice claim lost a race: retain its purge bits
-                            // without splitting the run into single-slice purges.
-                            DrainAction::Retain
-                        }
-                    } else {
-                        alloc_debug_assert!(false);
-                        DrainAction::Consumed
-                    };
-                core::ops::ControlFlow::Continue(action)
+                let action = self.try_purge_run(slice_index, slice_count);
+                any_purged |= action == DrainAction::Consumed;
+                ControlFlow::Continue(action)
             });
         }
 
@@ -360,9 +350,112 @@ impl ArenaRef {
             PurgeOutcome::Idle
         }
     }
+
+    /// Purge a run drained from the purge bitmap. One whose claim lost a race keeps
+    /// its purge bits rather than being split into single slices.
+    fn try_purge_run(self, start: usize, len: usize) -> DrainAction {
+        let Ok(range) = SliceRange::new(start, len, self.slice_count()) else {
+            alloc_debug_assert!(false);
+            return DrainAction::Consumed;
+        };
+        if self.try_purge_range(range) {
+            DrainAction::Consumed
+        } else {
+            DrainAction::Retain
+        }
+    }
+}
+
+/// Memory freed on one NUMA node stays resident until its purge is due, and the
+/// threads of another node do not reuse it. Without a bound, load that moves
+/// between nodes would keep its peak resident once per node.
+///
+/// Resident memory only grows when a claim takes slices that hold none, so that
+/// is when idle memory elsewhere is given back, as much as was just taken: what
+/// the purges cost stays proportional to the page faults of the growth itself.
+/// Up to [`IDLE_ELSEWHERE_SLICES`] are left alone, so that small swings between
+/// nodes cost neither.
+pub(crate) const GROWTH_STEP_SLICES: usize = 16 * MIB / ARENA_SLICE_SIZE;
+pub(crate) const IDLE_ELSEWHERE_SLICES: usize = 128 * MIB / ARENA_SLICE_SIZE;
+/// Purge whole huge pages only: splitting one costs more than it returns.
+const REBALANCE_RUN_SLICES: usize = super::THP_REGION_SLICES;
+
+impl ArenaRef {
+    /// Record that `range`, just claimed by the caller, was handed out.
+    #[inline]
+    pub(super) fn note_growth(self, range: SliceRange) {
+        if self.numa_node().is_any() {
+            return;
+        }
+        // Nothing to balance while no memory is idle anywhere (always so when
+        // purging is off or immediate): every thread on the arena writes the count.
+        let subproc = self.subproc();
+        if subproc.purge_expire_cell().load(Ordering::Relaxed) == PurgeExpire::Unscheduled {
+            return;
+        }
+        // A free slice holds memory exactly while it is queued for a purge.
+        let count = range.count_usize();
+        let resident = self
+            .slices_purge()
+            .popcount_range(range.start_usize(), count);
+        if resident < count {
+            let grown = count - resident;
+            let before = self.grown_slices().fetch_add(grown, Ordering::Relaxed);
+            if before / GROWTH_STEP_SLICES != before.wrapping_add(grown) / GROWTH_STEP_SLICES {
+                subproc.purge_idle_elsewhere(self.numa_node());
+            }
+        }
+    }
 }
 
 impl Subproc {
+    /// Purge up to [`GROWTH_STEP_SLICES`] of the idle memory on nodes other than
+    /// `node`, whether due or not, as far as it exceeds the allowance.
+    #[cold]
+    #[inline(never)]
+    fn purge_idle_elsewhere(&'static self, node: NumaNode) {
+        let Some(_fork_gate) = crate::internal::atomic::ForkGateGuard::try_enter() else {
+            return;
+        };
+        let mut allowance = IDLE_ELSEWHERE_SLICES;
+        let mut budget = GROWTH_STEP_SLICES;
+        let count = self.arena_count(Ordering::Acquire);
+        for arena in ArenaRingIter::for_subproc(self, count, 0) {
+            if budget < REBALANCE_RUN_SLICES {
+                break;
+            }
+            if arena.numa_node() == node
+                || arena.memid().is_pinned()
+                || arena.purge_expire_cell().load(Ordering::Relaxed) == PurgeExpire::Unscheduled
+            {
+                continue;
+            }
+            let idle = arena.slices_purge().popcount_shared(&arena.slices_free());
+            let excess = idle.saturating_sub(allowance);
+            allowance = allowance.saturating_sub(idle);
+            let mut quota = excess.min(budget);
+            budget -= quota;
+            if quota < REBALANCE_RUN_SLICES {
+                continue;
+            }
+            let _ =
+                arena
+                    .slices_purge()
+                    .drain_aligned_ranges(REBALANCE_RUN_SLICES, |start, len| {
+                        let action = arena.try_purge_run(start, len);
+                        if action == DrainAction::Retain {
+                            return ControlFlow::Continue(action);
+                        }
+                        quota = quota.saturating_sub(len);
+                        if quota < REBALANCE_RUN_SLICES {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(action)
+                        }
+                    });
+        }
+    }
+
     /// Purge due ranges in this subprocess's arenas, within a budget unless
     /// asked to visit all of them.
     fn try_purge_arenas(&'static self, mode: PurgeMode, scope: VisitScope, tseq: usize) {

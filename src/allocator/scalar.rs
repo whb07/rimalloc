@@ -807,6 +807,14 @@ impl NumaNode {
     }
 
     #[inline(always)]
+    pub(crate) const fn node(self) -> Option<u8> {
+        match self {
+            Self::Any => None,
+            Self::Node(n) => Some(n),
+        }
+    }
+
+    #[inline(always)]
     pub(crate) const fn is_suitable_for(self, requested: Self) -> bool {
         match (self, requested) {
             (Self::Any, _) | (_, Self::Any) => true,

@@ -8,6 +8,8 @@ use core::ffi::{CStr, c_int};
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
+#[cfg(all(rimalloc_os_process, any(windows, all(target_os = "linux", not(miri)))))]
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::allocator::page::ThreadId;
 use crate::allocator::thread_heap::ThreadHeap;
@@ -115,6 +117,119 @@ pub(crate) struct LargePageRequest {
     pub(crate) transparent_huge_pages: bool,
 }
 
+/// Bitmask of up to 256 OS NUMA memory nodes (`0..=255`).
+///
+/// Tracks the memory nodes available to this process (honoring cgroup
+/// `cpuset.mems`, OS memory-policy restrictions, and sparse node IDs)
+/// without heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NumaNodeMask {
+    bits: [u64; 4],
+}
+
+impl NumaNodeMask {
+    /// Empty mask (no nodes set).
+    pub(crate) const EMPTY: Self = Self { bits: [0; 4] };
+    /// Single-node mask containing only node `0`.
+    pub(crate) const SINGLE_ZERO: Self = Self { bits: [1, 0, 0, 0] };
+
+    #[cfg(all(target_os = "linux", rimalloc_os_process, not(miri)))]
+    #[inline(always)]
+    pub(crate) const fn from_words(bits: [u64; 4]) -> Self {
+        Self { bits }
+    }
+
+    #[cfg(all(target_os = "linux", rimalloc_os_process, not(miri)))]
+    #[inline(always)]
+    pub(crate) const fn intersect(self, other: Self) -> Self {
+        Self {
+            bits: [
+                self.bits[0] & other.bits[0],
+                self.bits[1] & other.bits[1],
+                self.bits[2] & other.bits[2],
+                self.bits[3] & other.bits[3],
+            ],
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set(&mut self, node: u8) {
+        let idx = usize::from(node);
+        self.bits[idx / 64] |= 1u64 << (idx % 64);
+    }
+
+    #[inline(always)]
+    pub(crate) const fn contains(self, node: u8) -> bool {
+        let idx = node as usize;
+        (self.bits[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_empty(self) -> bool {
+        (self.bits[0] | self.bits[1] | self.bits[2] | self.bits[3]) == 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn count(self) -> usize {
+        self.bits[0].count_ones() as usize
+            + self.bits[1].count_ones() as usize
+            + self.bits[2].count_ones() as usize
+            + self.bits[3].count_ones() as usize
+    }
+
+    /// The set node IDs in ascending order.
+    #[inline]
+    pub(crate) fn iter(self) -> impl Iterator<Item = u8> {
+        (0..=u8::MAX).filter(move |&node| self.contains(node))
+    }
+
+    /// Returns the `index`-th set node ID in ascending order, if any.
+    #[inline]
+    pub(crate) fn nth(self, index: usize) -> Option<u8> {
+        self.iter().nth(index)
+    }
+
+    /// Returns a mask containing at most the first `max_nodes` set bits in
+    /// ascending node-ID order.
+    #[inline]
+    pub(crate) fn truncate_to(self, max_nodes: usize) -> Self {
+        let mut out = Self::EMPTY;
+        for node in self.iter().take(max_nodes) {
+            out.set(node);
+        }
+        out
+    }
+}
+
+/// Lazily filled `CPU index -> NUMA node` table, which spares the kernel trap of
+/// asking for the node each time.
+#[cfg(all(rimalloc_os_process, any(windows, all(target_os = "linux", not(miri)))))]
+pub(crate) struct CpuNodeCache([AtomicU8; 1024]);
+
+#[cfg(all(rimalloc_os_process, any(windows, all(target_os = "linux", not(miri)))))]
+impl CpuNodeCache {
+    const UNSET: u8 = u8::MAX;
+
+    pub(crate) const fn new() -> Self {
+        Self([const { AtomicU8::new(Self::UNSET) }; 1024])
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, cpu: usize) -> Option<usize> {
+        let node = self.0.get(cpu)?.load(Ordering::Relaxed);
+        (node != Self::UNSET).then_some(usize::from(node))
+    }
+
+    /// Records the node of `cpu`, unless either is out of the table's range.
+    pub(crate) fn set(&self, cpu: usize, node: usize) {
+        if let Some(entry) = self.0.get(cpu)
+            && node < usize::from(Self::UNSET)
+        {
+            entry.store(node as u8, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Parameters for a platform memory mapping request.
 ///
 /// Policy flags and optional placement hints are passed down from the allocator
@@ -129,6 +244,9 @@ pub(crate) struct OsAllocRequest {
     pub(crate) overcommit: bool,
     pub(crate) large_pages: LargePageRequest,
     pub(crate) os_tag: i64,
+    /// OS NUMA node this mapping gets a preferred-placement policy for, or
+    /// `None` to leave placement to the OS default (first touch).
+    pub(crate) numa_node: Option<u8>,
 }
 
 /// A successful platform memory allocation.
@@ -309,6 +427,10 @@ pub(crate) trait Memory {
     /// Asks for transparent huge pages on an existing mapping, and on every
     /// mapping made from now on. Best effort.
     unsafe fn thp_enable(_addr: NonNull<u8>, _size: usize) {}
+
+    /// Turns the resident memory of a range into huge pages now. The caller
+    /// waits while the kernel copies it, so the range should be small. Best effort.
+    unsafe fn thp_collapse(_addr: NonNull<u8>, _size: usize) {}
 }
 
 /// Thread lifecycle. A thread's heap is created lazily on its first
@@ -372,12 +494,31 @@ pub(crate) trait Services {
         Ok(None)
     }
 
+    /// Current executing thread's NUMA node. Must preserve `errno` / `LastError`
+    /// because abandoned-page reclaim reaches it from `free()`.
     fn numa_node() -> usize {
         0
     }
 
-    fn numa_node_count() -> usize {
-        1
+    /// Allowed NUMA memory nodes for this process; one node, or none, means that
+    /// memory is not split by node. Must preserve `errno` /
+    /// `LastError` because lazy initialization can be reached from `free()`.
+    fn numa_node_mask() -> NumaNodeMask {
+        NumaNodeMask::SINGLE_ZERO
+    }
+
+    /// NUMA nodes that have CPUs, or `None` when the platform cannot tell;
+    /// every allowed memory node is then taken to have some. Must preserve
+    /// `errno` / `LastError`, as for [`Self::numa_node_mask`].
+    fn numa_cpu_node_mask() -> Option<NumaNodeMask> {
+        None
+    }
+
+    /// The node of `candidates` nearest to `node`, or `None` when the platform
+    /// has no distances for it. Must preserve `errno` / `LastError`, as for
+    /// [`Self::numa_node_mask`].
+    fn numa_nearest_node(_node: u8, _candidates: NumaNodeMask) -> Option<u8> {
+        None
     }
 
     /// Fills in what the platform knows on top of the core's counters.
@@ -393,6 +534,9 @@ pub(crate) trait Services {
 
     #[cfg(any(test, rimalloc_errno))]
     fn set_errno(_err: c_int) {}
+
+    /// Whether a process here can `fork`. If not, nothing enters the fork gate.
+    const HAS_FORK: bool = false;
 
     /// Registers the allocator's `fork` handlers.
     fn register_fork_handlers(

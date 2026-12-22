@@ -92,7 +92,7 @@ impl contract::Services for Os {
     }
 
     fn clock_now_ms() -> Option<i64> {
-        posix::clock_now_ms()
+        posix::clock_now_ms(sys::CLOCK_MONOTONIC)
     }
 
     fn random_buf(buf: &mut [u8]) -> bool {
@@ -125,6 +125,8 @@ impl contract::Services for Os {
     fn set_errno(err: c_int) {
         posix::set_errno(err);
     }
+
+    const HAS_FORK: bool = true;
 
     fn register_fork_handlers(
         prepare: extern "C" fn(),

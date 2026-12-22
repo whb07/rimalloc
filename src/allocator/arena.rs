@@ -2239,9 +2239,12 @@ mod claim_tests {
         });
         assert!(!THP_ARMED.load(Ordering::Relaxed));
 
+        // The memory that the threads left behind does not count when it is used again, so
+        // allocate more than that.
+        let bytes = THREADS * BINS * ARENA_SLICE_SIZE + 2 * THP_ARENA_THRESHOLD;
         // SAFETY: each block is freed once on this thread.
         unsafe {
-            let blocks: std::vec::Vec<_> = (0..2 * THP_ARENA_THRESHOLD / 1024)
+            let blocks: std::vec::Vec<_> = (0..bytes / 1024)
                 .map(|_| crate::allocator::alloc::malloc(1024))
                 .collect();
             assert!(blocks.iter().all(|p| !p.is_null()));

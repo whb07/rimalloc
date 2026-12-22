@@ -53,6 +53,7 @@ It reads ordinary release builds from outside, so the program runs at full speed
 benchmarks/heapview.py -- git log --stat                 # preloads a build of this tree
 benchmarks/heapview.py --library none -- ./my-program    # rimalloc is linked in
 sudo benchmarks/heapview.py --pid 1234 --seconds 10
+benchmarks/heapview.py --core FILE --explain 0x7f5e10a4c040   # which block is this, is it free?
 ```
 
 ## Comparing two builds (Linux)

@@ -1,6 +1,8 @@
 """Check the viewer against a program whose allocations are known exactly."""
+import contextlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,7 @@ PROGRAM = r"""
 #include <dlfcn.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +45,27 @@ static void hold_in_second_heap(size_t size, int count) {
 
 static pthread_barrier_t holding, done;
 
+static void* free_it(void* block) {
+  free(block);
+  return NULL;
+}
+
+/* Blocks in every state, of a size nothing else uses: 12 of them fill a page. */
+static void report_addresses(void) {
+  pthread_t other;
+  char* blocks[8];
+  for (int i = 0; i < 8; i++) blocks[i] = memset(malloc(5000), 'a' + i, 5000);
+  free(blocks[2]);
+  pthread_create(&other, NULL, free_it, blocks[5]);
+  pthread_join(other, NULL);
+  size_t usable = malloc_usable_size(blocks[0]);
+  printf("address %p in use\n", (void*)(blocks[1] + 100));
+  printf("address %p free\n", (void*)blocks[2]);
+  printf("address %p freed by another thread\n", (void*)blocks[5]);
+  printf("address %p never handed out\n", (void*)(blocks[0] + 11 * usable));
+  printf("address %p not memory that rimalloc manages\n", (void*)&other);
+}
+
 static void* stay(void* unused) {
   hold("stay", 40000, 50, 0);
   pthread_barrier_wait(&holding);
@@ -54,7 +78,8 @@ static void* leave(void* unused) {
   return unused;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  (void)argv;
   pthread_t staying, leaving;
   static char output[4096];
   setvbuf(stdout, output, _IOFBF, sizeof output);
@@ -69,8 +94,10 @@ int main(void) {
   pthread_join(leaving, NULL);
   pthread_create(&staying, NULL, stay, NULL);
   pthread_barrier_wait(&holding);
+  report_addresses();
   printf("ready\n");
   fflush(stdout);
+  if (argc > 1) raise(SIGTRAP);
   getchar();
   pthread_barrier_wait(&done);
   pthread_join(staying, NULL);
@@ -94,33 +121,49 @@ class KnownProgram(unittest.TestCase):
         subprocess.run(["strip", "-s", library, "-o", stripped], check=True)
         cls.libraries = {"built": library, "stripped and renamed": stripped}
 
-    def look(self, library: Path, freeze: bool) -> tuple[list[list[str]], dict]:
-        environment = {**os.environ, "LD_PRELOAD": str(library)}
-        with subprocess.Popen([self.program], env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              text=True) as process:
+    @contextlib.contextmanager
+    def running(self, library: Path):
+        """The program, holding its blocks, and what it printed about them."""
+        with subprocess.Popen([self.program], env={**os.environ, "LD_PRELOAD": str(library)},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
             try:
-                held = [line.split() for line in iter(process.stdout.readline, "ready\n")]
-                sample = heapview.Viewer(process.pid, freeze).sample()
+                yield process.pid, list(iter(process.stdout.readline, "ready\n"))
             finally:
                 process.communicate("\n", timeout=10)
             self.assertEqual(process.returncode, 0)
+
+    def look(self, library: Path, freeze: bool) -> tuple[list[list[str]], dict]:
+        with self.running(library) as (pid, lines):
+            sample = heapview.Viewer(pid, freeze).sample()
         self.assertIsNotNone(sample)
-        return held, sample
+        return held_blocks(lines), sample
+
+    def check_blocks(self, held: list[list[str]], sample: dict) -> None:
+        self.assertEqual(len(held), 7)
+        for who, usable, count in held:
+            row = sample["sizes"][int(usable)]
+            self.assertEqual(row["in_use"], int(usable) * int(count), (who, usable))
+            self.assertLessEqual(row["in_use"], row["touched"])
+            self.assertLessEqual(row["touched"], row["handed_out"])
+        self.assertEqual(sample["skipped"], 0)
+        # Found by walking the arenas and lists; counted by the allocator.
+        self.assertEqual(sample["total"]["pages"], sample["counters"]["pages.current"])
+
+    def check_addresses(self, reader: heapview.Reader, lines: list[str]) -> None:
+        reported = [line.split(maxsplit=2)[1:] for line in lines if line.startswith("address")]
+        self.assertEqual(len(reported), 5)
+        for address, state in reported:
+            answer = heapview.explain(reader, int(address, 16))
+            self.assertTrue(answer[0].startswith(f"{address}: {state.strip()}"), answer)
+        used = "\n".join(heapview.explain(reader, int(reported[0][0], 16)))
+        self.assertIn("the address is 100 bytes into it", used)
+        self.assertIn("6262626262626262", used)  # what the program wrote there
 
     def test_every_block_is_reported_exactly(self):
         for name, library in self.libraries.items():
             for freeze in (False, True):
                 with self.subTest(library=name, freeze=freeze):
-                    held, sample = self.look(library, freeze)
-                    self.assertEqual(len(held), 7)
-                    for who, usable, count in held:
-                        row = sample["sizes"][int(usable)]
-                        self.assertEqual(row["in_use"], int(usable) * int(count), (who, usable))
-                        self.assertLessEqual(row["in_use"], row["touched"])
-                        self.assertLessEqual(row["touched"], row["handed_out"])
-                    self.assertEqual(sample["skipped"], 0)
-                    # Found by walking the arenas and lists; counted by the allocator.
-                    self.assertEqual(sample["total"]["pages"], sample["counters"]["pages.current"])
+                    self.check_blocks(*self.look(library, freeze))
 
     def test_blocks_belong_to_their_threads(self):
         held, sample = self.look(self.libraries["built"], True)
@@ -136,6 +179,38 @@ class KnownProgram(unittest.TestCase):
         self.assertGreater(stayed["in_use"], 0)
         other = abandoned["in_use"] + stayed["in_use"] - size["leave"] - size["stay"]
         self.assertTrue(0 <= other < 4096, other)
+
+
+    def test_addresses_are_explained(self):
+        with self.running(self.libraries["built"]) as (pid, lines):
+            with contextlib.closing(heapview.LiveMemory(pid)) as memory:
+                self.check_addresses(heapview.open_reader(memory), lines)
+
+    @unittest.skipUnless(shutil.which("gdb"), "needs gdb to write a core dump")
+    def test_a_core_dump_shows_the_same(self):
+        core = Path(self.directory.name) / "core"
+        library = self.libraries["stripped and renamed"]
+        output = subprocess.run(
+            ["gdb", "-nx", "-batch", "-ex", "set startup-with-shell off", "-ex", f"set environment LD_PRELOAD {library}",
+             "-ex", "run stop", "-ex", f"gcore {core}", "-ex", "kill", str(self.program)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60).stdout
+        self.assertTrue(core.is_file(), output)
+        lines = [line for line in output.splitlines()
+                 if line.startswith(("main ", "heap ", "stay ", "leave ", "address "))]
+        with contextlib.closing(heapview.CoreMemory(core)) as memory:
+            reader = heapview.open_reader(memory)
+            self.check_blocks(held_blocks(lines), heapview.describe(reader))
+            self.check_addresses(reader, lines)
+            # Another build in the library's place must not be read as if it were this one.
+            original = library.read_bytes()
+            self.addCleanup(library.write_bytes, original)
+            library.write_bytes(original[:64] + b"other build" + original[75:])
+            with self.assertRaisesRegex(heapview.ViewError, "has changed"):
+                memory.check_unchanged(str(library))
+
+
+def held_blocks(lines: list[str]) -> list[list[str]]:
+    return [line.split() for line in lines if not line.startswith("address")]
 
 
 class Records(unittest.TestCase):

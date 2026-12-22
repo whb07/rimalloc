@@ -4,6 +4,9 @@
     heapview.py -- git log --stat          run a program and sample it until it exits
     heapview.py --pid 1234                 one look at a running program
     heapview.py --pid 1234 --seconds 10    sample a running program
+    heapview.py --core FILE                look at a core dump
+    heapview.py --pid 1234 --explain 0x7f5e10a4c040
+                                           what an address in the program is; also with --core
 
 Works on ordinary release builds: the library carries a table of its structure layouts
 (`src/allocator/inspect.rs`) and this reads the structures through /proc/PID/mem. The program
@@ -20,6 +23,7 @@ Reading a program that this did not start needs the same rights as a debugger: u
 from __future__ import annotations
 
 import argparse
+import contextlib
 from collections import defaultdict
 import json
 import os
@@ -39,6 +43,10 @@ AMOUNTS = ("handed_out", "touched", "in_use")
 # Counters worth showing as they grow; `--json` has every counter.
 EVENTS = {"new pages": "pages", "abandoned": "pages_abandoned",
           "reclaimed": "pages_reclaim_on_alloc", "commits": "commit_calls", "purges": "purge_calls"}
+
+
+NOT_FOUND = ("no rimalloc with a layout table was found: the program may use another allocator or "
+             "an older rimalloc, or have finished too soon")
 
 
 class ViewError(Exception):
@@ -72,16 +80,111 @@ class LiveMemory:
                 found.append(("rimalloc" not in fields[5], start, end))
         return [(start, end) for _, start, end in sorted(found)]
 
+    def thread_name(self, thread: int) -> str | None:
+        try:
+            return Path(f"/proc/{self.pid}/task/{thread}/comm").read_text().strip()
+        except OSError:
+            return None
+
     def close(self) -> None:
         os.close(self.file)
+
+
+class CoreMemory:
+    """The memory saved in a core dump. Pages of a file that the process had not changed are
+    usually left out of the dump, so those are read from the file itself."""
+
+    def __init__(self, path: Path):
+        self.file = open(path, "rb")
+        header = self.file.read(64)
+        if header[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", header, 16)[0] != 4:
+            raise ViewError(f"{path} is not a 64-bit core dump")
+        self.segments, self.mapped, self.threads = [], [], set()
+        self.program = ""
+        offset, (size, count) = struct.unpack_from("<Q", header, 32)[0], struct.unpack_from("<HH", header, 54)
+        for index in range(count):
+            self.file.seek(offset + index * size)
+            kind, _, position, address, _, stored, _, _ = struct.unpack("<IIQQQQQQ", self.file.read(56))
+            if kind == 1:
+                self.segments.append((address, stored, position))
+            elif kind == 4:
+                self.file.seek(position)
+                self.read_notes(self.file.read(stored))
+
+    def read_notes(self, notes: bytes) -> None:
+        position = 0
+        while position + 12 <= len(notes):
+            name_size, size, kind = struct.unpack_from("<III", notes, position)
+            start = position + 12 + (name_size + 3 & ~3)
+            note = notes[start:start + size]
+            position = start + (size + 3 & ~3)
+            if kind == 1:  # NT_PRSTATUS, one for each thread
+                self.threads.add(struct.unpack_from("<i", note, 32)[0])
+            elif kind == 3:  # NT_PRPSINFO
+                self.program = note[40:56].split(b"\0")[0].decode(errors="replace")
+            elif kind == 0x46494C45:  # NT_FILE
+                count, page = struct.unpack_from("<QQ", note)
+                paths = note[16 + 24 * count:].split(b"\0")
+                for index in range(count):
+                    begin, end, offset = struct.unpack_from("<QQQ", note, 16 + 24 * index)
+                    self.mapped.append((begin, end, offset * page, os.fsdecode(paths[index])))
+
+    def stored(self, address: int, size: int) -> bytes:
+        """What the dump holds from `address` on, up to `size` bytes of one segment."""
+        for start, length, position in self.segments:
+            if start <= address < start + length:
+                self.file.seek(position + address - start)
+                return self.file.read(min(size, start + length - address))
+        return b""
+
+    def read(self, address: int, size: int) -> bytes:
+        parts = []
+        while size:
+            part = self.stored(address, size) or self.read_mapped(address, size)
+            if not part:
+                raise OSError(f"{address:#x} is not in the core dump")
+            parts.append(part)
+            address, size = address + len(part), size - len(part)
+        return b"".join(parts)
+
+    def read_mapped(self, address: int, size: int) -> bytes:
+        for start, end, offset, path in self.mapped:
+            if start <= address < end:
+                self.check_unchanged(path)
+                with open(path, "rb") as file:
+                    file.seek(offset + address - start)
+                    return file.read(min(size, end - address))
+        return b""
+
+    def check_unchanged(self, path: str) -> None:
+        """The start of a library, with its build ID, is in the dump."""
+        start = next((begin for begin, _, offset, name in self.mapped if name == path and offset == 0), None)
+        saved = self.stored(start, 4096) if start is not None else b""
+        try:
+            with open(path, "rb") as file:
+                same = file.read(len(saved)) == saved
+        except FileNotFoundError:
+            raise ViewError(f"the core dump needs {path}, which is gone") from None
+        if not same:
+            raise ViewError(f"{path} has changed since the core dump was made")
+
+    def regions(self) -> list[tuple[int, int]]:
+        found = [("rimalloc" not in path, start, end) for start, end, _, path in self.mapped
+                 if len(self.stored(start, end - start)) == end - start]
+        return [(start, end) for _, start, end in sorted(found)]
+
+    def thread_name(self, thread: int) -> str | None:
+        return self.program if thread in self.threads else None
+
+    def close(self) -> None:
+        self.file.close()
 
 
 class Layout:
     """Where the allocator's structures and their fields are, from its own table."""
 
     def __init__(self, memory, address: int):
-        structs, count, self.subproc, self.page_map, self.page_map_count, self.thp_armed = \
-            struct.unpack("<6Q", memory.read(address + len(MAGIC), 48))
+        structs, count, self.subproc, self.thp_armed = struct.unpack("<4Q", memory.read(address + len(MAGIC), 32))
         self.offsets: dict[str, dict[str, int]] = {}
         self.sizes: dict[str, int] = {}
         for index in range(count):
@@ -263,27 +366,80 @@ def summarize(state: dict, layout: Layout) -> dict:
 
 
 def thread_names(memory, state: dict) -> dict[int, str]:
-    """A label for every thread heap. The thread's name is found through its descriptor, whose
-    layout is only known for glibc on x86-64, so check it against the process's threads."""
+    """A label for every thread heap. The thread's number is in its descriptor, whose layout is
+    only known for glibc on x86-64, so it must be the number of a thread of the process."""
     names = {}
-    pid = getattr(memory, "pid", None)
-    tasks = set(os.listdir(f"/proc/{pid}/task")) if pid else set()
     for address, thread in state["threads"].items():
-        label = f"thread {thread['sequence']}"
         try:
             tid, = struct.unpack("<i", memory.read(thread["id"] + 720, 4))
-            if str(tid) in tasks:
-                label = f"{Path(f'/proc/{pid}/task/{tid}/comm').read_text().strip()} ({tid})"
+            name = memory.thread_name(tid)
         except OSError:
-            pass
-        names[address] = label + (f", heap {thread['heap']}" if thread["heap"] else "")
+            name = None
+        names[address] = ((f"{name} ({tid})" if name else f"thread {thread['sequence']}")
+                          + (f", heap {thread['heap']}" if thread["heap"] else ""))
     return names
+
+
+def explain(reader: Reader, address: int) -> list[str]:
+    """What `address` is: its block, whether that is free, its page and its owner."""
+    state, constants = reader.snapshot(), reader.layout.constants
+    page = next((page for page in state["pages"].values()
+                 if page["start"] <= address < page["start"] + page["reserved"] * page["block_size"]), None)
+    if page is None:
+        for arena in state["arenas"]:
+            if arena["address"] <= address < arena["address"] + arena["size"]:
+                return [f"{address:#x}: in arena {arena['index']}, but not in a page: free memory, or the arena's own records"]
+        return [f"{address:#x}: not memory that rimalloc manages now"]
+    size = page["block_size"]
+    index, offset = divmod(address - page["start"], size)
+    block = address - offset
+    if index >= page["capacity"]:
+        status = "never handed out"
+    elif page["used"] == 0:
+        status = "free"
+    elif constants["encoded_free_lists"]:
+        status = "unknown, because this build encodes its free lists"
+    else:
+        status = "in use"
+        # Another thread's frees wait on `xthread_free`, whose lowest bit is a flag.
+        for field, meaning in (("free", "free"), ("local_free", "free"),
+                               ("xthread_free", "freed by another thread; the page's owner has not taken it back yet")):
+            following, steps = page[field] & ~1, 0
+            while following and steps <= page["reserved"]:
+                if following == block:
+                    status = meaning
+                following, steps = reader.word(following), steps + 1
+            if steps > page["reserved"]:
+                status = "unknown: the page's free list is damaged"
+                break
+    owner = thread_names(reader.memory, state).get(page["theap"]) if page["xthread_id"] >> 3 else None
+    lines = [f"{address:#x}: {status}",
+             f"  block  {block:#x}, {size} bytes, number {index} in its page"
+             + (f"; the address is {offset} bytes into it" if offset else ""),
+             f"  page   {page['reserved']} blocks: {page['used']} in use, {page['capacity']} touched",
+             f"  owner  {owner or 'none, the page is abandoned'}"]
+    if index < page["capacity"]:
+        data = reader.memory.read(block, min(size, 64))
+        lines += [f"  +{at:<4}  {data[at:at + 16].hex(' ', 8)}" for at in range(0, len(data), 16)]
+    return lines
+
+
+def describe(reader: Reader) -> dict:
+    """A snapshot with its totals, without the lists of pages and threads."""
+    state = reader.snapshot()
+    return {"names": thread_names(reader.memory, state), **{key: state[key] for key in (
+        "arenas", "counters", "huge_pages_on", "skipped")}, **summarize(state, reader.layout)}
+
+
+def open_reader(memory) -> Reader | None:
+    layout = Layout.find(memory)
+    return Reader(memory, layout) if layout else None
 
 
 class Freeze:
     """Stops a process for as long as it is being read, unless it was stopped already."""
 
-    def __init__(self, pid: int, wanted: bool):
+    def __init__(self, pid: int | None, wanted: bool):
         self.pid, self.wanted = pid, wanted
 
     def states(self) -> set[str]:
@@ -316,20 +472,15 @@ class Viewer:
         try:
             with Freeze(self.pid, self.freeze):
                 began = time.monotonic()
+                self.reader = self.reader or open_reader(self.memory)
                 if self.reader is None:
-                    layout = Layout.find(self.memory)
-                    if layout is None:
-                        return None
-                    self.reader = Reader(self.memory, layout)
-                state = self.reader.snapshot()
+                    return None
+                state = describe(self.reader)
                 if not state["counters"]["heaps.current"]:
                     return None  # not initialized yet
                 kernel = retention.sample(self.pid, "heapview")
-                names = thread_names(self.memory, state)
             return {"pid": self.pid, "seconds": began - self.start, "read_seconds": time.monotonic() - began,
-                    "kernel": kernel, "names": names, "arenas": state["arenas"], "counters": state["counters"],
-                    "huge_pages_on": state["huge_pages_on"], "skipped": state["skipped"],
-                    **summarize(state, self.reader.layout)}
+                    "kernel": kernel, **state}
         except (OSError, struct.error, ValueError):
             # It changed underneath the reader, replaced its program, or exited.
             self.reader = None
@@ -396,9 +547,10 @@ def print_state(sample: dict, limit: int = 12) -> None:
     parts = ("size", "taken", "idle_used_before", "never_used", "waiting_for_purge")
     table("Arenas (MB)", ["arena", *(part.replace("_", " ") for part in parts)],
           [[arena["index"], *(megabytes(arena[part]) for part in parts)] for arena in sample["arenas"][:limit]])
-    kernel = sample["kernel"]
-    print(f"\nKernel: {megabytes(kernel['rss_bytes'])} MB resident, {megabytes(kernel['huge_bytes'])} MB of it in huge pages; "
-          f"huge pages {'on' if sample['huge_pages_on'] else 'not switched on'}")
+    kernel = sample.get("kernel")
+    if kernel:
+        print(f"\nKernel: {megabytes(kernel['rss_bytes'])} MB resident, {megabytes(kernel['huge_bytes'])} MB of it in huge pages")
+    print(f"\nHuge pages were {'on' if sample['huge_pages_on'] else 'not switched on'}.")
     if sample["skipped"]:
         print(f"{sample['skipped']} page records changed while they were read and are left out; --freeze avoids that")
 
@@ -435,6 +587,9 @@ def print_timeline(samples: list[dict], rows: int = 12) -> None:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--pid", type=int, help="a running process")
+    parser.add_argument("--core", type=Path, metavar="FILE", help="a core dump")
+    parser.add_argument("--explain", type=lambda text: int(text, 0), metavar="ADDRESS",
+                        help="say what this address is; stops a running program for a moment")
     parser.add_argument("--seconds", type=float, help="how long to sample (default: until exit; with --pid, once)")
     parser.add_argument("--interval-ms", type=float, default=20, help="time between samples; longer if reading is slow")
     parser.add_argument("--freeze", action="store_true", help="stop the program during each sample, for exact numbers")
@@ -443,14 +598,26 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--json", type=Path, help="write every sample to this file")
     parser.add_argument("command", nargs="*", help="program to run, after --")
     args = parser.parse_args(argv)
-    if bool(args.command) == bool(args.pid):
-        parser.error("give either a program to run, after --, or --pid")
+    if sum(map(bool, (args.command, args.pid, args.core))) != 1:
+        parser.error("give a program to run, after --, or --pid, or --core")
+    if args.explain is not None and args.command:
+        parser.error("--explain needs --pid or --core")
     return args
 
 
 def run(args: argparse.Namespace) -> int:
     code, once = 0, False
-    if args.pid:
+    if args.core or args.explain is not None:
+        memory = CoreMemory(args.core) if args.core else LiveMemory(args.pid)
+        with contextlib.closing(memory), Freeze(args.pid, not args.core):
+            reader = open_reader(memory)
+            if reader is None:
+                raise ViewError(NOT_FOUND)
+            if args.explain is not None:
+                print("\n".join(explain(reader, args.explain)))
+                return 0
+            samples, once = [describe(reader)], True
+    elif args.pid:
         viewer = Viewer(args.pid, args.freeze)
         once = args.seconds is None
         if once:
@@ -476,8 +643,7 @@ def run(args: argparse.Namespace) -> int:
         if code:
             print(f"note: the program exited with status {code}", file=sys.stderr)
     if not samples:
-        raise ViewError("no rimalloc with a layout table was seen in the process: it may use another allocator, "
-                        "an older rimalloc, or have finished too soon")
+        raise ViewError(NOT_FOUND)
     if args.json:
         args.json.write_text(json.dumps(samples) + "\n")
     print_state(samples[0]) if once else print_timeline(samples)

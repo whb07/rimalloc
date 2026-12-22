@@ -6,11 +6,10 @@
 //! allocator reads it. `Subproc` points to it so that the linker keeps it.
 #![deny(unsafe_code)]
 
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize};
+use core::sync::atomic::AtomicBool;
 
 use crate::allocator::config::{ARENA_SLICE_SIZE, BIN_COUNT, ENCODE_FREELIST, STATS_ENABLED};
 use crate::allocator::heap::{HeapMeta, Subproc};
-use crate::allocator::page_map::{PAGE_MAP, PAGE_MAP_COUNT, PAGE_MAP_SUB_COUNT, TopSlot};
 use crate::allocator::thread_heap::{ThreadHeap, Tld};
 use crate::allocator::{arena, init, page, stats};
 use crate::internal::atomic::SyncCell;
@@ -61,14 +60,12 @@ pub(crate) struct Table {
     structs: &'static Fields,
     struct_count: usize,
     subproc: &'static SyncCell<Subproc>,
-    page_map: &'static AtomicPtr<TopSlot>,
-    page_map_count: &'static AtomicUsize,
     thp_armed: &'static AtomicBool,
 }
 
 static STRUCTS: [Fields; 15] = [
     Fields::new(
-        "constants slice_size small_max medium_max large_max bin_count page_map_sub_count \
+        "constants slice_size small_max medium_max large_max bin_count \
          encoded_free_lists counts_blocks",
         &[
             ARENA_SLICE_SIZE,
@@ -76,7 +73,6 @@ static STRUCTS: [Fields; 15] = [
             page::MEDIUM_MAX_OBJ_SIZE,
             page::LARGE_MAX_OBJ_SIZE,
             BIN_COUNT,
-            PAGE_MAP_SUB_COUNT,
             ENCODE_FREELIST as usize,
             STATS_ENABLED as usize,
         ],
@@ -103,7 +99,5 @@ pub(crate) static TABLE: Table = Table {
     structs: &STRUCTS[0],
     struct_count: STRUCTS.len(),
     subproc: &init::SUBPROC_MAIN,
-    page_map: &PAGE_MAP,
-    page_map_count: &PAGE_MAP_COUNT,
     thp_armed: &arena::THP_ARMED,
 };

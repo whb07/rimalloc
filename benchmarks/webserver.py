@@ -163,7 +163,7 @@ def wrk_run(config, port, seconds, directory, name, pid):
                 samples.append({"seconds": time.monotonic() - start, **nginx.memory_cpu([pid])})
                 if time.monotonic() > start + seconds + 15:
                     raise TimeoutError("wrk timed out")
-                time.sleep(1)
+                time.sleep(config.get("sample_secs", 1))
             if process.returncode:
                 raise ValueError(f"wrk exited {process.returncode}")
         finally:
@@ -195,6 +195,7 @@ def measure(config, directory):
     if config["load_threads"] > len(config["load_cpus"]):
         result["quality_flags"].append("wrk threads exceed assigned generator CPUs")
     environment = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "PORT", "SQLITE_PATH")}
+    environment.update(config.get("environment", {}))
     if library:
         environment["LD_PRELOAD"] = library
     if scenario == "fortunes":

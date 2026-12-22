@@ -55,6 +55,18 @@ benchmarks/heapview.py --library none -- ./my-program    # rimalloc is linked in
 sudo benchmarks/heapview.py --pid 1234 --seconds 10
 ```
 
+## Comparing two builds (Linux)
+
+```sh
+benchmarks/bench.py programs --baseline HEAD~1                       # against an older commit
+benchmarks/bench.py programs --env RIMALLOC_ALLOW_THP=0 --only jq    # try a setting
+```
+
+This runs real programs (Python, jq, git, Perl, Ruby, SQLite, clang) and a web server at 1, 8
+and 16 threads, and reports cycles, peak memory and page faults. The baseline runs twice, so
+that a difference is marked only when it is larger than the baseline's from itself.
+`bench.py screen` compares the synthetic workloads instead.
+
 ## Verification
 
 ```sh

@@ -8,6 +8,7 @@ import architecture
 import applications
 import bolt
 import nginx
+import programs
 import rivals
 import retention
 import webserver
@@ -583,6 +584,13 @@ def screen_verdict(ratios: list[float], weak: float = 0.005, strong: float = 0.0
     return "~"
 
 
+def median_ratio(values: dict[str, list[float]]) -> float | None:
+    """The median of the candidate over the baseline, round by round; None without counts."""
+    if not all(values["baseline"]):
+        return None
+    return statistics.median(c / b for b, c in zip(values["baseline"], values["candidate"]))
+
+
 def screen(args: argparse.Namespace) -> int:
     artifacts = build(args.jobs)
     candidate = Path(args.candidate).resolve() if args.candidate else Path(artifacts["rust_library"])
@@ -598,6 +606,8 @@ def screen(args: argparse.Namespace) -> int:
         print(f"note: collect_after_remote_free cache-line offset differs {collect}; cross-thread free "
               "scenarios such as xmalloc-testN may move 1-1.5% from placement alone", flush=True)
     times: dict[str, dict[str, list[float]]] = {s: {label: [] for label in libraries} for s in scenarios}
+    counts = {metric: {s: {label: [] for label in libraries} for s in scenarios} for metric in ("cycles", "instructions")}
+    measure = programs.launcher()
     for round_index in range(args.rounds):
         for scenario in scenarios:
             order = list(libraries) if round_index % 2 == 0 else list(libraries)[::-1]
@@ -608,25 +618,31 @@ def screen(args: argparse.Namespace) -> int:
                                    MIMALLOC_BENCH_ALLOCATORS=ALLOCATORS[0],
                                    MIMALLOC_BENCH_QUICK_RUNS="1" if scenario in TIMED else str(args.runs + 1),
                                    MIMALLOC_BENCH_TIMED_SECS=str(args.timed_secs))
-                output = subprocess.run([artifacts["executable"], "--bench", "mimalloc-bench-native"], env=environment,
-                                        cwd=ROOT, check=True, capture_output=True, text=True, timeout=300).stdout
-                lines = [json.loads(line[6:]) for line in output.splitlines() if line.startswith("QUICK {")]
+                usage, process = programs.measured(measure, "-", [artifacts["executable"], "--bench", "mimalloc-bench-native"],
+                                                   environment, cwd=ROOT, capture_output=True, text=True, timeout=300)
+                lines = [json.loads(line[6:]) for line in process.stdout.splitlines() if line.startswith("QUICK {")]
                 if len(lines) != (1 if scenario in TIMED else args.runs + 1):
                     raise BenchError(f"{scenario}: unexpected QUICK result count {len(lines)}")
                 # The first short run is a cold-start warmup (arena setup, first-touch faults).
                 measured = lines if scenario in TIMED else lines[1:]
                 times[scenario][label].append(statistics.median(line["ns"] for line in measured))
+                # A timed run does as many operations as it can, so count per operation there.
+                operations = 1 / times[scenario][label][-1] if scenario in TIMED else 1
+                for metric, values in counts.items():
+                    values[scenario][label].append(usage[metric] / operations)
         print(f"round {round_index + 1}/{args.rounds} done", flush=True)
     rows, logs = [], []
     for scenario, values in times.items():
         ratios = [c / b for b, c in zip(values["baseline"], values["candidate"])]
         rows.append({"scenario": scenario, "median_ratio": statistics.median(ratios),
-                     "verdict": screen_verdict(ratios), "ratios": ratios})
+                     "verdict": screen_verdict(ratios), "ratios": ratios,
+                     **{metric: median_ratio(values[scenario]) for metric, values in counts.items()}})
         logs.append(math.log(statistics.median(ratios)))
-    print(f"\n{'scenario':16} {'candidate vs baseline':>22}  {'verdict':14} per-round")
+    print(f"\n{'scenario':16} {'candidate vs baseline':>22}  {'verdict':14} {'cycles':>7} {'instr.':>7}  time per round")
     for row in rows:
         per_round = " ".join(f"{(r - 1) * 100:+.1f}" for r in row["ratios"])
-        print(f"{row['scenario']:16} {(row['median_ratio'] - 1) * 100:+21.2f}%  {row['verdict']:14} {per_round}")
+        print(f"{row['scenario']:16} {(row['median_ratio'] - 1) * 100:+21.2f}%  {row['verdict']:14} "
+              + " ".join(f"{(row[m] - 1) * 100:+6.1f}%" if row[m] else f"{'-':>7}" for m in counts) + f"  {per_round}")
     geomean = math.exp(statistics.mean(logs))
     print(f"\ncanary geomean {(geomean - 1) * 100:+.2f}%  (screening only; confirm wins with a held-out run)")
     (ROOT / "target/bench-screen").mkdir(parents=True, exist_ok=True)
@@ -680,6 +696,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     architectural.add_argument("--output", help="new or empty results directory")
     retention_parser = sub.add_parser("retention", help="X33 burst/idle/reburst with external OS memory sampling")
     retention.add_arguments(retention_parser, minimum, default_jobs())
+    programs_parser = sub.add_parser(
+        "programs", help="~2 min A/B of a candidate against a baseline on real programs and a server: cycles, memory, faults")
+    programs.add_arguments(programs_parser, minimum, default_jobs())
     build_parser = sub.add_parser("build", help="incrementally build the native comparison artifacts")
     build_parser.add_argument("--nginx", action="store_true", help="also fetch/build Nginx production/debug-palloc and wrk")
     build_parser.add_argument("--applications", action="store_true", help="also fetch/build pinned Redis and RocksDB")
@@ -718,6 +737,8 @@ def main(argv: list[str] | None = None) -> int:
             return nginx.run(args, sys.modules[__name__])
         if args.command == "webserver":
             return webserver.run(args, sys.modules[__name__])
+        if args.command == "programs":
+            return programs.run(args, sys.modules[__name__])
         if args.command == "architecture":
             return architecture.run(args, sys.modules[__name__])
         if args.command == "retention":

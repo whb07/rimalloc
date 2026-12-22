@@ -76,10 +76,13 @@ trace_builds() { # trace_builds <target dir>
 
 cross_builds() { # cross_builds <target dir>
   cargo check -q --tests --features std --target x86_64-pc-windows-msvc --target-dir "$1/x" || return 1
+  cargo check -q -p rimalloc-core --tests --target x86_64-pc-windows-msvc --target-dir "$1/x" || return 1
   cargo check -q -p rimalloc-core --lib --target aarch64-unknown-none --target-dir "$1/x" || return 1
   cargo check -q -p rimalloc-core --lib --target x86_64-unknown-none --target-dir "$1/x" || return 1
   cargo check -q --lib --tests --target x86_64-unknown-linux-gnu --features std,secure,guarded \
     --target-dir "$1/x" || return 1
+  cargo check -q -p rimalloc-core --lib --tests --target x86_64-unknown-linux-gnu \
+    --features secure,guarded --target-dir "$1/x" || return 1
 }
 
 started=$(date +%s)
@@ -93,6 +96,7 @@ if [[ $1 == --quick ]]; then
     scripts/check-fmt.sh || return 1
     cargo clippy -q --workspace --all-targets --all-features || return 1
     cargo test -q --features std --lib || return 1
+    cargo test -q -p rimalloc-core --lib || return 1
   }
   release() {
     cargo check -q --lib --tests --release --features std,secure,guarded || return 1

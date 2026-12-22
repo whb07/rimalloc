@@ -8,6 +8,7 @@ use core::alloc::Layout;
 use core::cell::{Cell, RefCell};
 use core::ffi::CStr;
 use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::boxed::Box;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -79,6 +80,12 @@ impl ThreadYield for StdYield {
 
 static LIVE: Mutex<Vec<(usize, Layout)>> = Mutex::new(Vec::new());
 
+/// The large page size [`StdMemory`] reports.
+pub(crate) const LARGE_PAGE_SIZE: usize = 2 << 20;
+
+/// Number of [`Memory::thp_enable`] calls [`StdMemory`] has received.
+pub(crate) static THP_ENABLE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
 pub(crate) struct StdMemory;
 
 // SAFETY: `std::alloc::alloc_zeroed` allocations are exclusively owned,
@@ -91,13 +98,18 @@ unsafe impl Memory for StdMemory {
     const ADDRESS_BASE: bool = false;
     const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 64 * 1024 * 1024;
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
-    // `thp_enable` and `thp_collapse` do nothing here: this runs the accounting
-    // that decides when to call them.
+    // Both capabilities are claimed so that the core's huge-page policy
+    // (arming, purge sizing, the guarded exclusion) is tested on every host
+    // and not only where the host happens to have them. `alloc` ignores the
+    // large-page request, `thp_enable` only counts and `thp_collapse` does nothing.
     const TRANSPARENT_HUGE_PAGES: bool = true;
+    const EXPLICIT_LARGE_OS_PAGES: bool = true;
 
     fn mem_config() -> MemConfig {
         MemConfig::new(PAGE_SIZE, PAGE_SIZE, crate::allocator::config::MAX_VA_BITS)
             .with_can_decommit(true)
+            .with_large_page_size(LARGE_PAGE_SIZE)
+            .with_transparent_huge_pages(true)
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
@@ -153,6 +165,11 @@ unsafe impl Memory for StdMemory {
         _access: PageAccess,
     ) -> Result<(), OsError> {
         Ok(())
+    }
+
+    unsafe fn thp_enable(_addr: NonNull<u8>, size: usize) {
+        assert!(size > 0, "huge pages are requested for a real range");
+        THP_ENABLE_CALLS.fetch_add(1, Ordering::Relaxed);
     }
 }
 

@@ -4,7 +4,7 @@ import Rimalloc.Model.Protocol
 # L3b: commit, decommit, purge and their accounting
 
 An arena's slices are memory that may or may not be committed by the OS.
-Four bitmaps describe them (`src/allocator/arena.rs`, `arena/purge.rs`):
+Four bitmaps describe them (`core/src/allocator/arena.rs`, `arena/purge.rs`):
 
 * `slices_free`: free in the arena (`Model.Arena`; here `owner = none`);
 * `slices_committed`: known committed;

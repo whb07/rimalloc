@@ -234,6 +234,44 @@ def check_default_rlib(system: str) -> None:
     check_rlib_no_unmangled_exports(system, ["--features", "std,secure,guarded"], "std+secure+guarded")
 
 
+ZERO_KERNEL_ENTRY = "__rimalloc_memzero"
+
+
+def got_slots_holding(lib: pathlib.Path, address: int) -> list[str]:
+    """Dynamic relocations of `lib` that store `address` into a GOT slot."""
+    out = subprocess.check_output(["readelf", "-rW", str(lib)], text=True)
+    slots = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == "R_X86_64_RELATIVE" and int(parts[-1], 16) == address:
+            slots.append(parts[0])
+    return slots
+
+
+def check_zero_kernel_called_directly(lib: pathlib.Path, features: str) -> None:
+    """x86-64 ELF: Rust code must reach the zero-fill kernel with a direct call.
+
+    If the kernel becomes visible outside `rimalloc-core`, the compiler emits
+    `call *slot(%rip)` for every Rust call to it and the library gains a GOT
+    slot holding the kernel's address. The slot carries no symbol name, so it
+    is found by address.
+    """
+    out = subprocess.check_output(["readelf", "-sW", str(lib)], text=True)
+    entries = [line.split() for line in out.splitlines() if line.split()[-1:] == [ZERO_KERNEL_ENTRY]]
+    assert entries, f"cdylib ({features}) has no {ZERO_KERNEL_ENTRY} symbol: {lib}"
+    for parts in entries:
+        bind, visibility = parts[4], parts[5]
+        assert (bind, visibility) == ("LOCAL", "HIDDEN"), (
+            f"cdylib ({features}) {ZERO_KERNEL_ENTRY} is {bind} {visibility}, expected LOCAL HIDDEN"
+        )
+    address = int(entries[0][1], 16)
+    slots = got_slots_holding(lib, address)
+    assert not slots, (
+        f"cdylib ({features}) calls the zero-fill kernel through the GOT "
+        f"(slot {', '.join(slots)} holds {address:#x}): keep `zero::memzero` private to rimalloc-core"
+    )
+
+
 def check_capi_cdylib(
     system: str, features: str, expected: set[str], *, also_staticlib: bool = False
 ) -> pathlib.Path:
@@ -263,6 +301,8 @@ def check_capi_cdylib(
         f"  missing: {missing}\n"
         f"  extra:   {extra}"
     )
+    if system == "Linux" and platform.machine() in ("x86_64", "AMD64"):
+        check_zero_kernel_called_directly(lib, features)
     return lib
 
 

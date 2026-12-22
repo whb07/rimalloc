@@ -540,3 +540,27 @@ pub(crate) fn thread_exit_key() -> sys::pthread_key_t {
         .load()
         .expect("thread exit key must be initialized")
 }
+
+/// Copies `n` bytes with `faststrings` where it has a native SIMD backend, and
+/// with the compiler's `memcpy` elsewhere (its portable fallback copies byte by
+/// byte) and under Miri and the sanitizers, which cannot see into its assembly.
+///
+/// # Safety
+/// As for `rimalloc_core::Pal::copy`.
+#[inline(always)]
+pub(super) unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
+    if cfg!(all(
+        not(miri),
+        not(rimalloc_sanitizer_runtime),
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    )) {
+        // SAFETY: forwarded from this function's contract.
+        let _ = unsafe { faststrings::memcpy(dst, src, n) };
+    } else {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+    }
+}

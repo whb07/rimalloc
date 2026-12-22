@@ -780,7 +780,22 @@ impl OptionId {
                                 set_option_locked(self, value, false)
                             }
                             ParsedOptionValue::Defaulted => {
-                                option_value_store(self, spec.default_for::<P>());
+                                // A guarded bound that its peer's environment
+                                // value clamped keeps the clamp (see
+                                // `set_option_locked`): the range never inverts.
+                                let default = spec.default_for::<P>();
+                                let value = match self {
+                                    #[cfg(feature = "guarded")]
+                                    OptionId::GuardedMax => {
+                                        default.max(option_value_load(OptionId::GuardedMin))
+                                    }
+                                    #[cfg(feature = "guarded")]
+                                    OptionId::GuardedMin => {
+                                        default.min(option_value_load(OptionId::GuardedMax))
+                                    }
+                                    _ => default,
+                                };
+                                option_value_store(self, value);
                                 option_init_store(self, OptionInit::Defaulted);
                             }
                             ParsedOptionValue::Uninit => unreachable!(),
@@ -1089,6 +1104,49 @@ mod tests {
             option_init_load(OptionId::GuardedMax),
             OptionInit::Initialized
         );
+    }
+
+    /// A bound clamped by its peer's environment value, and then defaulted
+    /// because its own variable is unset, keeps the clamp.
+    #[cfg(feature = "guarded")]
+    #[test]
+    fn defaulting_a_guarded_bound_keeps_its_peer_clamp() {
+        crate::Allocator::<P>::new().init();
+        if std::env::var_os("RIMALLOC_GUARDED_MAX").is_some()
+            || std::env::var_os("RIMALLOC_GUARDED_MIN").is_some()
+        {
+            return;
+        }
+        // Setting either bound through the guard has it restore both.
+        let mut options = OptionOverrides::<P>::lock();
+        options.set(OptionId::GuardedMin, 0);
+        let two_gib = (2 * GIB) as i64;
+        {
+            let _lock = OPTIONS_LOCK.lock::<P>();
+            option_value_store(OptionId::GuardedMax, GIB as i64);
+            option_init_store(OptionId::GuardedMax, OptionInit::Uninit);
+            // What reading `RIMALLOC_GUARDED_MIN=2GiB` does.
+            set_option_locked(OptionId::GuardedMin, two_gib, false);
+            assert_eq!(option_init_load(OptionId::GuardedMax), OptionInit::Uninit);
+        }
+        assert_eq!(OptionId::GuardedMax.get::<P>(), two_gib);
+        assert_eq!(
+            option_init_load(OptionId::GuardedMax),
+            OptionInit::Defaulted
+        );
+        assert_eq!(OptionId::GuardedMin.get::<P>(), two_gib);
+
+        // The other direction: a small maximum from the environment pulls an
+        // unset minimum down with it.
+        {
+            let _lock = OPTIONS_LOCK.lock::<P>();
+            option_value_store(OptionId::GuardedMin, 0);
+            option_init_store(OptionId::GuardedMin, OptionInit::Uninit);
+            option_value_store(OptionId::GuardedMax, 4096);
+            option_init_store(OptionId::GuardedMax, OptionInit::Initialized);
+        }
+        assert_eq!(OptionId::GuardedMin.get::<P>(), 0);
+        assert_eq!(OptionId::GuardedMax.get::<P>(), 4096);
     }
 
     /// Property test: `parse_option_value` must never panic on arbitrary UTF-8 inputs

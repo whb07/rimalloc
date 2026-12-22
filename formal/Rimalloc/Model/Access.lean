@@ -3,7 +3,7 @@ import Rimalloc.Model.Protocol
 /-!
 # Who may touch which page field
 
-rimalloc's page metadata (`Page`, `src/allocator/page/model.rs`) has three kinds
+rimalloc's page metadata (`Page`, `core/src/allocator/page/model.rs`) has three kinds
 of field, and the Rust page kernel gives each its own access rule:
 
 * **fixed** (`reserved`, `start`, `block_size`, `keys`, `heap`, `memid`):

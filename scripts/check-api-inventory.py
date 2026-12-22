@@ -20,6 +20,38 @@ CORE_ROOT_ITEMS = {
     "Stats",
 }
 
+# The crate root of `rimalloc-core` (`core/src/lib.rs`).
+CORE_CRATE_ROOT_ITEMS = {
+    "AllocError",
+    "Allocator",
+    "CAllocError",
+    "CommitMode",
+    "CommitOutcome",
+    "Config",
+    "DecommitOutcome",
+    "Heap",
+    "LargePageRequest",
+    "LockWord",
+    "MemConfig",
+    "Memory",
+    "NumaNodeMask",
+    "OsAlloc",
+    "OsAllocRequest",
+    "OsError",
+    "PageAccess",
+    "Pal",
+    "RawLock",
+    "Services",
+    "Stats",
+    "ThreadSlot",
+    "Threads",
+    "Tls",
+    "conformance",
+    "parts",
+}
+# `__raw` is the unstable bridge to the hosted crate, not public API.
+CORE_CRATE_DOC_HIDDEN_ROOT_ITEMS = {"ProcessInfo", "__raw"}
+
 DOC_HIDDEN_ROOT_MODULES = {
     "__artifact",
     "__bench",
@@ -28,7 +60,7 @@ DOC_HIDDEN_ROOT_MODULES = {
     "__model_trace",
 }
 
-ALLOWED_RUNTIME_DEPENDENCIES = {"rimalloc-core"}
+ALLOWED_RUNTIME_DEPENDENCIES = {"faststrings", "rimalloc-core"}
 ALLOWED_CORE_RUNTIME_DEPENDENCIES: set[str] = set()
 
 
@@ -37,17 +69,20 @@ def require(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def parse_root_public_items(lib_rs: str) -> tuple[set[str], set[str]]:
+def parse_root_public_items(
+    lib_rs: str, wrapper: str = "supported_target", path: str = "src/lib.rs"
+) -> tuple[set[str], set[str]]:
     """Return `(visible_public_items, doc_hidden_modules)` declared at crate root."""
-    match = re.search(r"^supported_target!\s*\{", lib_rs, flags=re.M)
-    require(match is not None, "src/lib.rs missing top-level `supported_target! {` wrapper")
+    match = re.search(rf"^{wrapper}!\s*\{{", lib_rs, flags=re.M)
+    require(match is not None, f"{path} missing top-level `{wrapper}! {{` wrapper")
     body = lib_rs[match.end() :]
 
     visible: set[str] = set()
     hidden: set[str] = set()
     pending_hidden = False
     depth = 0
-    for raw_line in body.splitlines():
+    lines = iter(body.splitlines())
+    for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("//"):
             continue
@@ -61,6 +96,9 @@ def parse_root_public_items(lib_rs: str) -> tuple[set[str], set[str]]:
             continue
         if line.startswith("#["):
             continue
+        # A `pub use` that rustfmt wrapped over several lines.
+        while line.startswith("pub use") and not line.endswith(";"):
+            line = f"{line} {next(lines, ';').strip()}"
 
         # Multi-item `pub use ...::{A, B, C};`
         group_match = re.match(r"^pub\s+use\s+[A-Za-z0-9_:]+::\{([^}]+)\};$", line)
@@ -104,7 +142,7 @@ def parse_macro_exports() -> set[str]:
         r"#\[macro_export\](?:\s*#\[[^\]]+\])*\s*macro_rules!\s+([A-Za-z_][A-Za-z0-9_]*)",
         flags=re.S,
     )
-    for path in sorted((ROOT / "src").rglob("*.rs")):
+    for path in sorted([*(ROOT / "src").rglob("*.rs"), *(ROOT / "core/src").rglob("*.rs")]):
         text = path.read_text()
         for match in pattern.finditer(text):
             macros.add(match.group(1))
@@ -119,8 +157,23 @@ def expected_snapshot() -> str:
         "## Core Rust API",
         *[f"- {name}" for name in sorted(CORE_ROOT_ITEMS)],
         "",
+        "## rimalloc-core Rust API",
+        *[f"- {name}" for name in sorted(CORE_CRATE_ROOT_ITEMS)],
+        "",
     ]
     return "\n".join(lines)
+
+
+def non_dev_dependencies(manifest: dict) -> set[str]:
+    """`table: name` for every runtime or build dependency, target-specific ones included."""
+    found: set[str] = set()
+    for kind in ("dependencies", "build-dependencies"):
+        tables = {kind: manifest.get(kind, {})}
+        for target, table in manifest.get("target", {}).items():
+            tables[f"target.{target}.{kind}"] = table.get(kind, {})
+        for table_name, deps in tables.items():
+            found.update(f"[{table_name}] {name}" for name in deps)
+    return found
 
 
 def check_runtime_dependencies(cargo_toml: str, core_cargo_toml: str) -> None:
@@ -144,10 +197,11 @@ def check_runtime_dependencies(cargo_toml: str, core_cargo_toml: str) -> None:
     )
 
     core_manifest = tomllib.loads(core_cargo_toml)
-    actual_core_deps = set(core_manifest.get("dependencies", {}))
+    actual_core_deps = non_dev_dependencies(core_manifest)
     require(
         actual_core_deps == ALLOWED_CORE_RUNTIME_DEPENDENCIES,
-        "rimalloc-core must have zero runtime [dependencies]: "
+        "rimalloc-core must have zero runtime and build dependencies "
+        "([dependencies], [build-dependencies], and their [target.*] forms): "
         f"actual={sorted(actual_core_deps)}",
     )
 
@@ -178,6 +232,21 @@ def main() -> int:
         f"doc(hidden) crate root modules drifted: actual={sorted(hidden)}, expected={sorted(DOC_HIDDEN_ROOT_MODULES)}",
     )
 
+    core_lib_rs = (ROOT / "core/src/lib.rs").read_text()
+    core_visible, core_hidden = parse_root_public_items(
+        core_lib_rs, "supported_core_target", "core/src/lib.rs"
+    )
+    require(
+        core_visible == CORE_CRATE_ROOT_ITEMS,
+        "rimalloc-core crate root public items drifted: "
+        f"actual={sorted(core_visible)}, expected={sorted(CORE_CRATE_ROOT_ITEMS)}",
+    )
+    require(
+        core_hidden == CORE_CRATE_DOC_HIDDEN_ROOT_ITEMS,
+        "rimalloc-core doc(hidden) crate root items drifted: "
+        f"actual={sorted(core_hidden)}, expected={sorted(CORE_CRATE_DOC_HIDDEN_ROOT_ITEMS)}",
+    )
+
     actual_macros = parse_macro_exports()
     require(
         not actual_macros,
@@ -199,6 +268,7 @@ def main() -> int:
     deps_summary = ", ".join(sorted(ALLOWED_RUNTIME_DEPENDENCIES))
     print(
         f"ok: minimalist Rust API verified ({len(CORE_ROOT_ITEMS)} core types, "
+        f"{len(CORE_CRATE_ROOT_ITEMS)} rimalloc-core root items, "
         f"0 macros, runtime dependencies: {deps_summary})"
     )
     return 0

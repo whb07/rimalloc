@@ -18,7 +18,7 @@ use crate::allocator::block::Block;
 #[cfg(debug_assertions)]
 use crate::allocator::block::BlockTag;
 use crate::allocator::block::PublishedRemoteHead;
-use crate::allocator::block::{BlockPtr, EncodedBlockIter};
+use crate::allocator::block::{BlockPtr, EncodedBlockIter, block_next_checked};
 use crate::allocator::config::{
     DEBUG_FREED_BYTE, ENCODE_FREELIST, INTPTR_SIZE, LARGE_MAX_OBJ_SIZE, MIB, PADDING_ENABLED,
     STATS_ENABLED,
@@ -106,11 +106,39 @@ impl HeldPage<'_> {
         true
     }
 
-    /// Whether `block` appears on one of this page's free lists, without
-    /// emitting diagnostic output (for lock-free `try_free_atomic`).
-    fn is_probable_double_free<P: Pal>(self, block: LiveBlock<'_>) -> bool {
+    /// Whether `elem` is on the list that starts at `list`, or that list has a
+    /// corrupt link. Reports nothing.
+    fn free_list_contains_or_is_corrupt(self, list: Option<BlockPtr>, elem: BlockPtr) -> bool {
+        let mut current = list;
+        while let Some(block) = current {
+            if block == elem {
+                return true;
+            }
+            // SAFETY: as for `free_list_contains`: the holder alone relinks the
+            // page's available and local lists, and published remote links
+            // are not rewritten.
+            match unsafe { block_next_checked(self.ptr(), block) } {
+                Ok(next) => current = BlockPtr::new(next),
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// Whether `try_free_atomic` must leave `block` to an ordinary free: it
+    /// appears on one of this page's free lists, or a list is corrupt so that
+    /// cannot be told. Takes no lock and reports nothing; the ordinary free
+    /// that follows does the reporting.
+    fn is_probable_double_free(self, block: LiveBlock<'_>) -> bool {
         let block = block.block();
-        self.has_encoded_free_link(block) && self.is_in_any_free_list::<P>(block)
+        self.has_encoded_free_link(block)
+            && [
+                self.free().head(),
+                self.local_free().head(),
+                self.thread_free_head(),
+            ]
+            .into_iter()
+            .any(|list| self.free_list_contains_or_is_corrupt(list, block))
     }
 
     /// Whether `block`, which its owner says it is freeing, is in fact already
@@ -758,7 +786,7 @@ pub unsafe fn try_free_atomic<P: Pal>(ptr: core::ptr::NonNull<u8>) -> bool {
                 return false;
             }
             let live = located.live_block();
-            if !live.verify_padding_ok() || held.is_probable_double_free::<P>(live) {
+            if !live.verify_padding_ok() || held.is_probable_double_free(live) {
                 return false;
             }
             live.account_and_track_free_unchecked_padding::<P>();

@@ -10,7 +10,7 @@ use crate::allocator::block::{
     AtomicThreadFree, PublishedRemoteHead, ThreadFreeOwner, ThreadFreeWord,
 };
 use crate::allocator::init::thread_is_initialized;
-use crate::allocator::model_trace::model_event;
+use crate::allocator::model_trace::model_step;
 use crate::allocator::options;
 use crate::allocator::page::{
     AbandonedDisposition, ActivePage, DestroyedPage, MEDIUM_MAX_OBJ_SIZE, OwnedAbandonedPage,
@@ -92,9 +92,14 @@ impl OwnedAbandonedPage {
         // refreshes it before the retry body examines the newly published head.
         #[cfg(rimalloc_model_trace)]
         let page_addr = self.page().as_ptr().addr();
-        while let Err(observed) =
-            unsafe { AtomicThreadFree::release_ownership(atomic_tf, tf_expect) }
-        {
+        while let Err(observed) = model_step!(
+            unsafe { AtomicThreadFree::release_ownership(atomic_tf, tf_expect) },
+            |released| {
+                if released.is_ok() {
+                    crate::allocator::model_trace::model_event!(Unown, page_addr);
+                }
+            }
+        ) {
             tf_expect = observed;
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::ownership_release_cas_retry();
@@ -116,7 +121,6 @@ impl OwnedAbandonedPage {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::ownership_release_cas_attempt();
         }
-        model_event!(Unown, page_addr);
         AbandonedDisposition::StillAbandoned
     }
 

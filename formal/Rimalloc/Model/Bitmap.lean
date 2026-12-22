@@ -4,7 +4,7 @@ import Rimalloc.Model.Protocol
 # L3c: a bitmap chunk and its chunkmap bit
 
 `Model.Arena` treats each bit of a bitmap on its own. The real bitmap
-(`src/internal/bitmap.rs`, `bitmap/bfield.rs`, `bitmap/chunkmap.rs`) packs
+(`core/src/internal/bitmap.rs`, `bitmap/bfield.rs`, `bitmap/chunkmap.rs`) packs
 bits into 64-bit words, claims a range across two words by clearing them one
 at a time (rolling the first back if the second is taken), and keeps a
 chunkmap: one bit per chunk saying it may hold set bits, which every search

@@ -1,9 +1,10 @@
 //! Whole-allocator runs small enough for Miri. They cover the paths that give
 //! memory back (a page to its arena, an OS-backed page to the OS, a destroyed
 //! heap, an exiting thread's heap) and the ones that pass a page between
-//! threads. `scripts/check-miri.sh` runs them on the Miri memory backend
-//! (`src/pal/miri_memory.rs`), where using released memory, or a reference
-//! that outlived what it points to, is an error.
+//! threads. `scripts/check-miri.sh` runs them on the test platform
+//! (`core/src/test_pal.rs`), whose memory part is the Rust allocator, so under
+//! Miri using released memory, or a reference that outlived what it points
+//! to, is an error.
 
 use core::alloc::Layout;
 use core::ptr::NonNull;

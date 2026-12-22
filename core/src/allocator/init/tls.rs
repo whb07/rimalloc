@@ -238,7 +238,7 @@ mod tests {
         let main_heap = unsafe { HeapPtr::new_unchecked(super::super::HEAP_MAIN.as_ptr()) };
         // Build a thread-private `ThreadHeap` pointing at `heap_main` directly
         // so `main_theap_safe`'s debug assertions pass without triggering
-        // OS init (works on `hooks` and under Miri on every target).
+        // OS init (works with any platform and under Miri on every target).
         // SAFETY: `empty` is the static initialized sentinel.
         let mut local_main = unsafe { ptr::read(empty.as_ptr()) };
         let expected_main = unsafe { ThreadHeapPtr::new_unchecked(&raw mut local_main) };

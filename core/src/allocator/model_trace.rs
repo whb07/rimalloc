@@ -9,6 +9,19 @@
 //! reserves the event's slot with one `SeqCst` `fetch_add`, which is also its
 //! stamp. The buffer is a fixed static array, so recording never allocates.
 //! `formal/Rimalloc/Trace.lean` documents each operation and its arguments.
+//!
+//! "Right after" is not enough for operations of different threads on one
+//! atomic word. When a remote push lands just behind the owner's detach of
+//! the same thread-free word, the two threads race for their stamps, and a
+//! thread preempted between its operation and its stamp is late by any
+//! amount: the trace then orders the two the wrong way round and the replayer
+//! sees a collect that took one block fewer, or more, than the model's. So
+//! every operation on a page's thread-free word (push, detach, claiming and
+//! releasing the owner bit) is recorded as a [`model_step!`]: the operation
+//! and its stamp run under one trace-only lock, which makes the stamp order
+//! of these events the order in which the operations took effect. The lock
+//! covers the single atomic instruction and the stamp, nothing else, so every
+//! interleaving of those instructions still occurs.
 #![deny(unsafe_code)]
 
 /// Record one model step, e.g. `model_event!(Alloc, page_addr, block, used)`.
@@ -37,6 +50,22 @@ macro_rules! model_event {
     };
 }
 pub(crate) use model_event;
+
+/// Evaluate `$op`, one atomic operation on state other threads operate on,
+/// and record its event in `$record` (which sees the result as `$result`),
+/// as a single step: see the module documentation. In builds that do not
+/// record, this is `$op` alone.
+macro_rules! model_step {
+    ($op:expr, |$result:ident| $record:block) => {{
+        #[cfg(rimalloc_model_trace)]
+        let _step = $crate::allocator::model_trace::step();
+        let $result = $op;
+        #[cfg(rimalloc_model_trace)]
+        $record
+        $result
+    }};
+}
+pub(crate) use model_step;
 
 #[cfg(rimalloc_model_trace)]
 pub(crate) use recorder::*;
@@ -164,9 +193,29 @@ pub(crate) mod recorder {
         }
     }
 
-    /// A `collect`, stamped right after the thread-free detach (so a push
-    /// stamped later is not in it) and recorded by `finish` once the detached
-    /// blocks are collected.
+    static STEP: AtomicBool = AtomicBool::new(false);
+
+    /// Holds the lock that makes an operation and its stamp one step.
+    pub(crate) struct Step(());
+
+    /// Begins a step: see the module documentation. Nothing that takes a
+    /// step may run while one is held.
+    pub(crate) fn step() -> Step {
+        while STEP.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        Step(())
+    }
+
+    impl Drop for Step {
+        fn drop(&mut self) {
+            STEP.store(false, Ordering::Release);
+        }
+    }
+
+    /// A `collect`, stamped in the step of its thread-free detach (so exactly
+    /// the pushes stamped before it are in it) and recorded by `finish` once
+    /// the detached blocks are collected.
     pub(crate) struct CollectStamp<'a> {
         stamp: Reserved,
         page: HeldPage<'a>,
@@ -174,12 +223,15 @@ pub(crate) mod recorder {
     }
 
     impl<'a> CollectStamp<'a> {
-        pub(crate) fn new(page: HeldPage<'a>) -> Self {
-            Self {
-                stamp: reserve(),
+        /// Ends the detach's step, stamping a `collect` if it detached blocks.
+        pub(crate) fn new(step: Step, page: HeldPage<'a>, detached: bool) -> Option<Self> {
+            let stamp = detached.then(reserve);
+            drop(step);
+            stamp.map(|stamp| Self {
+                stamp,
                 page,
                 used_before: usize::from(page.used().get()),
-            }
+            })
         }
 
         pub(crate) fn finish(self) {

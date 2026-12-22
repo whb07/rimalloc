@@ -7,3 +7,31 @@
 - Heap
 - Rimalloc
 - Stats
+
+## rimalloc-core Rust API
+- AllocError
+- Allocator
+- CAllocError
+- CommitMode
+- CommitOutcome
+- Config
+- DecommitOutcome
+- Heap
+- LargePageRequest
+- LockWord
+- MemConfig
+- Memory
+- NumaNodeMask
+- OsAlloc
+- OsAllocRequest
+- OsError
+- PageAccess
+- Pal
+- RawLock
+- Services
+- Stats
+- ThreadSlot
+- Threads
+- Tls
+- conformance
+- parts

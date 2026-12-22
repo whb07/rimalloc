@@ -221,3 +221,38 @@ fn arena_numa_bind_decides_whether_a_node_mapping_gets_a_placement_policy() {
         }
     }
 }
+
+/// With huge pages allowed, arena memory past the threshold makes the real
+/// platform request them (`madvise` on Linux) on live arenas, and the memory
+/// stays usable. A platform without transparent huge pages arms nothing.
+#[test]
+fn allowing_thp_arms_huge_pages_on_real_arenas() {
+    super::run_in_child(
+        "RIMALLOC_TEST_HOST_THP_ARM_CHILD",
+        "host_tests::os::allowing_thp_arms_huge_pages_on_real_arenas",
+        || {
+            use core::alloc::Layout;
+            use rimalloc_core::__raw::arena::{THP_ARENA_THRESHOLD, thp_armed};
+
+            crate::Config::set_allow_thp(true);
+            assert!(crate::Config::allow_thp());
+            let size = THP_ARENA_THRESHOLD / 8;
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            let blocks: [NonNull<u8>; 16] = core::array::from_fn(|tag| {
+                let block: NonNull<u8> = crate::Rimalloc.allocate(layout).unwrap().cast();
+                // SAFETY: the block is live and `size` bytes.
+                unsafe { block.as_ptr().write_bytes(tag as u8, size) };
+                block
+            });
+            assert_eq!(thp_armed(), <P as Pal>::Memory::TRANSPARENT_HUGE_PAGES);
+            for (tag, block) in blocks.into_iter().enumerate() {
+                // SAFETY: the block is live, `size` bytes, and freed once.
+                unsafe {
+                    let bytes = core::slice::from_raw_parts(block.as_ptr(), size);
+                    assert!(bytes.iter().all(|byte| *byte == tag as u8));
+                    crate::Rimalloc.deallocate(block, layout);
+                }
+            }
+        },
+    );
+}

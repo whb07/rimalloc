@@ -74,7 +74,7 @@ impl OptionId {
 fn guarded_sampling_enabled<P: crate::pal::Pal>() -> bool {
     #[cfg(feature = "guarded")]
     {
-        OptionId::GuardedSampleRate.get::<P>() > 0
+        guarded_sampling_possible::<P>() && OptionId::GuardedSampleRate.get::<P>() > 0
     }
     #[cfg(not(feature = "guarded"))]
     {
@@ -161,10 +161,7 @@ mod tests {
         options.set_enabled(OptionId::AllowLargeOsPages, true);
         assert!(allow_large_os_pages::<P>());
 
-        if !<P as Pal>::Memory::EXPLICIT_LARGE_OS_PAGES {
-            assert!(!effective_allow_large_os_pages::<P>());
-            return;
-        }
+        const { assert!(<P as Pal>::Memory::EXPLICIT_LARGE_OS_PAGES) };
 
         #[cfg(feature = "guarded")]
         {

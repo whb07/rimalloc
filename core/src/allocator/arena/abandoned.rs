@@ -15,7 +15,7 @@ use crate::allocator::config::PAGE_ALIGN;
 use crate::allocator::heap::HeapRef;
 #[cfg(debug_assertions)]
 use crate::allocator::init::current_thread_id;
-use crate::allocator::model_trace::model_event;
+use crate::allocator::model_trace::{model_event, model_step};
 use crate::allocator::page::{
     Abandoned, AbandonedPage, AllFreePage, OwnedAbandonedPage, PageAbandonOutcome,
     PageFreeListOwner, Published, Unpublished, bin_from_block_size,
@@ -55,14 +55,20 @@ impl OwnedAbandonedPage<Published> {
             // collect them before giving it up, or nobody would.
             while tf_old.head().is_some() {
                 let local_free = self.held().local_free();
-                let detached = atomic_tf.detach_head();
                 #[cfg(rimalloc_model_trace)]
-                let collect = crate::allocator::model_trace::CollectStamp::new(self.held());
+                let step = crate::allocator::model_trace::step();
+                let detached = atomic_tf.detach_head();
+                // The loop condition saw a head, and only this owner detaches.
+                #[cfg(rimalloc_model_trace)]
+                let collect =
+                    crate::allocator::model_trace::CollectStamp::new(step, self.held(), true);
                 // SAFETY: the page's owner just detached this chain from its
                 // thread-free word.
                 unsafe { self.collect_remote::<P>(detached, local_free) };
                 #[cfg(rimalloc_model_trace)]
-                collect.finish();
+                if let Some(collect) = collect {
+                    collect.finish();
+                }
                 let local_free = self.held().local_free();
                 if self.held().free().is_empty() && !local_free.is_empty() {
                     // SAFETY: `local_free` is the page's current, non-empty
@@ -79,11 +85,16 @@ impl OwnedAbandonedPage<Published> {
                 tf_old = atomic_tf.load_relaxed();
             }
             // SAFETY: this thread owns the page until the exchange succeeds.
-            match unsafe { AtomicThreadFree::release_ownership(atomic_tf, tf_old) } {
-                Ok(()) => {
-                    model_event!(Unown, self.page().as_ptr().addr());
-                    return PageAbandonOutcome::Abandoned;
+            let released = model_step!(
+                unsafe { AtomicThreadFree::release_ownership(atomic_tf, tf_old) },
+                |released| {
+                    if released.is_ok() {
+                        model_event!(Unown, self.page().as_ptr().addr());
+                    }
                 }
+            );
+            match released {
+                Ok(()) => return PageAbandonOutcome::Abandoned,
                 Err(observed) => tf_old = observed,
             }
         }
@@ -105,14 +116,15 @@ impl ArenaPagesRef<'_> {
             let abandoned = unsafe { AbandonedPage::new_unchecked(page_ptr) };
             // The bitmap search has just cleared this page's bit.
             model_event!(Find, page_ptr.as_ptr().addr());
-            if abandoned.try_claim_ownership().is_err() {
-                model_event!(Claim, page_ptr.as_ptr().addr(), 0);
+            let claimed = model_step!(abandoned.try_claim_ownership().is_ok(), |claimed| {
+                model_event!(Claim, page_ptr.as_ptr().addr(), claimed);
+            });
+            if claimed {
+                ClaimDecision::Claimed
+            } else {
                 // The search sets the bit again right after this returns.
                 model_event!(Rearm, page_ptr.as_ptr().addr());
                 ClaimDecision::DeclineAndRestore
-            } else {
-                model_event!(Claim, page_ptr.as_ptr().addr(), 1);
-                ClaimDecision::Claimed
             }
         })
     }

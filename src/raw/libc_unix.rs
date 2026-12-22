@@ -20,7 +20,7 @@ mod c_fast_aliases {
     // Fail at compile time if any configuration or layout assumption drifts.
     const _: () = {
         use rimalloc_core::__raw::config::{ENCODE_FREELIST, PADDING_ENABLED, STATS_ENABLED};
-        use rimalloc_core::__raw::internal::DEBUG_MODE;
+        use rimalloc_core::__raw::internal::{DEBUG_MODE, GUARDED_MODE, TRACK_ENABLED};
         use rimalloc_core::__raw::page::offsets as page;
         use rimalloc_core::__raw::thread_heap::ThreadHeap;
         assert!(!DEBUG_MODE, "rimalloc_c_malloc_fast requires !DEBUG_MODE");
@@ -35,6 +35,17 @@ mod c_fast_aliases {
         assert!(
             !STATS_ENABLED,
             "rimalloc_c_malloc_fast requires !STATS_ENABLED"
+        );
+        // `build.rs` decides on this crate's features, but these are the
+        // core's: Cargo unifies features, so another package can turn them on
+        // there. The stubs skip guarded sampling and tracking calls.
+        assert!(
+            !GUARDED_MODE,
+            "rimalloc_c_malloc_fast requires rimalloc-core without `guarded`"
+        );
+        assert!(
+            !TRACK_ENABLED,
+            "rimalloc_c_malloc_fast requires rimalloc-core without `track-*`"
         );
         assert!(ThreadHeap::PAGES_FREE_DIRECT_OFFSET == 0xf8);
         assert!(page::XTHREAD_ID == 0x0);
@@ -293,7 +304,10 @@ mod c_fast_aliases {
         "jmp {calloc_overflow}",
         ".Lrimalloc_calloc_zero:",
         "mov rdi, r8",
-        "jmp {memzero}",
+        // The core's zero-fill kernel, by its hidden entry symbol: a `sym`
+        // path would need the kernel exported from `rimalloc-core`, which
+        // sends every Rust call to it through the GOT.
+        "jmp __rimalloc_memzero",
         ".size calloc, .-calloc",
         ".globl __libc_calloc",
         ".type __libc_calloc,@function",
@@ -305,7 +319,6 @@ mod c_fast_aliases {
         generic_mt = sym free_generic_remote_c,
         malloc_generic = sym malloc_generic_c_slow,
         calloc_overflow = sym calloc_overflow_slow,
-        memzero = sym rimalloc_core::__raw::arch::memzero_asm,
     );
 }
 

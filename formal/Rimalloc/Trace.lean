@@ -24,7 +24,11 @@ model thread, which is sound because `join` orders them.
 A header line `rimalloc-trace 1`, then one event per line:
 `<seq> <thread> <op> <arg>...`, numbers in decimal or `0x` hex. `seq` is a
 global stamp taken right after the event's atomic operation; `thread` is a
-small number per thread. The operations, with the model action each becomes:
+small number per thread. For the operations on a page's thread-free word
+(`push`, `collect`, `claim`, `unown`) the operation and its stamp are one step
+under a trace-only lock (`model_step!` in `core/src/allocator/model_trace.rs`),
+so these events are in the order their operations took effect. The
+operations, with the model action each becomes:
 
 | op | args | model |
 |---|---|---|
@@ -65,7 +69,10 @@ small number per thread. The operations, with the model action each becomes:
   thread may still read.
 * **Racing stamps are retried.** If an event is rejected, a later event of
   another thread (within a small window, keeping each thread's order) is
-  tried first.
+  tried first. This covers events stamped after their operation without a
+  step lock. It cannot cover the thread-free word, where a stamp may be late
+  by any amount and in either direction, which is why those events are
+  stamped in the operation's own step.
 -/
 
 namespace Rimalloc.Trace

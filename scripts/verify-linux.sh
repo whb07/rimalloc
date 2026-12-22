@@ -76,6 +76,7 @@ docker run --rm --platform "linux/$arch" \
     step cargo test -p rimalloc-core --release --features secure,guarded --lib --tests
     step cargo test -p rimalloc --features std --lib --tests
     step cargo test -p rimalloc --release --features std,secure,guarded --lib --tests
+    step scripts/check-symbols.py
     step scripts/build-release-artifacts.py
     export RIMALLOC_REUSE_RELEASE_ARTIFACTS=1
     step scripts/check-release-dlopen.py

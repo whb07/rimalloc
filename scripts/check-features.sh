@@ -23,6 +23,7 @@ run cargo check --examples --features std
 run cargo check --benches --features bench
 run cargo check --benches --features "bench compare"
 run cargo test --quiet --features std
+run cargo test --quiet -p rimalloc-core --lib --tests
 run cargo check --features "track-valgrind track-asan"
 run cargo build -p rimalloc-capi --features interpose --release
 

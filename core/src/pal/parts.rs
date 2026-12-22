@@ -233,6 +233,12 @@ unsafe impl<T: Threads> RawLock for SpinLock<T> {
 /// # Safety
 /// - `wait(word, expected)` must return immediately if `*word != expected` and
 ///   otherwise sleep until woken (spurious wakeups are permitted).
+/// - The comparison and going to sleep must be one atomic step with respect to
+///   `wake_one`: a `wake_one(word)` that starts after `*word` changed must
+///   not be missed by a `wait` that read the old value. (A futex does this in
+///   the kernel; an implementation built from "load, compare, park" needs a
+///   lock that `wake_one` also takes, or it loses wakeups and [`WaitLock`]
+///   hangs.)
 /// - `wake_one(word)` must wake at least one thread sleeping on `word`, if any.
 /// - Neither method may allocate, unwind, or modify `errno` / `LastError`.
 pub unsafe trait WaitWord: 'static {
@@ -343,6 +349,11 @@ unsafe impl<W: WaitWord> RawLock for WaitLock<W> {
 /// The optional const parameters configure the addressable base, virtual
 /// address width (smaller `VA_BITS` shrinks the top-level page map carved from
 /// the first donated region), and minimum arena size.
+///
+/// Donated memory is never protected, decommitted or released. The `secure`
+/// feature therefore keeps its encoded free lists and padding checks but
+/// places no guard pages, and `guarded` sampling is off: a sampled block
+/// could not be given its guard page.
 #[derive(Debug)]
 pub struct FixedRegion<
     const ADDRESS_BASE: usize = 0,
@@ -373,14 +384,13 @@ unsafe impl<const ADDRESS_BASE: usize, const VA_BITS: usize, const MIN_ARENA_SIZ
                     && MIN_ARENA_SIZE.is_multiple_of(crate::allocator::config::ARENA_SLICE_SIZE),
                 "FixedRegion MIN_ARENA_SIZE must be a multiple of 64 KiB and at least 128 KiB"
             );
+            assert!(
+                VA_BITS >= 16 && VA_BITS <= crate::allocator::config::MAX_VA_BITS,
+                "FixedRegion VA_BITS must be from 16 to the architecture's maximum (47 on x86-64, otherwise 48)"
+            );
         }
-        let span = if VA_BITS >= usize::BITS as usize {
-            usize::MAX
-        } else {
-            1usize << VA_BITS
-        };
         MemConfig::new(4096, 4096, VA_BITS)
-            .with_address_range(ADDRESS_BASE, span)
+            .with_address_range(ADDRESS_BASE, 1usize << VA_BITS)
             .with_min_arena_size(MIN_ARENA_SIZE)
     }
 

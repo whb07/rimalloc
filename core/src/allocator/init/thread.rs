@@ -119,7 +119,7 @@ impl ThreadHeapPtr {
         }
         #[cfg(not(feature = "guarded"))]
         {
-            let _ = self;
+            let _ = (self, core::marker::PhantomData::<P>);
         }
     }
 

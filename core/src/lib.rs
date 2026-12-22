@@ -101,13 +101,8 @@ pub mod __raw {
         }
     }
 
-    #[cfg(all(rimalloc_zero_asm, target_arch = "x86_64"))]
-    pub mod arch {
-        pub use crate::pal::memzero_asm;
-    }
-
     pub mod arena {
-        pub use crate::allocator::arena::ARENA_SLICE_SHIFT;
+        pub use crate::allocator::arena::{ARENA_SLICE_SHIFT, THP_ARENA_THRESHOLD, thp_armed};
     }
 
     pub mod atomic {
@@ -154,7 +149,7 @@ pub mod __raw {
     }
 
     pub mod internal {
-        pub use crate::internal::{DEBUG_MODE, SECURE_MODE};
+        pub use crate::internal::{DEBUG_MODE, GUARDED_MODE, SECURE_MODE, TRACK_ENABLED};
     }
 
     pub mod layout {

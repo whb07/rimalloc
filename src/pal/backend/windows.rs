@@ -171,7 +171,10 @@ unsafe impl rimalloc_core::Memory for Os {
             MemConfig::DEFAULT.alloc_granularity()
         };
         let va_bits = if highest > 0 {
-            (usize::BITS - highest.leading_zeros()) as usize
+            // The page map covers at most `MAX_VA_BITS`; a wider user address
+            // space (57-bit linear addresses) is used only up to that.
+            ((usize::BITS - highest.leading_zeros()) as usize)
+                .min(rimalloc_core::__raw::config::MAX_VA_BITS)
         } else {
             MemConfig::DEFAULT.virtual_address_bits()
         };

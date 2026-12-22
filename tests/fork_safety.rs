@@ -158,27 +158,38 @@ fn prop_concurrent_fork_and_purge_never_deadlocks() {
     );
 }
 
-/// Regression: fork while worker threads hold live allocations, then spawn new
-/// threads in the child (which may reuse vanished parent threads' TCB/thread-ID
-/// addresses on glibc/POSIX), allocate, and free the parent's blocks. Verifies
-/// child threads neither corrupt memory nor deadlock.
+/// Fork while worker threads hold live allocations, then start threads in the
+/// child, free the parent's blocks from them, and allocate again.
+///
+/// The allocator's thread id is the thread's control-block address, and a C
+/// library may give a child thread the control block of a parent thread that
+/// does not exist in the child. Such a thread finds the vanished thread's
+/// pages marked as its own. The child therefore hands each thread that reused
+/// an id the blocks of exactly the thread whose id it reused, so that this
+/// aliasing is exercised whenever the platform produces it, and reports how
+/// many ids were reused. The parent workers are idle at the fork: a worker
+/// interrupted in the middle of a local list update is not covered here.
 #[test]
 fn forked_child_spawning_threads_and_freeing_parent_blocks() {
+    use std::sync::mpsc;
     use std::sync::{Barrier, Mutex};
 
     const WORKERS: usize = 8;
     const BLOCKS_PER_WORKER: usize = 64;
     let layout = Layout::from_size_align(64, 8).unwrap();
+    let thread_id = || unsafe { libc::pthread_self() } as usize;
 
     let ready = Arc::new(Barrier::new(WORKERS + 1));
     let done = Arc::new(AtomicBool::new(false));
-    let shared_blocks: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+    /// A parent worker's thread id and the blocks it holds.
+    type WorkerBlocks = (usize, Vec<usize>);
+    let by_worker: Arc<Mutex<Vec<WorkerBlocks>>> = Arc::new(Mutex::new(Vec::new()));
 
     let workers: Vec<_> = (0..WORKERS)
         .map(|w| {
             let ready = Arc::clone(&ready);
             let done = Arc::clone(&done);
-            let shared_blocks = Arc::clone(&shared_blocks);
+            let by_worker = Arc::clone(&by_worker);
             thread::spawn(move || {
                 let mut local = Vec::with_capacity(BLOCKS_PER_WORKER);
                 for i in 0..BLOCKS_PER_WORKER {
@@ -190,7 +201,7 @@ fn forked_child_spawning_threads_and_freeing_parent_blocks() {
                     }
                     local.push(blk.as_ptr().cast::<u8>() as usize);
                 }
-                shared_blocks.lock().unwrap().extend_from_slice(&local);
+                by_worker.lock().unwrap().push((thread_id(), local.clone()));
                 ready.wait();
                 // Keep thread alive (holding its thread heap and TCB) while parent forks.
                 while !done.load(Ordering::Acquire) {
@@ -208,17 +219,27 @@ fn forked_child_spawning_threads_and_freeing_parent_blocks() {
 
     ready.wait();
 
-    // Snapshot addresses to a plain slice before fork so the child does not touch the Mutex.
-    let parent_addrs: Vec<usize> = shared_blocks.lock().unwrap().clone();
-    assert_eq!(parent_addrs.len(), WORKERS * BLOCKS_PER_WORKER);
+    // Snapshot before the fork so the child does not touch the Mutex.
+    let parent_blocks: Vec<WorkerBlocks> = by_worker.lock().unwrap().clone();
+    assert_eq!(parent_blocks.len(), WORKERS);
+
+    let mut report = [0 as libc::c_int; 2];
+    // SAFETY: `report` receives two descriptors.
+    assert_eq!(unsafe { libc::pipe(report.as_mut_ptr()) }, 0);
 
     // SAFETY: child spawns threads, frees parent blocks, allocates, and calls `_exit`.
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork failed");
     if pid == 0 {
+        // Each child thread reports its id and is given a parent worker's
+        // blocks: its namesake's if it reused an id, any other otherwise.
+        let (to_main, ids) = mpsc::channel::<(usize, usize)>();
+        let mut assignments = Vec::new();
         let mut child_threads = Vec::new();
-        for chunk in parent_addrs.chunks(BLOCKS_PER_WORKER) {
-            let addrs = chunk.to_vec();
+        for index in 0..WORKERS {
+            let to_main = to_main.clone();
+            let (assign, assigned) = mpsc::channel::<Vec<usize>>();
+            assignments.push(assign);
             child_threads.push(thread::spawn(move || {
                 // Allocate first so the child thread initializes its own thread heap.
                 let mut mine = Vec::with_capacity(32);
@@ -227,22 +248,57 @@ fn forked_child_spawning_threads_and_freeing_parent_blocks() {
                     unsafe { b.as_ptr().cast::<u8>().write_bytes(0x5A ^ i, 64) };
                     mine.push(b.cast::<u8>());
                 }
+                to_main.send((index, thread_id())).unwrap();
+                let addrs = assigned.recv().unwrap();
                 // Free the vanished parent worker's blocks from the new child thread.
-                for addr in addrs {
+                for addr in &addrs {
                     unsafe {
                         Rimalloc
-                            .deallocate(core::ptr::NonNull::new(addr as *mut u8).unwrap(), layout);
+                            .deallocate(core::ptr::NonNull::new(*addr as *mut u8).unwrap(), layout);
                     }
                 }
-                // Verify our own blocks were untouched and free them.
-                for (i, ptr) in mine.into_iter().enumerate() {
-                    let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), 64) };
-                    if !bytes.iter().all(|&b| b == (0x5A ^ (i as u8))) {
-                        unsafe { libc::_exit(2) };
+                // Allocate the same size again: this reuses the pages just
+                // emptied, which must not hand out a block twice.
+                let mut again = Vec::with_capacity(addrs.len());
+                for i in 0..addrs.len() {
+                    let b = Rimalloc.allocate(layout).expect("child realloc");
+                    unsafe { b.as_ptr().cast::<u8>().write_bytes(0xC3 ^ (i as u8), 64) };
+                    again.push(b.cast::<u8>());
+                }
+                // Verify every block of ours is untouched and free them.
+                for (pattern, blocks) in [(0x5Au8, mine), (0xC3u8, again)] {
+                    for (i, ptr) in blocks.into_iter().enumerate() {
+                        let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), 64) };
+                        if !bytes.iter().all(|&b| b == (pattern ^ (i as u8))) {
+                            unsafe { libc::_exit(2) };
+                        }
+                        unsafe { Rimalloc.deallocate(ptr, layout) };
                     }
-                    unsafe { Rimalloc.deallocate(ptr, layout) };
                 }
             }));
+        }
+        let mut child_ids = [0usize; WORKERS];
+        for _ in 0..WORKERS {
+            let (index, id) = ids.recv().unwrap();
+            child_ids[index] = id;
+        }
+        let mut remaining: Vec<Option<WorkerBlocks>> =
+            parent_blocks.into_iter().map(Some).collect();
+        let mut handed: Vec<Option<Vec<usize>>> = vec![None; WORKERS];
+        let mut reused: u8 = 0;
+        for (index, id) in child_ids.iter().enumerate() {
+            if let Some(slot) = remaining
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|(parent, _)| parent == id))
+            {
+                handed[index] = slot.take().map(|(_, blocks)| blocks);
+                reused += 1;
+            }
+        }
+        let mut rest = remaining.into_iter().flatten().map(|(_, blocks)| blocks);
+        for (index, assign) in assignments.into_iter().enumerate() {
+            let blocks = handed[index].take().or_else(|| rest.next()).unwrap();
+            assign.send(blocks).unwrap();
         }
         for h in child_threads {
             if h.join().is_err() {
@@ -250,7 +306,11 @@ fn forked_child_spawning_threads_and_freeing_parent_blocks() {
             }
         }
         Rimalloc.collect(true);
-        unsafe { libc::_exit(0) };
+        // SAFETY: one byte from a live buffer to the pipe's write end.
+        unsafe {
+            libc::write(report[1], core::ptr::addr_of!(reused).cast(), 1);
+            libc::_exit(0);
+        }
     }
 
     let status = wait_with_timeout(pid, Duration::from_secs(10));
@@ -269,4 +329,16 @@ fn forked_child_spawning_threads_and_freeing_parent_blocks() {
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         "child failed with status {status:#x}"
     );
+    let mut reused = 0u8;
+    // SAFETY: the child wrote one byte before exiting with status 0; closing
+    // the write end first makes a missing byte an end-of-file, not a hang.
+    unsafe {
+        libc::close(report[1]);
+        assert_eq!(
+            libc::read(report[0], core::ptr::addr_of_mut!(reused).cast(), 1),
+            1
+        );
+        libc::close(report[0]);
+    }
+    eprintln!("fork: {reused} of {WORKERS} child threads reused a vanished thread's id");
 }

@@ -4,20 +4,20 @@
 Functions that mirror rimalloc's size, alignment and address arithmetic on
 64-bit targets, and what they guarantee. `lake exe tables` writes the
 values the Rust code is compared with (`formal/tables/`, checked by
-`src/allocator/spec_tables_tests.rs`), so each Rust function is checked
+`core/src/allocator/spec_tables_tests.rs`), so each Rust function is checked
 against the function proved here.
 
-* Size classes (`src/allocator/page/bins.rs`): `bin_fits` (a request's bin
+* Size classes (`core/src/allocator/page/bins.rs`): `bin_fits` (a request's bin
   holds it), `bin_tight` (the bin before it does not), `bin_in_table` (a
   large-enough request never reaches the huge or full bin), `wordSizes_mono`.
-* Over-aligned allocation (`src/allocator/alloc/aligned.rs`): `adjust_lt`,
+* Over-aligned allocation (`core/src/allocator/alloc/aligned.rs`): `adjust_lt`,
   `adjust_aligned`, `adjust_fits`.
 * Finding a block from a pointer into it (`PagePtr::block_start_for`,
-  `src/allocator/free.rs`): `blockStartFor_block`.
+  `core/src/allocator/free.rs`): `blockStartFor_block`.
 * The page map's registered prefix of a huge page
-  (`src/allocator/page_map.rs`): `huge_prefix_covers`, the obligation
+  (`core/src/allocator/page_map.rs`): `huge_prefix_covers`, the obligation
   `README.md` names.
-* Free-list encoding (`src/allocator/block.rs`): `decode_encode`, so
+* Free-list encoding (`core/src/allocator/block.rs`): `decode_encode`, so
   encoding is injective and a block is never mistaken for the null marker.
 -/
 

@@ -6,7 +6,9 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::alloc_debug_assert;
-use crate::pal::{LockWord, Pal, RawLock as _, Services as _, Threads as _, Tls as _};
+use crate::pal::{
+    FORK_GATE_SHARD_BITS, LockWord, Pal, RawLock as _, Services as _, Threads as _, Tls as _,
+};
 
 /// Interior-mutable static cell for process-lifetime allocator singletons.
 ///
@@ -317,9 +319,6 @@ impl ReentrantOnce {
 #[repr(C, align(128))]
 struct ForkGateShard(AtomicUsize);
 
-// A static cannot depend on the platform type, so its size depends on the target:
-// without an OS there is nothing to fork, and one shard saves memory.
-const FORK_GATE_SHARD_BITS: u32 = if cfg!(target_os = "none") { 0 } else { 6 };
 static FORK_GATE: [ForkGateShard; 1 << FORK_GATE_SHARD_BITS] =
     [const { ForkGateShard(AtomicUsize::new(0)) }; 1 << FORK_GATE_SHARD_BITS];
 static FORK_OWNER: AtomicUsize = AtomicUsize::new(0);

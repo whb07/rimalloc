@@ -1123,7 +1123,7 @@ impl ThreadHeapPtr {
         // the initialized empty template, then record its backing MemId and initial
         // owner/refcount fields in the original order.
         unsafe {
-            memcpy_fast(
+            memcpy_fast::<P>(
                 self.as_ptr().cast::<u8>(),
                 empty_theap().as_ptr().cast_const().cast::<u8>(),
                 size_of::<ThreadHeap>(),

@@ -144,6 +144,12 @@ fn bind_pal_slow<P: Pal>() {
 
 /// Enforces `Pal` obligation 11: at most one `Pal` type is used in a process.
 /// Lock-free and safe to call before `PROCESS_INIT` touches any `LockWord`.
+///
+/// Process initialization calls it, and so does every public entry point that
+/// can reach shared state without initializing (configuration, statistics,
+/// collection, thread exit, fork). The allocation and free paths of a thread
+/// that is already initialized are not checked: there the obligation rests on
+/// the embedder alone.
 #[inline]
 pub(crate) fn check_bound_pal<P: Pal>() {
     if BOUND_PAL_STATE.load(Ordering::Acquire) == PAL_BOUND {
@@ -440,10 +446,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// Each way of reaching shared state through a second `Pal` type aborts,
+    /// and the same calls through the bound type do not.
     #[cfg(all(unix, not(miri)))]
     #[test]
     fn second_pal_in_same_process_aborts() {
         use crate::pal::Pal;
+        use crate::{Allocator, Config, Stats};
+        use std::os::unix::process::ExitStatusExt;
 
         struct SecondPal;
         // SAFETY: identical behavior to `P`, distinct `TypeId` to exercise the
@@ -457,26 +467,65 @@ pub(crate) mod tests {
             const SIMD_ZERO: bool = <P as Pal>::SIMD_ZERO;
         }
 
+        fn scenario<Q: Pal>(name: &str) {
+            match name {
+                "init" => Allocator::<Q>::new().init(),
+                "config-set" => Config::<Q>::set_purge_delay_ms(Config::<P>::purge_delay_ms()),
+                "config-get" => drop(Config::<Q>::show_errors()),
+                "reserve" => drop(Config::<Q>::reserve_os_memory(0, false, false)),
+                "stats" => drop(Stats::capture::<Q>()),
+                "collect" => Allocator::<Q>::new().collect(false),
+                // SAFETY: this thread holds no heap references.
+                "thread-exit" => unsafe { Allocator::<Q>::new().thread_exit() },
+                other => panic!("unknown scenario {other}"),
+            }
+        }
+        const SCENARIOS: [&str; 7] = [
+            "init",
+            "config-set",
+            "config-get",
+            "reserve",
+            "stats",
+            "collect",
+            "thread-exit",
+        ];
+
         const CHILD_ENV: &str = "RIMALLOC_TEST_SECOND_PAL_CHILD";
-        if std::env::var_os(CHILD_ENV).is_some() {
-            unsafe {
-                super::process_init::<P>();
-                super::process_init::<SecondPal>();
+        if let Some(child) = std::env::var_os(CHILD_ENV) {
+            let child = child.into_string().expect("scenario name");
+            let (pal, name) = child.split_once(':').expect("pal:scenario");
+            // Bind `P` through a configuration call alone, before any
+            // process initialization.
+            Config::<P>::set_show_errors(false);
+            match pal {
+                "same" => scenario::<P>(name),
+                "second" => scenario::<SecondPal>(name),
+                other => panic!("unknown pal {other}"),
             }
             return;
         }
 
-        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .env(CHILD_ENV, "1")
-            .args([
-                "--exact",
-                "allocator::init::tests::second_pal_in_same_process_aborts",
-            ])
-            .status()
-            .expect("spawn child");
-        assert!(
-            !status.success(),
-            "binding a second Pal type in the same process must abort, got {status}"
-        );
+        let run = |pal: &str, name: &str| {
+            std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .env(CHILD_ENV, format!("{pal}:{name}"))
+                .args([
+                    "--exact",
+                    "allocator::init::tests::second_pal_in_same_process_aborts",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("spawn child")
+        };
+        for name in SCENARIOS {
+            let same = run("same", name);
+            assert!(same.success(), "{name} through the bound Pal: {same}");
+            let second = run("second", name);
+            assert_eq!(
+                second.signal(),
+                Some(libc::SIGABRT),
+                "{name} through a second Pal type must abort, got {second}"
+            );
+        }
     }
 }

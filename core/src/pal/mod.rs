@@ -15,13 +15,16 @@ pub use contract::{
 pub(crate) use arch::static_addr;
 #[cfg(all(debug_assertions, not(test)))]
 pub(crate) use arch::trap_abort;
-#[cfg(all(rimalloc_zero_asm, target_arch = "x86_64"))]
-pub use arch::zero::memzero as memzero_asm;
 pub(crate) use arch::{memcpy_fast, memset_fast, memzero_fast};
 
 /// Highest virtual address bits of a user-space pointer: x86-64 canonical
 /// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).
 pub(crate) const MAX_VABITS: usize = if cfg!(target_arch = "x86_64") { 47 } else { 48 };
+
+/// The fork gate has `1 << FORK_GATE_SHARD_BITS` shards. A static cannot depend
+/// on the platform type, so its size depends on the target: without an OS there
+/// is nothing to fork, and one shard saves memory.
+pub(crate) const FORK_GATE_SHARD_BITS: u32 = if cfg!(target_os = "none") { 0 } else { 6 };
 
 /// Defines a `static` with hidden visibility and a crate-private link name
 /// on ELF targets so `static_addr!` and hosted ELF TLS bind directly to this

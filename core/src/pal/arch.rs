@@ -9,11 +9,11 @@
 /// `n` writable bytes; the regions must be disjoint. No alignment is required.
 /// For `n == 0`, neither pointer is accessed and each may be null or dangling.
 #[inline]
-pub unsafe fn memcpy_fast(dst: *mut u8, src: *const u8, n: usize) {
+pub unsafe fn memcpy_fast<P: super::contract::Pal>(dst: *mut u8, src: *const u8, n: usize) {
     if n != 0 {
         // SAFETY: for `n > 0`, the caller provides the initialized source and
-        // disjoint writable destination ranges required by `copy_nonoverlapping`.
-        unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+        // disjoint writable destination ranges required by `Pal::copy`.
+        unsafe { P::copy(dst, src, n) };
     }
 }
 
@@ -230,9 +230,28 @@ pub(super) mod zero {
         )
     }
 
+    /// Defines `__rimalloc_memzero` at the entry of [`memzero`]: a hidden
+    /// symbol the hosted `calloc` assembly jumps to by name. Naming the
+    /// kernel by its Rust path instead would export it from this crate, and
+    /// Rust calls to an exported assembly routine go through the GOT in a
+    /// shared library (see [`memzero_simd`]).
+    #[cfg(rimalloc_elf)]
+    macro_rules! memzero_entry_label {
+        () => {
+            ".globl __rimalloc_memzero\n.hidden __rimalloc_memzero\n.type __rimalloc_memzero,@function\n__rimalloc_memzero:"
+        };
+    }
+    #[cfg(not(rimalloc_elf))]
+    macro_rules! memzero_entry_label {
+        () => {
+            ""
+        };
+    }
+
     macro_rules! x86_avx2_memzero {
         (guard = [$($guard:literal,)*], tail = [$($tail:literal,)*], syms = [$($syms:tt)*]) => {
             naked_asm!(
+                memzero_entry_label!(),
                 "endbr64",
                 "mov rax, rdi",
                 $($guard,)*
@@ -342,7 +361,7 @@ pub(super) mod zero {
     /// `dst` is not accessed.
     #[cfg(target_feature = "avx2")]
     #[unsafe(naked)]
-    pub unsafe extern "C" fn memzero(_dst: *mut u8, _n: usize) -> *mut u8 {
+    pub(crate) unsafe extern "C" fn memzero(_dst: *mut u8, _n: usize) -> *mut u8 {
         x86_avx2_memzero!(guard = [], tail = [], syms = [])
     }
 
@@ -354,7 +373,7 @@ pub(super) mod zero {
     /// `dst` is not accessed.
     #[cfg(not(target_feature = "avx2"))]
     #[unsafe(naked)]
-    pub unsafe extern "C" fn memzero(_dst: *mut u8, _n: usize) -> *mut u8 {
+    pub(crate) unsafe extern "C" fn memzero(_dst: *mut u8, _n: usize) -> *mut u8 {
         x86_avx2_memzero!(
             guard = ["cmp byte ptr [rip + {state}], 0", "jle 80f",],
             tail = [
@@ -382,6 +401,24 @@ pub(super) mod zero {
         )
     }
 
+    /// The only Rust reference to [`memzero`] outside Apple targets.
+    ///
+    /// Generic callers are compiled into other crates. Were they to name the
+    /// kernel themselves it would count as exported, and in an `x86_64` ELF
+    /// shared library every Rust call to it would be `call *slot(%rip)`
+    /// through the GOT. This function is not inlined, so the kernel stays
+    /// private to the crate and this compiles to one direct `jmp`.
+    ///
+    /// # Safety
+    /// As for [`memzero`].
+    #[cfg(not(target_vendor = "apple"))]
+    #[inline(never)]
+    pub(crate) unsafe fn memzero_simd(dst: *mut u8, n: usize) -> *mut u8 {
+        // SAFETY: forwarded from caller.
+        unsafe { memzero(dst, n) }
+    }
+    // Mach-O binds calls within an image directly, so no detour is needed.
+    #[cfg(target_vendor = "apple")]
     pub(crate) use memzero as memzero_simd;
 
     /// Portable non-SIMD zeroing when `Pal::SIMD_ZERO == false` on `x86_64`.
@@ -400,13 +437,14 @@ pub(super) mod zero {
 /// (never modified) without touching `x18`. All share a GPR `<= 64 B` front end
 /// (`stp xzr, xzr`, `tbz` sub-16 B tiers); above it:
 ///
-/// - Hosted (every backend but `hooks`): `65..=255 B` with 4, 6 or 8 NEON
+/// - `Pal::SIMD_ZERO` platforms (every hosted backend): `65..=255 B` with 4, 6 or 8 NEON
 ///   `stp q0, q0`, and `>= 256 B` with 64-byte `DC ZVA`. On Apple
 ///   (`apple_else!`), `65..=128 B` and `193 B..1 KiB` take GPR stores
 ///   instead, the latter the GPR store loop (`memzero_gpr_large`), as Apple
 ///   cores retire them faster than NEON pairs or `DC ZVA` there.
-/// - Bare metal and the embedder hooks backend: GPR only. Memory there may be
-///   device memory, where `DC ZVA` faults, and FP/SIMD may be disabled.
+/// - Other platforms (the default for an embedder or bare metal): GPR only.
+///   Memory there may be device memory, where `DC ZVA` faults, and FP/SIMD
+///   may be disabled.
 ///
 /// `DC ZVA` runs where `DCZID_EL0` permits it with 64-byte blocks (probed once,
 /// cached in `ZVA64_STATE`); otherwise the GPR store loop. Below 1.5 KiB (on

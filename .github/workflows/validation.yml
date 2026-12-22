@@ -23,6 +23,9 @@ jobs:
         run: |
           cargo test --quiet --release --lib --tests --features std,guarded
           cargo test --quiet --release --lib --tests --features std,secure
+          cargo test --quiet -p rimalloc-core --release --lib --tests --features guarded
+          cargo test --quiet -p rimalloc-core --release --lib --tests --features secure
+          cargo test --quiet -p rimalloc-core --release --lib --tests --features secure,guarded
       - name: Documentation and doctests
         run: scripts/check-docs.sh
       - name: Install cargo-hack
@@ -94,7 +97,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
       - name: Core tests
-        run: cargo test --quiet --features std
+        run: |
+          cargo test --quiet --features std
+          cargo test --quiet -p rimalloc-core --lib --tests
       - name: Symbol hygiene
         run: scripts/check-symbols.py
       # The loader's rules for a library's thread-local storage differ by
@@ -129,7 +134,9 @@ jobs:
           cargo test --no-default-features
           cargo test --workspace --all-targets --all-features
       - name: Optimized allocator tests
-        run: cargo test --release --features std --lib --tests
+        run: |
+          cargo test --release --features std --lib --tests
+          cargo test --release -p rimalloc-core --lib --tests
       - name: Optimized tests with the promoted malloc zone
         run: cargo test --release --features std,interpose --lib --tests
       - name: A no_std binary links the crate on macOS
@@ -205,6 +212,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.92.0
       - name: Windows allocator tests
         run: cargo test --quiet --features std
+      - name: Windows rimalloc-core tests
+        run: cargo test --quiet -p rimalloc-core --lib --tests
 
   safety-stress:
     name: Safety and stress tests

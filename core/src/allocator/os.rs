@@ -232,7 +232,20 @@ static OS_MEM_CONFIG: OnceCell<MemConfig> = OnceCell::new(MemConfig::DEFAULT);
 /// (e.g. 16 KiB on Apple Silicon) without racing `os::init`.
 #[inline]
 fn mem_config<P: Pal>() -> &'static MemConfig {
-    OS_MEM_CONFIG.get::<P>(P::Memory::mem_config)
+    OS_MEM_CONFIG.get::<P>(valid_mem_config::<P>)
+}
+
+/// The platform's configuration. Everything downstream trusts this geometry (a
+/// zero page size is a division by zero or worse), so an invalid one stops here.
+fn valid_mem_config<P: Pal>() -> MemConfig {
+    let cfg = P::Memory::mem_config();
+    if let Err(rule) = cfg.validate() {
+        P::Services::write_stderr(b"rimalloc: invalid Memory::mem_config: ");
+        P::Services::write_stderr(rule.as_bytes());
+        P::Services::write_stderr(b"\n");
+        P::Services::abort();
+    }
+    cfg
 }
 
 #[inline]
@@ -493,10 +506,11 @@ unsafe fn decommit_range<P: Pal>(
                 Ok(outcome)
             }
             Err(err) => {
+                // A platform may refuse (`Memory::decommit` returns a status):
+                // the range then stays committed and charged.
                 warning_message::<P>(format_args!(
                     "cannot decommit OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
                 ));
-                alloc_debug_assert!(false);
                 Err(err)
             }
         }
@@ -710,7 +724,12 @@ unsafe fn free_raw_range<P: Pal>(
     // registry, and accounting live for this ordered release/update epoch.
     unsafe {
         alloc_debug_assert!(size.get().is_multiple_of(page_size::<P>()));
-        if let Err(err) = P::Memory::free(addr, size.get()) {
+        // Without a page allocator every range was carved from a donated
+        // region, which is the allocator's for good: `Memory::free` takes only
+        // what `Memory::alloc` returned.
+        if P::Memory::OS_ALLOC_AVAILABLE
+            && let Err(err) = P::Memory::free(addr, size.get())
+        {
             warning_message::<P>(format_args!(
                 "unable to free OS memory (error: {err}, size: 0x{:x} bytes, address: {addr:p})\n",
                 size.get(),
@@ -1197,20 +1216,20 @@ pub unsafe fn alloc_aligned_at_offset<P: Pal>(
     {
         let dstart = range.start();
         let dsize = range.size().get();
-        if cfg.can_decommit() {
+        // Returning the unused prefix is an optimization: a platform that
+        // cannot decommit, or refuses to here, keeps it committed and the
+        // allocation stands.
+        if cfg.can_decommit()
             // SAFETY: OS memory callers preserve memid, page-size, and alignment contracts.
-            if let Err(err) = unsafe { P::Memory::decommit(dstart, dsize) } {
-                warning_message::<P>(format_args!(
-                    "unable to decommit OS memory (error: {err}, address: {dstart:p}, size: 0x{dsize:x} bytes)\n",
-                ));
-                // Roll back the entire backing so `stats.committed` never drifts.
-                unsafe { free::<P>(start, oversize, alloc.memid) };
-                return None;
-            }
+            && let Err(err) = unsafe { P::Memory::decommit(dstart, dsize) }
+        {
+            warning_message::<P>(format_args!(
+                "unable to decommit OS memory (error: {err}, address: {dstart:p}, size: 0x{dsize:x} bytes)\n",
+            ));
         }
-        // Deduct the leading `extra` prefix from `stats.committed` so
-        // `OsFreeBackingRange` (`UsableSubrange`) balances to exact zero when
-        // `p..p + size` is later freed.
+        // Deduct the leading `extra` prefix from `stats.committed` either way,
+        // so `OsFreeBackingRange` (`UsableSubrange`), which charges only
+        // `p..p + size`, balances to exact zero when that is later freed.
         subproc_stats().committed.decrease(dsize);
     }
     Some(OsAllocation {

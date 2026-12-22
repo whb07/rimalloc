@@ -301,36 +301,56 @@ pub(crate) unsafe fn set_block_next_with_keys(
     }
 }
 
+/// The block after `block` on its list, or `Err` with the decoded value when
+/// free lists are encoded and it does not lead into `page`'s block area: the
+/// link word was overwritten. Reports nothing, so it is the form for callers
+/// that must not reach diagnostic output.
+///
 /// # Safety
 /// `page` must be aligned live initialized page metadata with stable geometry,
 /// block size, and encoding keys. `block` must be an aligned initialized link
 /// node belonging to that page.
 #[inline]
-pub(crate) unsafe fn block_next<P: Pal>(page: PagePtr, block: BlockPtr) -> *mut Block {
+pub(crate) unsafe fn block_next_checked(
+    page: PagePtr,
+    block: BlockPtr,
+) -> Result<*mut Block, *mut Block> {
     let keys = unsafe { page.as_live().keys() };
-    let mut next = unsafe { block_next_with_keys(page, block, keys) };
-    if !ENCODE_FREELIST {
-        return next;
-    }
-    if !next.is_null()
+    let next = unsafe { block_next_with_keys(page, block, keys) };
+    if ENCODE_FREELIST
+        && !next.is_null()
         && !unsafe {
             page.as_live()
                 .area()
                 .is_some_and(|area| area.contains(next))
         }
     {
-        let block_size = unsafe { page.block_size_raw() };
-        error_message::<P>(
-            DiagnosticError::Corruption,
-            format_args!(
-                "corrupted free list entry of size {block_size}b at {:p}: value 0x{:x}\n",
-                block.as_ptr(),
-                next.addr()
-            ),
-        );
-        next = ptr::null_mut();
+        return Err(next);
     }
-    next
+    Ok(next)
+}
+
+/// [`block_next_checked`] that reports a corrupt link and ends the list there.
+///
+/// # Safety
+/// As for [`block_next_checked`].
+#[inline]
+pub(crate) unsafe fn block_next<P: Pal>(page: PagePtr, block: BlockPtr) -> *mut Block {
+    match unsafe { block_next_checked(page, block) } {
+        Ok(next) => next,
+        Err(bad) => {
+            let block_size = unsafe { page.block_size_raw() };
+            error_message::<P>(
+                DiagnosticError::Corruption,
+                format_args!(
+                    "corrupted free list entry of size {block_size}b at {:p}: value 0x{:x}\n",
+                    block.as_ptr(),
+                    bad.addr()
+                ),
+            );
+            ptr::null_mut()
+        }
+    }
 }
 
 /// The available free list of a page. This is `page.free`: the LIFO stack of

@@ -475,7 +475,7 @@ theorem others_kept {s s' : State} {a : Act} {t p : Nat} (h : step c s a = some 
       (try split) <;>
       simp [State.place, State.leave, State.move, upd_ne _ _ hp]
 
-/-- The page proofs of `src/allocator/page/states.rs` and `queues.rs`, as
+/-- The page proofs of `core/src/allocator/page/states.rs` and `queues.rs`, as
 facts about one page. -/
 inductive Proof
   | active

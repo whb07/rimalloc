@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and boot the bare-metal AArch64 kernel test (`tests/bare_metal_kernel`)
-# on QEMU's `virt` machine with a 4 MiB RAM heap and real DAIF IRQ masking.
+# on QEMU's `virt` machine with a 4 MiB RAM heap.
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd_repo_root

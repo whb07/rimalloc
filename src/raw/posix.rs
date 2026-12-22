@@ -152,7 +152,13 @@ mod tests {
         assert!(unsafe { usable_size::<P>(p1) } >= psize);
         unsafe { free::<P>(p1) };
 
-        let overflow = unsafe { pvalloc(usize::MAX) };
-        assert!(overflow.is_null());
+        // Rounding `usize::MAX` up to a page overflows: null with `ENOMEM`,
+        // and the largest size that still rounds is refused the same way by
+        // the allocation itself.
+        for size in [usize::MAX, usize::MAX - psize + 1, usize::MAX - psize] {
+            crate::pal::set_errno(0);
+            assert!(unsafe { pvalloc(size) }.is_null(), "size {size:#x}");
+            assert_eq!(crate::pal::get_errno(), ENOMEM, "size {size:#x}");
+        }
     }
 }

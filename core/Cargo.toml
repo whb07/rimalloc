@@ -6,7 +6,7 @@ rust-version = "1.92"
 description = "Zero-dependency no_std allocator core for rimalloc"
 license = "MIT"
 repository = "https://github.com/whb07/rimalloc"
-readme = "../README.md"
+readme = "README.md"
 keywords = ["allocator", "mimalloc", "no-std"]
 categories = ["memory-management", "no-std"]
 

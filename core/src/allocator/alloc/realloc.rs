@@ -144,7 +144,7 @@ pub unsafe fn finish_realloc_move<P: Pal>(
         // terminal free with no later old-page access.
         unsafe {
             tracking::mem_defined(p, copysize);
-            memcpy_fast(block.as_ptr(), p, copysize);
+            memcpy_fast::<P>(block.as_ptr(), p, copysize);
             free::<P>(p.cast());
         }
         old.usable().get()
@@ -291,7 +291,10 @@ pub unsafe fn recalloc<P: Pal>(p: *mut c_void, count: usize, size: usize) -> *mu
 ///
 /// # Safety
 /// `p` must be null or a live allocation returned by this allocator.
-#[inline]
+// `always`: LLVM scores this body above its inlining limit. As a shared call,
+// it takes `zeroed` and `shrink` at run time and returns the outcome through
+// memory, which cost in-place `realloc` 18-34% on Linux.
+#[inline(always)]
 pub unsafe fn realloc_with_usable<P: Pal>(
     p: *mut c_void,
     newsize: usize,

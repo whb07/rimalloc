@@ -215,10 +215,23 @@ pub(crate) fn guarded_precise<P: Pal>() -> bool {
     }
 }
 
+/// Whether this platform can guard a block at all. A guarded block
+/// needs its trailing page protected. Without a page allocator all memory is
+/// donated, which is never protected (it is pinned), so there is nothing to
+/// sample: a sampled block would only cost its padding and a warning.
+#[cfg(feature = "guarded")]
+#[inline]
+pub(crate) const fn guarded_sampling_possible<P: Pal>() -> bool {
+    P::Memory::OS_ALLOC_AVAILABLE
+}
+
 /// One in how many eligible allocations is guarded; `0` disables sampling.
 #[cfg(feature = "guarded")]
 #[inline]
 pub(crate) fn guarded_sample_rate<P: Pal>() -> usize {
+    if !guarded_sampling_possible::<P>() {
+        return 0;
+    }
     OptionId::GuardedSampleRate.get_clamp::<P>(0, i64::MAX) as usize
 }
 

@@ -266,6 +266,61 @@ impl MemConfig {
         self.set_flag(Self::FLAG_THP, has_transparent_huge_pages)
     }
 
+    /// Checks the geometry the allocator relies on, returning the rule that
+    /// fails:
+    ///
+    /// - `page_size` is a power of two from 4 KiB to 64 KiB (the arena slice
+    ///   size, the unit in which commit state is tracked);
+    /// - `alloc_granularity` is a power of two, at least `page_size`;
+    /// - `large_page_size` is zero or a power of two, at least `page_size`;
+    /// - `virtual_address_bits` is from 16 to the architecture's maximum (47 on
+    ///   x86-64, otherwise 48);
+    /// - `address_base` is a multiple of 64 KiB and `address_span` is not zero;
+    /// - `min_arena_size` is a multiple of 64 KiB, at least 128 KiB, and above
+    ///   32 MiB a multiple of 32 MiB.
+    ///
+    /// The allocator checks the value [`Memory::mem_config`] returns once, when
+    /// it first reads it, and aborts with this message if it is invalid. A
+    /// platform with constant geometry can check at compile time:
+    /// `const _: () = assert!(CONFIG.validate().is_ok());`.
+    pub const fn validate(&self) -> Result<(), &'static str> {
+        use crate::allocator::config::{ARENA_MIN_SIZE, ARENA_SLICE_SIZE, MAX_VA_BITS};
+
+        if !self.page_size.is_power_of_two()
+            || self.page_size < 4096
+            || self.page_size > ARENA_SLICE_SIZE
+        {
+            return Err("page_size must be a power of two from 4 KiB to 64 KiB");
+        }
+        if !self.alloc_granularity.is_power_of_two() || self.alloc_granularity < self.page_size {
+            return Err("alloc_granularity must be a power of two, at least page_size");
+        }
+        if self.large_page_size != 0
+            && (!self.large_page_size.is_power_of_two() || self.large_page_size < self.page_size)
+        {
+            return Err("large_page_size must be zero or a power of two, at least page_size");
+        }
+        if self.virtual_address_bits < 16 || self.virtual_address_bits > MAX_VA_BITS {
+            return Err("virtual_address_bits must be from 16 to the architecture's maximum");
+        }
+        if !self.address_base.is_multiple_of(ARENA_SLICE_SIZE) {
+            return Err("address_base must be a multiple of 64 KiB");
+        }
+        if self.address_span == 0 {
+            return Err("address_span must not be zero");
+        }
+        if self.min_arena_size < 2 * ARENA_SLICE_SIZE
+            || !self.min_arena_size.is_multiple_of(ARENA_SLICE_SIZE)
+            || (self.min_arena_size > ARENA_MIN_SIZE
+                && !self.min_arena_size.is_multiple_of(ARENA_MIN_SIZE))
+        {
+            return Err(
+                "min_arena_size must be a multiple of 64 KiB, at least 128 KiB, and above 32 MiB a multiple of 32 MiB",
+            );
+        }
+        Ok(())
+    }
+
     /// Returns the OS page size in bytes.
     #[inline(always)]
     pub const fn page_size(self) -> usize {
@@ -554,6 +609,11 @@ pub unsafe trait Tls: 'static {
     }
 
     /// Performs any one-time TLS slot setup during process initialization.
+    ///
+    /// The allocator calls [`Self::get`] and [`Self::thread_id`] before this
+    /// (the first allocation reads the thread's heap slot to find that
+    /// nothing is initialized), so both must already work: a slot that needs
+    /// setup reads as its initial value until then.
     fn process_init() {}
 
     /// Hosted-only: releases OS TLS keys at process exit.
@@ -570,6 +630,8 @@ pub unsafe trait Tls: 'static {
 /// # Safety
 ///
 /// Implementations must uphold [`Pal`] obligations 4, 5, 6, and 8:
+/// - `mem_config` returns the same value on every call, and that value passes
+///   [`MemConfig::validate`].
 /// - Every range from `alloc` (or donated via `add_region`) is exclusively the
 ///   allocator's until freed, aligned to at least `mem_config().page_size()`,
 ///   and reports `is_zero` truthfully.
@@ -628,6 +690,9 @@ pub unsafe trait Memory: 'static {
     /// Called only by the allocator core according to [`Pal`] obligations.
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError>;
 
+    /// Releases a range [`Self::alloc`] returned. Never called when
+    /// [`Self::OS_ALLOC_AVAILABLE`] is false: donated regions are not freed.
+    ///
     /// # Safety
     /// `addr..addr + size` must be a live range returned by [`Self::alloc`].
     unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError>;
@@ -882,4 +947,19 @@ pub unsafe trait Pal: Sized + 'static {
     /// cacheable `aarch64` RAM). `false` selects general-register / portable
     /// zeroing on every architecture.
     const SIMD_ZERO: bool = false;
+
+    /// Copies `n` bytes from `src` to `dst`, for a reallocation that moves.
+    ///
+    /// The default is the compiler's `memcpy`. A platform overrides it to use
+    /// its own copy routine; the override must not allocate from this
+    /// allocator or unwind.
+    ///
+    /// # Safety
+    /// `src` must point to `n` initialized readable bytes and `dst` to `n`
+    /// writable bytes; the regions must be disjoint. No alignment is required.
+    #[inline(always)]
+    unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+    }
 }

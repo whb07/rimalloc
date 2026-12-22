@@ -4,7 +4,7 @@ import Rimalloc.CommitExplore
 /-!
 # Replaying rimalloc's commit and purge steps through the commit model
 
-The `c…` events of a trace (`src/allocator/model_trace.rs`) record what the
+The `c…` events of a trace (`core/src/allocator/model_trace.rs`) record what the
 arena code does to commit state. This replays them through
 `Rimalloc.Model.Commit.step`, one model instance per arena, and rejects the
 run if a step's guard refuses it or if what Rust reports differs from what the

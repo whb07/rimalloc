@@ -27,6 +27,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "faststrings"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1d72fbeb7e50f784b6fb54b523d66a31f9160121e1075e02a77817bafaed4fa"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -77,6 +83,14 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rimalloc"
+version = "0.1.0"
+dependencies = [
+ "faststrings",
+ "rimalloc-core",
+]
+
+[[package]]
+name = "rimalloc-core"
 version = "0.1.0"
 
 [[package]]

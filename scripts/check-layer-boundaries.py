@@ -115,6 +115,14 @@ def backend_modules_used(text: str) -> set[str]:
     return modules
 
 
+def uses_core_raw_bridge(text: str) -> bool:
+    """True when `text` names `rimalloc_core::__raw`, the core's unstable internal bridge.
+
+    The hosted safe facade wraps the core's public API only.
+    """
+    return re.search(r"\b__raw\b", strip_strings_and_comments(text)) is not None
+
+
 # Where target predicates may appear.
 PLATFORM_LAYER = ("src/pal/", "core/src/pal/")
 # Tier C: C ABI symbol aliases and fast-override assembly. `src/lib.rs` and
@@ -313,26 +321,50 @@ BARE_OPTION_SETTER = re.compile(
 )
 OPTIONS_MODULE = "core/src/allocator/options"
 
-# Core allocator / internal production code must remain generic over `P: Pal`
-# and never bind a concrete platform (`HostPal`, `ActivePal`, `backend::`).
-CORE_PAL_CONCRETE = re.compile(r"\b(?:HostPal|ActivePal)\b|\bbackend::")
+# Core allocator / internal production code reaches the platform only through
+# its `P: Pal` parameter: it never names the test platform or a shipped part.
+# (The hosted platform is in another crate, so the compiler rules that out.)
+CORE_PAL_CONCRETE = re.compile(
+    r"\bTestPal\b|\btest_pal::|\bparts::"
+    r"|\b(?:FixedRegion|SpinLock|WaitLock|ContextTls|ManualExit|SingleThreaded)\b"
+)
+CORE_PAL_GENERIC_ROOTS = ("core/src/allocator/", "core/src/internal/")
+
+
+def core_pal_concrete_names(prod_text: str) -> list[str]:
+    return sorted(set(CORE_PAL_CONCRETE.findall(strip_strings_and_comments(prod_text))))
 
 
 def check_core_pal_genericity(src_files: list[tuple[str, str]]) -> None:
+    sample = production_source(
+        "use crate::pal::parts::SpinLock;\n"
+        "fn bad() { let _ = crate::test_pal::TestPal::page_size(); write_parts::<P>(); }\n"
+        "/// Used with [`FixedRegion`](crate::parts::FixedRegion).\n"
+        "fn generic<P: Pal>() {}\n"
+        "#[cfg(test)]\nmod tests {\n    type P = crate::test_pal::TestPal;\n"
+        "    use crate::parts::ManualExit;\n}\n"
+    )
+    require(
+        core_pal_concrete_names(sample) == ["SpinLock", "TestPal", "parts::", "test_pal::"],
+        "core Pal-genericity detector regressed on synthetic violations",
+    )
     offenders = []
+    scanned = 0
     for rel, prod_text in src_files:
-        if not rel.startswith(("core/src/allocator/", "core/src/internal/")):
+        if not rel.startswith(CORE_PAL_GENERIC_ROOTS):
             continue
-        code = strip_strings_and_comments(prod_text)
-        hits = sorted(set(CORE_PAL_CONCRETE.findall(code)))
+        scanned += 1
+        hits = core_pal_concrete_names(prod_text)
         if hits:
             offenders.append(f"{rel}: {', '.join(hits)}")
+    require(scanned > 0, f"no production files found under {', '.join(CORE_PAL_GENERIC_ROOTS)}")
     require(
         not offenders,
-        "core production code must stay generic over `P: Pal` (no HostPal/ActivePal/backend::):\n  "
+        "core production code must reach the platform only through `P: Pal` "
+        "(no TestPal/test_pal::/parts:: or shipped part types):\n  "
         + "\n  ".join(offenders),
     )
-    print("ok: core production code is fully generic over `P: Pal`")
+    print(f"ok: {scanned} core production file(s) name no concrete platform or shipped part")
 
 
 def bare_option_setters_in_tests(rel: str, text: str) -> int:
@@ -376,13 +408,17 @@ def main() -> int:
     capi_files = production_files(("capi/src",))
 
     offenders = []
+    facade_files = 0
     for rel, text in src_files:
         if pathlib.Path(rel).parent != pathlib.Path("src/safe") and rel != "core/src/api.rs":
             continue
+        facade_files += 1
         actual = backend_modules_used(text)
         forbidden = actual - ALLOWED_SAFE_BACKENDS
         if forbidden:
             offenders.append(f"{rel}: forbidden={sorted(forbidden)}")
+        if rel != "core/src/api.rs" and uses_core_raw_bridge(text):
+            offenders.append(f"{rel}: forbidden=['rimalloc_core::__raw']")
 
     synthetic = (
         "fn bad() { let _ = crate::internal::DEBUG_MODE; "
@@ -394,6 +430,15 @@ def main() -> int:
         == {"internal", "allocator::options", "allocator::unknown_owner"},
         "layer-boundary regression failed to detect synthetic root and owning imports",
     )
+    require(
+        uses_core_raw_bridge("use rimalloc_core::__raw::free::usable_size;")
+        and uses_core_raw_bridge("use rimalloc_core::{Allocator, __raw as bridge};")
+        and not uses_core_raw_bridge(
+            "// not rimalloc_core::__raw\nuse rimalloc_core::{Allocator, Heap};"
+        ),
+        "layer-boundary regression failed to detect a synthetic `rimalloc_core::__raw` use",
+    )
+    require(facade_files >= 2, "safe facade check did not find src/safe/*.rs and core/src/api.rs")
     require(
         not offenders,
         "safe facade imports unsupported backend modules: " + "; ".join(offenders),

@@ -22,12 +22,40 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rimalloc_core::parts::{
     ContextTls, FixedRegion, ManualExit, SingleThreaded, SpinLock, ThreadContext,
     ThreadContextSource,
 };
-use rimalloc_core::{Allocator, Pal, Services, Stats};
+use rimalloc_core::{Allocator, LockWord, Pal, RawLock, Services, Stats};
+
+static LOCK_ENTERS: AtomicUsize = AtomicUsize::new(0);
+static LOCK_EXITS: AtomicUsize = AtomicUsize::new(0);
+
+/// The shipped spin lock, counting acquisitions and releases so the test can
+/// check that they balance and that the atomic entry points take none.
+struct CountingLock;
+
+// SAFETY: forwards to `SpinLock`; the counters are plain atomics.
+unsafe impl RawLock for CountingLock {
+    fn lock(word: &LockWord) {
+        SpinLock::<ManualExit>::lock(word);
+        LOCK_ENTERS.fetch_add(1, Ordering::Relaxed);
+    }
+    fn try_lock(word: &LockWord) -> bool {
+        let locked = SpinLock::<ManualExit>::try_lock(word);
+        if locked {
+            LOCK_ENTERS.fetch_add(1, Ordering::Relaxed);
+        }
+        locked
+    }
+    unsafe fn unlock(word: &LockWord) {
+        LOCK_EXITS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: forwarded from the caller, which holds `word`.
+        unsafe { SpinLock::<ManualExit>::unlock(word) }
+    }
+}
 
 struct VirtCtx;
 
@@ -62,7 +90,7 @@ struct VirtPal;
 unsafe impl Pal for VirtPal {
     type Tls = ContextTls<VirtCtx>;
     type Memory = FixedRegion<0x4000_0000, 25, { 2 << 20 }>;
-    type Lock = SpinLock<ManualExit>;
+    type Lock = CountingLock;
     type Threads = ManualExit;
     type Services = VirtServices;
 }
@@ -218,9 +246,7 @@ extern "C" fn kmain() -> ! {
     let heap_len = core::ptr::addr_of!(__heap_end) as usize - heap_start as usize;
     assert_eq!(heap_len, 4 << 20);
     unsafe { heap_start.write_bytes(0xA5, heap_len) };
-    let donated = unsafe {
-        GLOBAL.add_region(NonNull::new_unchecked(heap_start), heap_len, false)
-    };
+    let donated = unsafe { GLOBAL.add_region(NonNull::new_unchecked(heap_start), heap_len, false) };
     assert!(donated, "failed to donate 4 MiB kernel heap");
 
     // 1. Box, Vec, String, and BTreeMap via #[global_allocator].
@@ -260,16 +286,26 @@ extern "C" fn kmain() -> ! {
     }
     let large_layout = Layout::from_size_align(256 * 1024, 16).unwrap();
     let large_ptr = unsafe { GLOBAL.alloc_zeroed(large_layout) };
-    assert!(!large_ptr.is_null(), "256 KiB alloc in 4 MiB bare-metal heap failed");
-    assert!(unsafe { core::slice::from_raw_parts(large_ptr, 256 * 1024) }
-        .iter()
-        .all(|&b| b == 0));
+    assert!(
+        !large_ptr.is_null(),
+        "256 KiB alloc in 4 MiB bare-metal heap failed"
+    );
+    assert!(
+        unsafe { core::slice::from_raw_parts(large_ptr, 256 * 1024) }
+            .iter()
+            .all(|&b| b == 0)
+    );
     unsafe { GLOBAL.dealloc(large_ptr, large_layout) };
 
     // 3. Lock-free `try_alloc_atomic` / `try_alloc_zeroed_atomic` / `try_free_atomic`.
     let small = Layout::from_size_align(64, 16).unwrap();
     let anchor = unsafe { GLOBAL.alloc(small) };
     assert!(!anchor.is_null());
+    let enters_before = LOCK_ENTERS.load(Ordering::Relaxed);
+    assert!(
+        enters_before > 0,
+        "the allocator took no lock: the counter is dead"
+    );
 
     let atomic_p = unsafe { GLOBAL.try_alloc_atomic(small) }.expect("try_alloc_atomic hit");
     assert_eq!(atomic_p.as_ptr() as usize % 16, 0);
@@ -281,6 +317,11 @@ extern "C" fn kmain() -> ! {
     assert!(unsafe { GLOBAL.try_free_atomic(atomic_z) });
     // Final live block on the page fails closed so retirement stays off the atomic path.
     assert!(!unsafe { GLOBAL.try_free_atomic(NonNull::new_unchecked(anchor)) });
+    assert_eq!(
+        LOCK_ENTERS.load(Ordering::Relaxed),
+        enters_before,
+        "the atomic entry points must take zero locks"
+    );
     unsafe { GLOBAL.dealloc(anchor, small) };
 
     // 4. `Stats::capture::<VirtPal>()` reports the donated arena and active thread.
@@ -290,6 +331,12 @@ extern "C" fn kmain() -> ! {
     assert!(snap.arena_count >= 1);
     assert!(snap.pages_active >= 1);
     assert!(snap.active_threads >= 1);
+
+    // Every lock taken was released.
+    assert_eq!(
+        LOCK_ENTERS.load(Ordering::Relaxed),
+        LOCK_EXITS.load(Ordering::Relaxed)
+    );
 
     uart_writeln("OK: rimalloc bare-metal aarch64 kernel test passed");
     semihosting_exit(0)

@@ -14,7 +14,6 @@ use super::contract::{
     CommitMode, LargePageRequest, LockWord, Memory, OsAllocRequest, PageAccess, RawLock,
     ThreadSlot, Tls,
 };
-use crate::allocator::arena::ARENA_SLICE_SIZE;
 use crate::allocator::config::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
 
 /// Failure reported by a PAL conformance check.
@@ -209,8 +208,7 @@ pub fn check_lock<L: RawLock>() -> Result<(), ConformanceError> {
 /// Validates [`Memory`] geometry and allocation/commit/decommit/protect
 /// obligations.
 ///
-/// - Always checks [`Memory::mem_config`] invariants (non-zero powers of two,
-///   sane address width, `min_arena_size` multiple of 64 KiB).
+/// - Always checks [`Memory::mem_config`] against [`MemConfig::validate`](crate::MemConfig::validate).
 /// - When [`Memory::OS_ALLOC_AVAILABLE`] is `false`, verifies `alloc` fails
 ///   rather than returning an allocation.
 /// - When [`Memory::OS_ALLOC_AVAILABLE`] is `true`, exercises `alloc`,
@@ -220,47 +218,9 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
     let cfg = M::mem_config();
     let page = cfg.page_size();
     let gran = cfg.alloc_granularity();
-    require(
-        page > 0 && page.is_power_of_two(),
-        "check_memory",
-        "page_size must be a non-zero power of two",
-    )?;
-    require(
-        gran >= page && gran.is_power_of_two(),
-        "check_memory",
-        "alloc_granularity must be a power of two >= page_size",
-    )?;
-    require(
-        (1..=crate::allocator::config::MAX_VA_BITS).contains(&cfg.virtual_address_bits()),
-        "check_memory",
-        "virtual_address_bits must be in 1..=MAX_VA_BITS",
-    )?;
-    require(
-        cfg.address_span() > 0,
-        "check_memory",
-        "address_span must be non-zero",
-    )?;
-    require(
-        !M::ADDRESS_BASE || cfg.address_base().is_multiple_of(ARENA_SLICE_SIZE),
-        "check_memory",
-        "address_base must be a multiple of 64 KiB when ADDRESS_BASE is true",
-    )?;
-    require(
-        cfg.min_arena_size() >= 2 * ARENA_SLICE_SIZE
-            && cfg.min_arena_size().is_multiple_of(ARENA_SLICE_SIZE)
-            && (cfg.min_arena_size() <= crate::allocator::config::ARENA_MIN_SIZE
-                || cfg
-                    .min_arena_size()
-                    .is_multiple_of(crate::allocator::config::ARENA_MIN_SIZE)),
-        "check_memory",
-        "min_arena_size must be a 64 KiB multiple >= 128 KiB (and a 32 MiB multiple when > 32 MiB)",
-    )?;
-    require(
-        cfg.large_page_size() == 0
-            || (cfg.large_page_size().is_power_of_two() && cfg.large_page_size() >= page),
-        "check_memory",
-        "large_page_size must be 0 or a power of two >= page_size",
-    )?;
+    if let Err(rule) = cfg.validate() {
+        return Err(ConformanceError::new("check_memory", rule));
+    }
 
     let size = NonZeroUsize::new(gran).ok_or_else(|| {
         ConformanceError::new("check_memory", "alloc_granularity was unexpectedly zero")

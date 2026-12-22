@@ -517,11 +517,256 @@ fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
     options.set(crate::allocator::options::OptionId::AllowThp, 0);
     assert_eq!(minimal_purge_size::<P>(), cfg.page_size());
 
+    // The test platform reports huge pages of a known size, so the THP-sized
+    // purge is checked on every host.
+    assert!(cfg.has_transparent_huge_pages());
+    assert_eq!(cfg.large_page_size(), crate::test_pal::LARGE_PAGE_SIZE);
+    options.set(crate::allocator::options::OptionId::AllowThp, 1);
+    assert_eq!(minimal_purge_size::<P>(), cfg.page_size());
     options.set(crate::allocator::options::OptionId::AllowThp, 2);
-    if cfg.has_transparent_huge_pages() && cfg.large_page_size() != 0 {
-        assert_eq!(minimal_purge_size::<P>(), cfg.large_page_size());
-    } else {
-        assert_eq!(minimal_purge_size::<P>(), cfg.page_size());
+    assert_eq!(minimal_purge_size::<P>(), cfg.large_page_size());
+}
+
+/// A platform whose `mem_config` breaks a geometry rule stops at the
+/// allocator's first read of it, with the rule named, in every build profile:
+/// nothing downstream is reached with a zero page size.
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn invalid_mem_config_aborts_at_first_use_naming_the_rule() {
+    use crate::pal::contract::{
+        CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, PageAccess,
+    };
+    use crate::pal::{Memory, OsError};
+    use core::ptr::NonNull;
+    use std::os::unix::process::ExitStatusExt;
+
+    type Inner = <P as Pal>::Memory;
+    struct ZeroPageMemory;
+    // SAFETY: forwards every operation to the test platform's memory part;
+    // only the reported geometry is wrong, which is what is under test.
+    unsafe impl Memory for ZeroPageMemory {
+        const OS_ALLOC_AVAILABLE: bool = Inner::OS_ALLOC_AVAILABLE;
+        const HAS_VIRTUAL_RESERVE: bool = Inner::HAS_VIRTUAL_RESERVE;
+        const SUPPORTS_ALIGNED_HINT: bool = Inner::SUPPORTS_ALIGNED_HINT;
+        const FOREIGN_POINTERS: bool = Inner::FOREIGN_POINTERS;
+        const ADDRESS_BASE: bool = Inner::ADDRESS_BASE;
+
+        fn mem_config() -> MemConfig {
+            MemConfig::new(0, 4096, crate::allocator::config::MAX_VA_BITS)
+        }
+        unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+            unsafe { Inner::alloc(req) }
+        }
+        unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
+            unsafe { Inner::free(addr, size) }
+        }
+        unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
+            unsafe { Inner::commit(start, size) }
+        }
+        unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
+            unsafe { Inner::decommit(start, size) }
+        }
+        unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsError> {
+            unsafe { Inner::reset(start, size) }
+        }
+        unsafe fn protect(
+            start: NonNull<u8>,
+            size: usize,
+            access: PageAccess,
+        ) -> Result<(), OsError> {
+            unsafe { Inner::protect(start, size, access) }
+        }
+    }
+    struct ZeroPagePal;
+    // SAFETY: the test platform with one part replaced; used alone in a child
+    // process, which it is expected to abort.
+    unsafe impl Pal for ZeroPagePal {
+        type Tls = <P as Pal>::Tls;
+        type Memory = ZeroPageMemory;
+        type Lock = <P as Pal>::Lock;
+        type Threads = <P as Pal>::Threads;
+        type Services = <P as Pal>::Services;
+    }
+
+    const CHILD_ENV: &str = "RIMALLOC_TEST_INVALID_MEM_CONFIG_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        crate::Allocator::<ZeroPagePal>::new().init();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .env(CHILD_ENV, "1")
+        .args([
+            "--exact",
+            "allocator::os::tests::invalid_mem_config_aborts_at_first_use_naming_the_rule",
+        ])
+        .output()
+        .expect("spawn child");
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGABRT),
+        "an invalid mem_config must abort, got {}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid Memory::mem_config: page_size must be"),
+        "the abort did not name the rule: {stderr}"
+    );
+}
+
+/// A platform's `decommit` may refuse. The range then stays committed and
+/// charged, an aligned-offset allocation whose unused prefix could not be
+/// returned still stands with balanced accounting, and no build aborts.
+/// Without a page allocator, `Memory::free` is never called: every range was
+/// carved from a donated region.
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn platform_decommit_refusal_and_donated_memory_are_tolerated() {
+    use crate::pal::contract::{
+        CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, PageAccess,
+    };
+    use crate::pal::{Memory, OsError};
+    use core::marker::PhantomData;
+    use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static DECOMMITS: AtomicUsize = AtomicUsize::new(0);
+    static FREES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Leaks what it allocates (the child process exits), refuses every
+    /// decommit, and counts the calls.
+    struct RefusingMemory<const OS_ALLOC: bool>;
+    // SAFETY: allocations are fresh, aligned, exclusively owned and zeroed;
+    // nothing is ever released or protected.
+    unsafe impl<const OS_ALLOC: bool> Memory for RefusingMemory<OS_ALLOC> {
+        const OS_ALLOC_AVAILABLE: bool = OS_ALLOC;
+        const HAS_VIRTUAL_RESERVE: bool = false;
+        const SUPPORTS_ALIGNED_HINT: bool = false;
+        const FOREIGN_POINTERS: bool = false;
+        const ADDRESS_BASE: bool = false;
+        const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 64 * 1024 * 1024;
+
+        fn mem_config() -> MemConfig {
+            MemConfig::new(4096, 4096, crate::allocator::config::MAX_VA_BITS)
+                .with_can_decommit(true)
+                .with_partial_free(true)
+        }
+        unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+            let layout = std::alloc::Layout::from_size_align(
+                req.size.get(),
+                req.try_alignment.get().max(4096),
+            )
+            .map_err(|_| OsError::ENOMEM)?;
+            // SAFETY: the size is nonzero.
+            let ptr =
+                NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or(OsError::ENOMEM)?;
+            Ok(OsAlloc {
+                ptr,
+                is_large: false,
+                is_zero: true,
+            })
+        }
+        unsafe fn free(_addr: NonNull<u8>, _size: usize) -> Result<(), OsError> {
+            FREES.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        unsafe fn commit(_start: NonNull<u8>, _size: usize) -> Result<CommitOutcome, OsError> {
+            Ok(CommitOutcome { is_zero: false })
+        }
+        unsafe fn decommit(_start: NonNull<u8>, _size: usize) -> Result<DecommitOutcome, OsError> {
+            DECOMMITS.fetch_add(1, Ordering::Relaxed);
+            Err(OsError::ENOMEM)
+        }
+        unsafe fn reset(_start: NonNull<u8>, _size: usize) -> Result<(), OsError> {
+            Ok(())
+        }
+        unsafe fn protect(
+            _start: NonNull<u8>,
+            _size: usize,
+            _access: PageAccess,
+        ) -> Result<(), OsError> {
+            Err(OsError::ENOSYS)
+        }
+    }
+    struct RefusingPal<const OS_ALLOC: bool>(PhantomData<()>);
+    // SAFETY: the test platform with its memory part replaced; used alone in
+    // a child process.
+    unsafe impl<const OS_ALLOC: bool> Pal for RefusingPal<OS_ALLOC> {
+        type Tls = <P as Pal>::Tls;
+        type Memory = RefusingMemory<OS_ALLOC>;
+        type Lock = <P as Pal>::Lock;
+        type Threads = <P as Pal>::Threads;
+        type Services = <P as Pal>::Services;
+    }
+
+    const CHILD_ENV: &str = "RIMALLOC_TEST_REFUSING_MEMORY_CHILD";
+    match std::env::var(CHILD_ENV).as_deref() {
+        Ok("decommit") => {
+            type Q = RefusingPal<true>;
+            crate::Allocator::<Q>::new().init();
+            const SIZE: usize = 1 << 20;
+            const ALIGN: usize = 128 << 10;
+            const OFFSET: usize = 64 << 10;
+            // SAFETY: the platform is initialized; the block is freed once
+            // with the memid it was allocated with.
+            unsafe {
+                let committed = subproc_stats().committed.current();
+                let refused = DECOMMITS.load(Ordering::Relaxed);
+                let block =
+                    alloc_aligned_at_offset::<Q>(SIZE, ALIGN, OFFSET, true, false, NumaNode::Any)
+                        .expect("the allocation stands when its prefix cannot be decommitted");
+                assert!(
+                    DECOMMITS.load(Ordering::Relaxed) > refused,
+                    "the prefix decommit was not attempted, so nothing was tested"
+                );
+                assert!((block.as_ptr().addr() + OFFSET).is_multiple_of(ALIGN));
+                block.as_ptr().write_bytes(0x5a, SIZE);
+                // The refused range stays committed and charged.
+                let charged = subproc_stats().committed.current();
+                assert!(!decommit_effective::<Q>(block.as_ptr(), SIZE));
+                assert_eq!(subproc_stats().committed.current(), charged);
+                free::<Q>(block.as_ptr(), SIZE, block.memid);
+                assert_eq!(subproc_stats().committed.current(), committed);
+            }
+        }
+        Ok("donated") => {
+            type Q = RefusingPal<false>;
+            let stats = subproc_stats();
+            stats.reserved.increase(4096);
+            let page = std::alloc::Layout::from_size_align(4096, 4096).unwrap();
+            // SAFETY: a live page-sized, page-aligned range standing in for
+            // memory carved from a donated region.
+            unsafe {
+                let range = NonNull::new(std::alloc::alloc(page)).unwrap();
+                free_raw_range::<Q>(
+                    range,
+                    ReservedBytes::new(4096),
+                    CommittedBytes::new(0),
+                    None,
+                );
+            }
+            assert_eq!(FREES.load(Ordering::Relaxed), 0);
+        }
+        Ok(other) => panic!("unknown child mode {other}"),
+        Err(_) => {
+            for mode in ["decommit", "donated"] {
+                let output =
+                    std::process::Command::new(std::env::current_exe().expect("test binary"))
+                        .env(CHILD_ENV, mode)
+                        .args([
+                            "--exact",
+                            "allocator::os::tests::platform_decommit_refusal_and_donated_memory_are_tolerated",
+                        ])
+                        .output()
+                        .expect("spawn child");
+                assert!(
+                    output.status.success(),
+                    "{mode}: {}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
     }
 }
 

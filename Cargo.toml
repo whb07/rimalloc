@@ -153,6 +153,7 @@ lto = "fat"
 codegen-units = 1
 
 [dependencies]
+faststrings = "0.1.1"
 rimalloc-core = { path = "core", version = "=0.1.0", default-features = false }
 
 [dev-dependencies]

@@ -22,7 +22,7 @@ check_package_list() {
     exit 1
   fi
 
-  for required in Cargo.toml build.rs; do
+  for required in Cargo.toml Cargo.lock build.rs README.md LICENSE; do
     if ! grep -Fx "$required" "$package_list" >/dev/null; then
       echo "required package input is missing ($pkg): $required" >&2
       rm -f "$package_list"

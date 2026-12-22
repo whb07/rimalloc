@@ -3,11 +3,13 @@
 use core::ffi::c_void;
 use core::ptr;
 
-use crate::allocator::block::{Block, BlockTag, Padding, PaddingCanary, PaddingDelta, PaddingPtr};
+use crate::allocator::block::{
+    Block, BlockPtr, BlockTag, Padding, PaddingCanary, PaddingDelta, PaddingPtr, block_next_checked,
+};
 use crate::allocator::config::DEBUG_PADDING_BYTE;
 use crate::allocator::config::{
-    DEBUG_UNINIT_BYTE, LARGE_MAX_OBJ_SIZE, MAX_ALIGN_SIZE, PADDING_CHECK, PADDING_ENABLED,
-    PADDING_SIZE, SMALL_SIZE_MAX, STATS_ENABLED,
+    DEBUG_UNINIT_BYTE, ENCODE_FREELIST, LARGE_MAX_OBJ_SIZE, MAX_ALIGN_SIZE, PADDING_CHECK,
+    PADDING_ENABLED, PADDING_SIZE, SMALL_SIZE_MAX, STATS_ENABLED,
 };
 use crate::allocator::heap::HeapRef;
 use crate::allocator::init::{THEAP_EMPTY, current_thread_id, default_theap};
@@ -664,6 +666,15 @@ pub unsafe fn try_alloc_local_fast<P: Pal>(
     // exceed a power of two).
     let free = unsafe { available.page().free_raw() };
     if free.addr() & (align - 1) != 0 {
+        return None;
+    }
+    // A corrupt link in the head block would be reported by the pop below, and
+    // a report takes the output lock. Leave it to an ordinary allocation.
+    if ENCODE_FREELIST
+        // SAFETY: `available` witnesses a non-empty free list of a live local
+        // page, so its head is a readable link node of that page.
+        && unsafe { block_next_checked(available.page(), BlockPtr::new_unchecked(free)) }.is_err()
+    {
         return None;
     }
     // SAFETY: `0 < size <= effective <= SMALL_SIZE_MAX`, so adding padding is non-zero and cannot overflow.

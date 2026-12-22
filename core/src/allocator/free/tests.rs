@@ -545,3 +545,72 @@ fn cross_thread_reclaim_adopts_an_os_backed_page() {
         free::<P>(mine);
     }
 }
+
+/// With encoded free lists, a free block whose link word was overwritten makes
+/// `try_alloc_atomic` and `try_free_atomic` fail closed: they must not reach
+/// the corruption report, which takes the output lock, and must not act on a
+/// list they cannot read. Once the word is intact again both succeed.
+#[cfg(any(debug_assertions, feature = "secure"))]
+#[test]
+fn atomic_paths_fail_closed_on_a_corrupt_free_list_link() {
+    use crate::allocator::block::block_next_checked;
+
+    // Guarded sampling would turn a block into one the atomic free refuses for
+    // a different reason. The thread heap reads the rate when it initializes.
+    #[cfg_attr(not(feature = "guarded"), allow(unused_mut, unused_variables))]
+    let mut options = quiet_expected_errors();
+    #[cfg(feature = "guarded")]
+    options.set(crate::allocator::options::OptionId::GuardedSampleRate, 0);
+
+    let alloc = crate::Allocator::<P>::new();
+    let layout = core::alloc::Layout::from_size_align(48, 8).unwrap();
+    let block = || alloc.allocate(layout).unwrap().cast::<u8>();
+    let (a, b, c) = (block(), block(), block());
+
+    /// Overwrites the link word of the head of `page`'s available list and
+    /// returns what to restore.
+    unsafe fn corrupt_free_head(page: PagePtr) -> (*mut usize, usize) {
+        unsafe {
+            let head = page.free_raw();
+            assert!(!head.is_null(), "a fresh page has free blocks left");
+            let word = head.cast::<usize>();
+            let saved = word.read();
+            word.write(!saved);
+            assert!(
+                block_next_checked(page, BlockPtr::new_unchecked(head)).is_err(),
+                "the overwritten word still decodes into the page"
+            );
+            (word, saved)
+        }
+    }
+
+    // SAFETY: the blocks are live, so the page map holds their page, and this
+    // thread owns that page; every overwritten word is restored before the
+    // list is used again.
+    unsafe {
+        let page = page_map::lookup::<P, _>(a.as_ptr()).expect("the block's page");
+        assert_eq!(page_map::lookup::<P, _>(c.as_ptr()), Some(page));
+
+        let (word, saved) = corrupt_free_head(page);
+        assert!(alloc.try_alloc_atomic(layout).is_none());
+        word.write(saved);
+        let d = alloc
+            .try_alloc_atomic(layout)
+            .expect("the intact list serves the request");
+
+        // `c` goes onto a free list, so its first word is a valid link of this
+        // page. A live block that happens to hold that value is checked
+        // against the lists, one of which is corrupt.
+        alloc.deallocate(c, layout);
+        b.as_ptr()
+            .cast::<usize>()
+            .write(c.as_ptr().cast::<usize>().read());
+        let (word, saved) = corrupt_free_head(page);
+        assert!(!alloc.try_free_atomic(b));
+        word.write(saved);
+        assert!(alloc.try_free_atomic(b));
+
+        alloc.deallocate(a, layout);
+        alloc.deallocate(d, layout);
+    }
+}

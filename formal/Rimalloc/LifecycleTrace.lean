@@ -5,7 +5,7 @@ import Rimalloc.Spec.Arith
 /-!
 # Replaying rimalloc's page-queue steps through the queue model
 
-The `l…` events of a trace (`src/allocator/model_trace.rs`) record each queue
+The `l…` events of a trace (`core/src/allocator/model_trace.rs`) record each queue
 operation of a thread heap. This replays them through
 `Rimalloc.Model.Lifecycle.step`, one model instance per thread heap, and
 rejects the run if a step's guard refuses it or if what Rust reports differs

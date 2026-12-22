@@ -5,7 +5,7 @@ use crate::allocator::block::atomic::{PublishedRemoteHead, RemotePushResult};
 use crate::allocator::block::{AtomicThreadFree, AvailableFreeList, BlockPtr, LocalFreeList};
 use crate::allocator::block::{DetachedRemoteList, set_block_next_with_keys};
 use crate::allocator::free::validation::{FreeBlock, PoppedBlock};
-use crate::allocator::model_trace::model_event;
+use crate::allocator::model_trace::{model_event, model_step};
 use crate::allocator::page::access::{HeldPage, PageRef};
 use crate::allocator::page::model::PagePtr;
 use crate::allocator::scalar::UsedBlockCount;
@@ -674,12 +674,19 @@ impl ForeignPage {
         let (previous, published) = loop {
             unsafe { set_block_next_with_keys(page_ptr.ptr(), block, expected.head(), keys) };
             // SAFETY: the page is live until this push publishes the block.
-            match unsafe { AtomicThreadFree::try_push(atomic_tf, expected, block) } {
+            let pushed = model_step!(
+                unsafe { AtomicThreadFree::try_push(atomic_tf, expected, block) },
+                |pushed| {
+                    if let RemotePushResult::Published { previous, .. } = &pushed {
+                        model_event!(Push, page_addr, block_index, !previous.is_owned());
+                    }
+                }
+            );
+            match pushed {
                 RemotePushResult::Published { previous, head } => break (previous, head),
                 RemotePushResult::Retry { observed } => expected = observed,
             }
         };
-        model_event!(Push, page_addr, block_index, !previous.is_owned());
         if !previous.is_owned() {
             RemoteFreeTransition::ClaimedAbandoned {
                 // SAFETY: the CAS above atomically flipped `xthread_free`'s
@@ -722,11 +729,18 @@ impl ForeignPage {
         );
         unsafe { set_block_next_with_keys(page_ptr.ptr(), block, expected.head(), keys) };
         // SAFETY: the page is live until this push publishes the block.
-        match unsafe { AtomicThreadFree::try_push_strong(atomic_tf, expected, block) } {
+        let pushed = model_step!(
+            unsafe { AtomicThreadFree::try_push_strong(atomic_tf, expected, block) },
+            |pushed| {
+                if matches!(pushed, RemotePushResult::Published { .. }) {
+                    model_event!(Push, page_addr, block_index, false);
+                }
+            }
+        );
+        match pushed {
             RemotePushResult::Published { previous, head } => {
                 alloc_debug_assert!(previous.is_owned());
                 head.leave_published();
-                model_event!(Push, page_addr, block_index, false);
                 true
             }
             RemotePushResult::Retry { .. } => false,

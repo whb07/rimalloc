@@ -5,7 +5,7 @@ import Rimalloc.Model.Protocol
 
 The page model (`Model/Page.lean`) and the protocol (`Model/Protocol.lean`)
 treat a page owned by a heap as one mode. Inside the heap, rimalloc keeps the
-page in one of the heap's queues (`src/allocator/page/queues.rs`): its own
+page in one of the heap's queues (`core/src/allocator/page/queues.rs`): its own
 size class's queue, the huge queue, or the full queue. Each page has an
 in-full flag, and a retire countdown (`retire_expire`). The heap also has a
 direct cache naming the first page of each small size class's queue

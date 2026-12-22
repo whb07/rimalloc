@@ -999,7 +999,8 @@ impl<'t> HeapToken<'t> {
     /// Search the current heap's arenas matching `match_numa` for an abandoned
     /// page and return its claimed ownership capability.
     /// The pages of a bin all have its block size, which is at least
-    /// `block_size`; `slice_count` is only checked against in debug builds.
+    /// `block_size`. They need not all have `slice_count` slices: a compact
+    /// page ([`Self::alloc_compact_page`]) has fewer.
     fn try_find_abandoned_page<P: Pal>(
         &mut self,
         slice_count: SliceCount,
@@ -1044,19 +1045,17 @@ impl<'t> HeapToken<'t> {
                 usize::from(page_ptr.used().get()),
                 0,
             );
-            alloc_debug_assert!(
-                arena
-                    .slices_free()
-                    .all_clear(slice_index, slice_count_usize)
-            );
+            let page_slices = page_ptr
+                .memid()
+                .as_arena()
+                .map_or(0, |a| a.range().count().get() as usize);
+            alloc_debug_assert!(page_slices > 0 && page_slices <= slice_count_usize);
+            alloc_debug_assert!(arena.slices_free().all_clear(slice_index, page_slices));
             let committed = page_ptr.slice_committed();
             alloc_debug_assert!(
-                committed.is_some()
-                    || arena
-                        .slices_committed()
-                        .all_set(slice_index, slice_count_usize)
+                committed.is_some() || arena.slices_committed().all_set(slice_index, page_slices)
             );
-            alloc_debug_assert!(arena.slices_dirty().all_set(slice_index, slice_count_usize));
+            alloc_debug_assert!(arena.slices_dirty().all_set(slice_index, page_slices));
             // SAFETY: the owned abandoned page preserves geometry and
             // backing through these assertion-only metadata reads.
             unsafe {
@@ -1558,6 +1557,40 @@ impl HeapToken<'_> {
         unsafe { self.finish_fresh_page::<P>(page_uninit) }.map(ArenaPageAllocation::Fresh)
     }
 
+    /// A fresh page of the fewest slices that hold one block of `block_size`,
+    /// for a medium block when no arena has a run of free slices as long as a
+    /// regular medium page (a small fixed-region heap, or one fragmented close
+    /// to exhaustion). It is an ordinary page of its bin, only with fewer
+    /// blocks: whatever fits those slices.
+    ///
+    /// The token carries the rest of what it needs: an exclusive current-thread
+    /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
+    ///
+    /// # Safety
+    /// The returned proof is not tied to the token: the caller must not use it past
+    /// its own borrow of the token.
+    #[inline(never)]
+    unsafe fn alloc_compact_page<'h, P: Pal>(
+        &mut self,
+        block_size: BlockSize,
+        numa_node: NumaNode,
+    ) -> Option<ArenaPageAllocation<'h>> {
+        let info_size = page_block_start_offset::<P>(block_size, false);
+        let full_size = info_size.checked_add(block_size.get())?;
+        let slice_count = SliceCount::from_usize(slices_for_size(full_size))?;
+        let page_uninit = self.alloc_fresh_page::<P>(
+            slice_count,
+            block_size,
+            None,
+            true,
+            numa_node,
+            PageBackingScope::AnyArenaAndOs,
+        )?;
+        // SAFETY: the regular-allocation contract keeps the current thread heap
+        // and returned registered page stable through consuming init-or-cleanup.
+        unsafe { self.finish_fresh_page::<P>(page_uninit) }.map(ArenaPageAllocation::Fresh)
+    }
+
     /// The token carries the rest of what it needs: an exclusive current-thread
     /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
     ///
@@ -1580,12 +1613,10 @@ impl HeapToken<'_> {
         } else if block_size_raw <= SMALL_MAX_OBJ_SIZE {
             unsafe { self.alloc_regular_page::<P>(SMALL_PAGE_SLICE_COUNT, block_size, numa_node) }
         } else if block_size_raw <= MEDIUM_MAX_OBJ_SIZE {
-            // Fall back to a singleton page when an arena cannot fit a full
-            // 512 KiB medium page (for example small fixed-region arenas).
+            // Fall back to a compact page when no arena can fit a full 512 KiB
+            // medium page (for example small fixed-region arenas).
             unsafe { self.alloc_regular_page::<P>(MEDIUM_PAGE_SLICE_COUNT, block_size, numa_node) }
-                .or_else(|| unsafe {
-                    self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node)
-                })
+                .or_else(|| unsafe { self.alloc_compact_page::<P>(block_size, numa_node) })
         } else if block_size_raw <= LARGE_MAX_OBJ_SIZE {
             // Fall back to a singleton page when an arena cannot fit a full 4 MiB
             // large page (for example 2-4 MiB fixed-region kernel heaps).
@@ -1791,12 +1822,19 @@ impl OwnedAbandonedPage<Published> {
 
 // Lazy transparent huge pages (Rust-only).
 /// Arena memory brought into use above which huge pages are requested.
-const THP_ARENA_THRESHOLD: usize = 8 * MIB;
+pub const THP_ARENA_THRESHOLD: usize = 8 * MIB;
 
 /// Arena memory brought into use so far, as [`thp_newly_used`] counts it. It only grows:
 /// using memory again causes no page faults that huge pages could save.
 static ARENA_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static THP_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Whether huge pages have been requested for the arenas (one-way).
+#[doc(hidden)]
+#[inline]
+pub fn thp_armed() -> bool {
+    THP_ARMED.load(Ordering::Acquire)
+}
 
 /// The size of a huge page.
 const THP_REGION_SIZE: usize = 2 * MIB;
@@ -2225,9 +2263,7 @@ mod claim_tests {
     /// holds whatever other tests in the process have allocated).
     #[test]
     fn arena_pages_past_the_threshold_arm_huge_pages() {
-        if !<P as Pal>::Memory::TRANSPARENT_HUGE_PAGES {
-            return;
-        }
+        const { assert!(<P as Pal>::Memory::TRANSPARENT_HUGE_PAGES) };
         let mut options = crate::allocator::options::OptionOverrides::<P>::lock();
         options.set_enabled(crate::allocator::options::OptionId::AllowThp, true);
         // SAFETY: each block is allocated and freed once on this thread.
@@ -2295,6 +2331,10 @@ mod claim_tests {
                 .collect();
             assert!(blocks.iter().all(|p| !p.is_null()));
             assert!(THP_ARMED.load(Ordering::Relaxed));
+            assert!(
+                crate::test_pal::THP_ENABLE_CALLS.load(Ordering::Relaxed) > 0,
+                "arming did not ask the platform for huge pages on any arena"
+            );
             for p in blocks {
                 crate::allocator::free::free::<P>(p);
             }
@@ -2331,6 +2371,7 @@ mod claim_tests {
     #[cfg(not(miri))]
     #[test]
     fn thp_armed_waits_for_allow_thp_and_arms_when_enabled() {
+        const { assert!(<P as Pal>::Memory::TRANSPARENT_HUGE_PAGES) };
         const TEST: &str =
             "allocator::arena::claim_tests::thp_armed_waits_for_allow_thp_and_arms_when_enabled";
         if !is_child_running(
@@ -2355,11 +2396,13 @@ mod claim_tests {
         // Crossing the threshold while `allow_thp == 0` must not latch `THP_ARMED`.
         subproc.thp_bytes_used::<P>(THP_ARENA_THRESHOLD);
         assert!(!THP_ARMED.load(Ordering::Acquire));
+        assert_eq!(crate::test_pal::THP_ENABLE_CALLS.load(Ordering::Relaxed), 0);
 
         // Enabling THP afterwards must arm immediately because arena usage
         // has already reached the threshold.
         crate::Config::<P>::set_allow_thp(true);
         assert!(THP_ARMED.load(Ordering::Acquire));
+        assert!(crate::test_pal::THP_ENABLE_CALLS.load(Ordering::Relaxed) > 0);
 
         // SAFETY: `block` was allocated above with `layout`.
         unsafe { crate::Allocator::<P>::new().deallocate(block.cast(), layout) };

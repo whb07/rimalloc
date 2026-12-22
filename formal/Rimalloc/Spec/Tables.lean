@@ -3,8 +3,8 @@ import Rimalloc.Spec.Arith
 /-!
 # Values of the proved arithmetic, for the Rust code to match
 
-`lake exe tables <path>` writes these rows to `src/allocator/spec_tables.txt`,
-and `src/allocator/spec_tables_tests.rs` checks rimalloc's functions give the
+`lake exe tables <path>` writes these rows to `core/src/allocator/spec_tables.txt`,
+and `core/src/allocator/spec_tables_tests.rs` checks rimalloc's functions give the
 same values: every word count for the bins, edge cases and a fixed
 pseudo-random sample for the rest. `scripts/check-formal.sh` fails when the
 committed file is stale.

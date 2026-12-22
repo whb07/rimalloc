@@ -13,10 +13,10 @@ Rust.
 
 > **Changes incorporated into this run (relative to the earlier `379be0d7` run):**
 > - **Fixed in Rust:** `AtomicPageThreadId::store_owner`
->   (`src/types/atomic/page_thread.rs`) is now a relaxed CAS loop with Loom test
+>   (`core/src/allocator/page/model.rs`) is now a relaxed CAS loop with Loom test
 >   `store_owner_racing_with_interior_flag_preserves_both`
->   (`src/types/atomic/concurrency_models.rs`). The `# Safety` comments in
->   `src/allocator/arena/heap_pages.rs` and `src/allocator/heap.rs` now document
+>   (`core/src/allocator/block/concurrency_models.rs`). The `# Safety` comments in
+>   `core/src/allocator/heap.rs` now document
 >   the full `rimalloc` v2 heap-destroy precondition (removing stale comments
 >   that permitted concurrent remote frees).
 > - **Aligned with `rimalloc` v2 & hardened in Lean:** `Out.rmwTf` now checks
@@ -154,7 +154,7 @@ needed.
 | `unown` | Release (failure `Relaxed`) | Release | `AtomicThreadFree::release_ownership` |
 | `mapSet` | AcqRel | Release | `BitmapRef::set_bit` on `pages_abandoned` |
 | `findClear` | AcqRel | Acquire | `BitmapRef::try_find_and_claim` |
-| `rearm` | AcqRel | Release | `BitmapRef::set_bit` in `BitmapRef::try_find_and_claim` (`src/internal/bitmap.rs:884`) |
+| `rearm` | AcqRel | Release | `BitmapRef::set_bit` in `BitmapRef::try_find_and_claim` (`core/src/internal/bitmap.rs:903`) |
 | `unmapClear` | AcqRel | Acquire | `BitmapRef::clear_once_set` |
 | `pageFree` | AcqRel | Release | `BinnedBitmapRef::set_range` on `slices_free` |
 | `pageAlloc` | AcqRel | Acquire | `BinnedBitmapRef::try_find_and_clear` |
@@ -167,13 +167,13 @@ Caveats before taking any of these:
   `pageFree`, `pageAlloc`) are NOT proved safe to relax in rimalloc.** The Lean
   model treats each bit independently and omits shared 64-bit `bfield` words,
   the `chunkmap` summary Dekker synchronisation
-  (`src/internal/bitmap/chunkmap.rs`), and interactions with purging,
+  (`core/src/internal/bitmap/chunkmap.rs`), and interactions with purging,
   `slices_committed`, and `slices_dirty`. Do not weaken the bitmap helpers
   without modelling the real bitmap/chunkmap protocol and testing with Loom.
 - On x86-64 nothing changes: every locked read-modify-write is a full
   barrier. The gain is on AArch64 (one-sided LSE forms); measure with
   `benches/`.
-- The bitmap helpers in `src/internal/bitmap/bfield.rs` serve every bitmap
+- The bitmap helpers in `core/src/internal/bitmap/bfield.rs` serve every bitmap
   (`slices_free`, `slices_committed`, purge, `pages_abandoned`). A weaker
   ordering would also need per-call-site variants.
 - Even for the three `xthread_free` sites (`collect`, `claim`, `unown`), the
@@ -203,8 +203,8 @@ published exclusively via `AtomicThreadFree::release_ownership` (`Release`) →
 
 The proofs assume every write to `xthread_id` is a read-modify-write of the
 latest value. At `379be0d7`, rimalloc's `AtomicPageThreadId::store_owner`
-(`src/types/atomic/page_thread.rs`) was a relaxed load followed by a relaxed
-store, used when a page is mapped (`src/allocator/arena/abandoned.rs`). C uses
+(`core/src/allocator/page/model.rs`) was a relaxed load followed by a relaxed
+store, used when a page is mapped (`core/src/allocator/arena/abandoned.rs`). C uses
 `mi_atomic_or_relaxed` there (`mi_page_set_abandoned_mapped`).
 
 The C comment in `alloc-aligned.c:106` says a page may be abandoned right
@@ -215,7 +215,7 @@ later `free` of the interior pointer then treats it as the block start and
 corrupts the free list. `store_owner` has since been fixed to a relaxed
 `compare_exchange_weak` loop preserving concurrently set flags, with Loom test
 `store_owner_racing_with_interior_flag_preserves_both` in
-`src/types/atomic/concurrency_models.rs`.
+`core/src/allocator/block/concurrency_models.rs`.
 
 ## Limits
 
@@ -249,11 +249,11 @@ claims rest on the Lean proofs, and the link to the Rust code is review only.
 ## Next steps
 
 1. **Done:** Loom models covering all 11 needed ordering halves, the bitmap
-   `bfield`/`chunkmap` Dekker synchronization (`src/internal/bitmap/chunkmap.rs`),
+   `bfield`/`chunkmap` Dekker synchronization (`core/src/internal/bitmap/chunkmap.rs`),
    the three-level `page_map` lookup publication chain (both `Acquire` checked
    lookups and `Relaxed` post-handoff unchecked lookups), and relaxed
    `xthread_id` CAS + `page->theap` publication now live in
-   `src/types/atomic/concurrency_models.rs` (16 models, run via
+   `core/src/allocator/block/concurrency_models.rs` (16 models, run via
    `./scripts/check-concurrency-models.sh`). Wire `check-concurrency-models.sh`
    into CI so any weakened ordering fails automatically.
 2. **Done (for `xthread_free`, `xthread_id`, and unchecked `page_map`):**

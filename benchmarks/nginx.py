@@ -430,6 +430,16 @@ def cpu_set(value):
     return sorted(set(result))
 
 
+def physical_cores(allowed):
+    """The CPUs of each physical core, in the order of `allowed`."""
+    cores = {}
+    for cpu in allowed:
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        identity = ((topology / "physical_package_id").read_text(), (topology / "core_id").read_text())
+        cores.setdefault(identity, []).append(cpu)
+    return list(cores.values())
+
+
 def add_arguments(parser, positive, default_jobs):
     parser.add_argument("--workload", action="append", choices=WORKLOADS)
     parser.add_argument("--allocator", action="append", choices=ALLOCATORS, help="default: rust and mimalloc; glibc, jemalloc, tcmalloc are optional")
@@ -539,11 +549,7 @@ def report(directory, manifest=None):
 def run(args, driver):
     allowed = sorted(os.sched_getaffinity(0))
     if len(allowed) < 3: raise driver.BenchError("local Nginx suite needs three disjoint CPU sets")
-    physical = []; seen = set()
-    for cpu in allowed:
-        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-        identity = ((topology / "physical_package_id").read_text(), (topology / "core_id").read_text())
-        if identity not in seen: physical.append(cpu); seen.add(identity)
+    physical = [cpus[0] for cpus in physical_cores(allowed)]
     automatic = physical if len(physical) >= 3 else allowed
     width = len(automatic) // 3
     sets = {"server_cpus": cpu_set(args.server_cpus) if args.server_cpus else automatic[:width],

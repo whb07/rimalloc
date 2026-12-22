@@ -591,10 +591,15 @@ def median_ratio(values: dict[str, list[float]]) -> float | None:
     return statistics.median(c / b for b, c in zip(values["baseline"], values["candidate"]))
 
 
+def compared_libraries(args: argparse.Namespace, artifacts: dict) -> tuple[Path, Path]:
+    """The libraries that `--baseline` and `--candidate` name."""
+    baseline = Path(args.baseline).resolve() if Path(args.baseline).is_file() else baseline_library(args.baseline, args.jobs)
+    return baseline, Path(args.candidate or artifacts["rust_library"]).resolve(strict=True)
+
+
 def screen(args: argparse.Namespace) -> int:
     artifacts = build(args.jobs)
-    candidate = Path(args.candidate).resolve() if args.candidate else Path(artifacts["rust_library"])
-    baseline = Path(args.baseline).resolve() if Path(args.baseline).is_file() else baseline_library(args.baseline, args.jobs)
+    baseline, candidate = compared_libraries(args, artifacts)
     libraries = {"baseline": baseline, "candidate": candidate}
     scenarios = args.scenario or list(CANARIES)
     offsets = {label: entry_offsets(path) for label, path in libraries.items()}
@@ -627,9 +632,9 @@ def screen(args: argparse.Namespace) -> int:
                 measured = lines if scenario in TIMED else lines[1:]
                 times[scenario][label].append(statistics.median(line["ns"] for line in measured))
                 # A timed run does as many operations as it can, so count per operation there.
-                operations = 1 / times[scenario][label][-1] if scenario in TIMED else 1
+                scale = times[scenario][label][-1] if scenario in TIMED else 1
                 for metric, values in counts.items():
-                    values[scenario][label].append(usage[metric] / operations)
+                    values[scenario][label].append(usage[metric] * scale)
         print(f"round {round_index + 1}/{args.rounds} done", flush=True)
     rows, logs = [], []
     for scenario, values in times.items():
@@ -705,8 +710,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     for command in (run, build_parser, architectural):
         command.add_argument("--jobs", type=minimum, default=default_jobs())
     screen_parser = sub.add_parser("screen", help="~2 min A/B of a candidate Rust library against a baseline on canary scenarios")
-    screen_parser.add_argument("--baseline", default="HEAD", help="git revision (built and cached) or path to a Rust .so")
-    screen_parser.add_argument("--candidate", help="Rust .so to test (default: build the working tree)")
+    for command in (programs_parser, screen_parser):
+        command.add_argument("--baseline", default="HEAD", help="git revision (built and cached) or path to a Rust .so")
+        command.add_argument("--candidate", help="Rust .so to test (default: build the working tree)")
     screen_parser.add_argument("--scenario", action="append", choices=sorted(NATIVE_SCENARIOS), help="override the canary set")
     screen_parser.add_argument("--rounds", type=lambda v: minimum(v, 3), default=5)
     screen_parser.add_argument("--runs", type=minimum, default=3, help="in-process runs per short scenario (median)")

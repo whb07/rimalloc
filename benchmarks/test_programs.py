@@ -1,6 +1,6 @@
 """The program comparison must report real changes, and only those."""
 import os
-from pathlib import Path
+import random
 import sys
 import unittest
 
@@ -12,19 +12,31 @@ class Verdicts(unittest.TestCase):
     def rounds(self, baseline, again, candidate):
         return programs.compare({"baseline": baseline, "again": again, "candidate": candidate})
 
-    def test_a_change_must_exceed_the_baselines_difference_from_itself(self):
-        steady, similar = [100] * 6, [100.2, 99.9, 100.1, 100, 99.8, 100.1]
-        self.assertTrue(self.rounds(steady, similar, [97] * 6)["real"])
-        self.assertFalse(self.rounds(steady, similar, [100.1] * 6)["real"])
-        noisy = [104, 96, 103, 105, 95, 97]
-        self.assertFalse(self.rounds(steady, noisy, [97] * 6)["real"])
+    def test_clear_changes_are_real_and_noise_is_not(self):
+        steady, similar = [100] * 9, [100.2, 99.9, 100.1, 100, 99.8, 100.1, 99.9, 100, 100.1]
+        self.assertTrue(self.rounds(steady, similar, [97] * 9)["real"])
+        self.assertTrue(self.rounds(steady, similar, [103] * 9)["real"])
+        self.assertFalse(self.rounds(steady, similar, [100.1] * 9)["real"])
+        noisy = [104, 96, 103, 105, 95, 97, 102, 98, 101]
+        self.assertFalse(self.rounds(noisy, noisy[::-1], [98.5] * 9)["real"])
 
-    def test_rounds_must_agree_but_one_may_be_an_outlier(self):
-        steady = [100] * 6
-        self.assertTrue(self.rounds(steady, steady, [97, 97, 97, 97, 97, 130])["real"])
-        self.assertTrue(self.rounds(steady, [100, 100, 100, 100, 100, 130], [97] * 6)["real"])
-        self.assertFalse(self.rounds(steady, steady, [97, 97, 97, 97, 103, 103])["real"])
-        self.assertFalse(self.rounds([100] * 3, [100] * 3, [97, 97, 103])["real"])
+    def test_outliers_and_a_drifting_machine_do_not_decide(self):
+        spread = [100 + i / 10 for i in range(15)]
+        self.assertTrue(self.rounds(spread, spread[::-1], [97] * 14 + [130])["real"])
+        self.assertFalse(self.rounds(spread, spread[::-1], [100.7] * 14 + [130])["real"])
+        drift = [100 * 1.1**i for i in range(9)]
+        again, candidate = ([value * factor for value in drift] for factor in (1.001, .97))
+        self.assertTrue(self.rounds(drift, again, candidate)["real"])
+
+    def test_chance_is_exact_and_rarely_marks_equal_builds(self):
+        # Set apart in every round: one way of 3^rounds in each direction.
+        self.assertAlmostEqual(programs.chance({"baseline": [2] * 7, "again": [2] * 7, "candidate": [1] * 7}), 1 / 3**7)
+        self.assertEqual(programs.chance({"baseline": [1] * 7, "again": [1] * 7, "candidate": [1] * 7}), 1)
+        for rounds in (programs.MIN_ROUNDS, 9):
+            generator = random.Random(rounds)
+            marked = sum(self.rounds(*([generator.gauss(100, 1) for _ in range(rounds)] for _ in range(3)))["real"] for _ in range(3000))
+            self.assertLess(marked, 12)  # 3 expected
+        self.assertGreater(1 / 3**(programs.MIN_ROUNDS - 1), .001)
 
     def test_missing_counts_have_no_verdict(self):
         self.assertEqual(self.rounds([0] * 3, [0] * 3, [0] * 3), {})
@@ -65,9 +77,9 @@ class Launcher(unittest.TestCase):
 class Inputs(unittest.TestCase):
     def test_inputs_are_reproducible(self):
         directory = programs.prepare_inputs()
-        first = {path.name: path.read_bytes() for path in Path(directory).iterdir()}
+        first = {path.name: path.read_bytes() for path in directory.iterdir()}
         programs.prepare_inputs()
-        self.assertEqual(first, {path.name: path.read_bytes() for path in Path(directory).iterdir()})
+        self.assertEqual(first, {path.name: path.read_bytes() for path in directory.iterdir()})
         self.assertEqual(set(first), {"large.json", "small.json", "input.cpp"})
 
     def test_cli_applies_settings_to_the_candidate_only(self):
@@ -75,6 +87,17 @@ class Inputs(unittest.TestCase):
         self.assertEqual((args.baseline, args.candidate, args.env, args.only), ("HEAD", None, ["RIMALLOC_ALLOW_THP=0"], ["jq"]))
         with self.assertRaises(SystemExit):
             bench.parse_args(["programs", "--rounds", "2"])
+        with self.assertRaises(SystemExit):
+            bench.parse_args(["programs", "--env", "RIMALLOC_ALLOW_THP"])
+
+    @unittest.skipUnless(sys.platform == "linux", "uses LD_PRELOAD")
+    def test_settings_without_effect_are_rejected(self):
+        library = bench.build(bench.default_jobs(), harness=False)["rust_library"]
+        programs.check_settings(library, {"RIMALLOC_ALLOW_THP": "0", "PYTHONMALLOC": "malloc"})
+        with self.assertRaisesRegex(ValueError, "no option RIMALLOC_ALOW_THP; it has .*RIMALLOC_ALLOW_THP"):
+            programs.check_settings(library, {"RIMALLOC_ALOW_THP": "0"})
+        with self.assertRaisesRegex(ValueError, "invalid value for RIMALLOC_ALLOW_THP"):
+            programs.check_settings(library, {"RIMALLOC_ALLOW_THP": "maybe"})
 
 
 if __name__ == "__main__":

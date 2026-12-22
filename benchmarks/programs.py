@@ -1,12 +1,19 @@
 """Compare two rimalloc builds on real programs and on a web server at several thread counts."""
+import argparse
+import bisect
+from collections import Counter
+import itertools
 import json
 import os
 from pathlib import Path
 import random
+import re
+import shlex
 import shutil
 import statistics
 import subprocess
 
+import nginx
 import webserver
 from common import write_json
 
@@ -14,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 CACHE = HERE.parent / "target/bench-programs"
 LABELS = ("baseline", "again", "candidate")
 SERVER_THREADS = (1, 8, 16)
-METRICS = ("cycles", "instructions", "cpu_ms", "peak_mb", "faults")
+MIN_ROUNDS = 7  # with fewer, no difference is large enough to be more than chance
 # A commit that every clone has, so that git always prints the same history.
 GIT_COMMIT = "b6488aad"
 PERL = 'my %h; for my $i (1..120000) { $h{"key$i"}=[$i,"v$i"]; } my $s=0; $s+=$h{$_}[0] for keys %h; print "$s\\n";'
@@ -67,7 +74,8 @@ def prepare_inputs() -> Path:
 def launcher() -> Path:
     """Build `measure.c`."""
     CACHE.mkdir(parents=True, exist_ok=True)
-    subprocess.run([os.environ.get("CC", "cc"), "-O2", str(HERE / "measure.c"), "-o", str(CACHE / "measure")], check=True)
+    subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-O2", str(HERE / "measure.c"), "-o", str(CACHE / "measure")],
+                   check=True)
     return CACHE / "measure"
 
 
@@ -85,44 +93,75 @@ def measured(measure: Path, library: str, command: list[str], environment: dict[
             "peak_mb": peak / 1024, "faults": minor + major}, process
 
 
-def compare(rounds: dict[str, list[float]]) -> dict:
-    """The candidate against the baseline, and how much two runs of the baseline differ.
+def check_settings(library: Path, settings: dict[str, str]) -> None:
+    """Reject options that the library does not know, or values it does not accept: it would
+    ignore them, and the comparison would then wrongly show that they make no difference."""
+    options = {name for name in settings if name.startswith("RIMALLOC_")}
+    if not options:
+        return
+    printed = subprocess.run([shutil.which("true")], stderr=subprocess.PIPE, text=True, check=True, env={
+        **os.environ, **settings, "RIMALLOC_VERBOSE": "1", "LD_PRELOAD": str(library)}).stderr
+    known = {f"RIMALLOC_{name.upper()}" for name in re.findall(r"^option '(\w+)'", printed, re.MULTILINE)}
+    if unknown := sorted(options - known):
+        raise ValueError(f"{library} has no option {', '.join(unknown)}; it has {', '.join(sorted(known)) or 'none'}")
+    if rejected := re.findall(r"environment option (\w+) has an invalid value", printed):
+        raise ValueError(f"invalid value for {', '.join(name.upper() for name in rejected)}")
 
-    A change counts only if it is larger than the baseline's difference from itself in all
-    but one round, and all but one round agree on its direction."""
+
+def chance(rounds: dict[str, list[float]]) -> float:
+    """How often dealing the labels at random within each round would set the candidate apart from
+    the baseline at least this much, in either direction.
+
+    An exact aligned rank test: each round is leveled by its mean, so that a machine that gets
+    slower does not matter, and ranks keep an outlier from looking like a difference. It can
+    hide one, which more rounds overcome."""
+    leveled = [[value / sum(values) for value in values] for values in zip(*(rounds[label] for label in ("candidate", "baseline", "again")))]
+    order = sorted(itertools.chain(*leveled))
+    ranks = [[bisect.bisect_left(order, value) + bisect.bisect_right(order, value) for value in values] for values in leveled]
+    ways = Counter({0: 1})  # for each possible rank sum, how many ways of dealing give it
+    for choices in ranks:
+        ways = sum((Counter({total + rank: count for total, count in ways.items()}) for rank in choices), Counter())
+    # Three times the distance from the middle, to stay with whole numbers.
+    middle, candidate = sum(map(sum, ranks)), sum(choices[0] for choices in ranks)
+    return sum(count for total, count in ways.items() if abs(3 * total - middle) >= abs(3 * candidate - middle)) / ways.total()
+
+
+def compare(rounds: dict[str, list[float]]) -> dict:
+    """The candidate against the two runs of the baseline. A run shows some 50 numbers, so the
+    limit for a real difference is low enough that chance rarely marks any of them."""
     baseline = [(a + b) / 2 for a, b in zip(rounds["baseline"], rounds["again"])]
     if not all(baseline):
         return {}
-    ratios = [c / b for c, b in zip(rounds["candidate"], baseline)]
-    itself = sorted(abs(b / a - 1) for a, b in zip(rounds["baseline"], rounds["again"]))
-    noise = itself[-2] if len(itself) > 3 else itself[-1]
-    change = statistics.median(ratios) - 1
-    allowed = 1 if len(ratios) > 3 else 0
-    agree = min(sum(r <= 1 for r in ratios), sum(r >= 1 for r in ratios)) <= allowed
+    change = statistics.median(c / b for c, b in zip(rounds["candidate"], baseline)) - 1
+    luck = chance(rounds)
     return {"baseline": statistics.median(baseline), "candidate": statistics.median(rounds["candidate"]),
-            "change": change, "noise": noise, "real": agree and abs(change) > max(noise, .003)}
+            "change": change, "chance": luck, "real": luck <= .001 and abs(change) > .003}
+
+
+def verdicts(name: str, runs: dict[str, list[dict]]) -> dict:
+    """All runs of one program, and what they say about each metric."""
+    return {"name": name, "runs": runs, "metrics": {
+        metric: compare({label: [run[metric] for run in runs[label]] for label in LABELS})
+        for metric in runs["baseline"][0]}}
 
 
 def server_cpus(allowed: list[int]) -> tuple[list[int], list[int]]:
     """The machine's CPUs in two halves that share no core, hyperthreads last."""
-    cores: dict[tuple[str, str], list[int]] = {}
-    for cpu in allowed:
-        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-        cores.setdefault(((topology / "physical_package_id").read_text(), (topology / "core_id").read_text()), []).append(cpu)
-    threads = list(cores.values())
-    half = len(threads) // 2
+    cores = nginx.physical_cores(allowed)
+    half = len(cores) // 2
 
     def order(group):
         return [cpus[level] for level in range(max(map(len, group), default=0)) for cpus in group if level < len(cpus)]
-    return order(threads[:half]), order(threads[half:])
+    return order(cores[:half]), order(cores[half:])
 
 
-def show(rows: list[dict], metrics: tuple[str, ...], width: int = 24) -> None:
-    print(f"\n{'':18}" + "".join(f"{metric:>{width}}" for metric in metrics))
+def show(rows: list[dict]) -> None:
+    if not rows:
+        return
+    print(f"\n{'':18}" + "".join(f"{metric:>24}" for metric in rows[0]["metrics"]))
     for row in rows:
         cells = []
-        for metric in metrics:
-            result = row["metrics"].get(metric)
+        for metric, result in row["metrics"].items():
             if not result:
                 cells.append("-")
             elif metric in ("cycles", "instructions"):
@@ -130,18 +169,22 @@ def show(rows: list[dict], metrics: tuple[str, ...], width: int = 24) -> None:
             else:
                 digits = 0 if metric == "faults" else 1
                 cells.append(f"{result['baseline']:.{digits}f} -> {result['candidate']:.{digits}f}" + (" *" if result["real"] else "  "))
-        print(f"{row['name']:18}" + "".join(f"{cell:>{width}}" for cell in cells), flush=True)
+        print(f"{row['name']:18}" + "".join(f"{cell:>24}" for cell in cells), flush=True)
+
+
+def setting(text: str) -> str:
+    if "=" not in text:
+        raise argparse.ArgumentTypeError("must be NAME=VALUE")
+    return text
 
 
 def add_arguments(parser, positive, default_jobs):
-    parser.add_argument("--baseline", default="HEAD", help="git revision (built and cached) or path to a .so")
-    parser.add_argument("--candidate", help=".so to test (default: build the working tree)")
-    parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE",
+    parser.add_argument("--env", action="append", type=setting, default=[], metavar="NAME=VALUE",
                         help="set for the candidate only, to try an option; repeat for more")
     parser.add_argument("--only", action="append", help="programs whose name contains this, or 'server'; repeat for more")
-    parser.add_argument("--rounds", type=lambda v: positive(v, 3), default=9, help="runs of each program per build")
-    parser.add_argument("--server-rounds", type=lambda v: positive(v, 3), default=3)
-    parser.add_argument("--server-secs", type=positive, default=2)
+    parser.add_argument("--rounds", type=lambda v: positive(v, MIN_ROUNDS), default=9, help="runs of each program per build")
+    parser.add_argument("--server-rounds", type=lambda v: positive(v, MIN_ROUNDS), default=MIN_ROUNDS)
+    parser.add_argument("--server-secs", type=positive, default=1)
     parser.add_argument("--jobs", type=positive, default=default_jobs)
 
 
@@ -163,8 +206,7 @@ def run_programs(args, libraries, extra, generator) -> list[dict]:
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if index:
                 runs[label].append(usage)
-        rows.append({"name": name, "runs": runs, "metrics": {
-            metric: compare({label: [run[metric] for run in runs[label]] for label in LABELS}) for metric in METRICS}})
+        rows.append(verdicts(name, runs))
     if missing:
         print(f"not installed, skipped: {', '.join(sorted(set(missing)))}")
     return rows
@@ -186,36 +228,33 @@ def run_server(args, libraries, extra, generator, driver, core) -> list[dict]:
             for label in generator.sample(LABELS, len(LABELS)):
                 config = {"artifacts": runtime, "scenario": "json", "allocator": label, "server_cpus": server[:threads],
                           "load_cpus": load, "load_threads": len(load), "connections": max(64, 16 * threads),
-                          "warmup_secs": 0, "duration_secs": args.server_secs, "sample_secs": .1,
+                          "warmup_secs": 0, "duration_secs": args.server_secs,
                           "environment": extra if label == "candidate" else {}}
                 result = webserver.measure(config, directory / f"{threads}-{round_index}-{label}")["run"]
                 runs[label].append({"thousand_per_s": result["requests_per_second"] / 1e3,
                                     "cpu_us_each": result["cpu_seconds_per_request"] * 1e6,
                                     "peak_mb": result["peak_server_pss_bytes"] / 2**20})
-        rows.append({"name": f"server, {threads} thread{'s' if threads > 1 else ''}", "runs": runs, "metrics": {
-            metric: compare({label: [run[metric] for run in runs[label]] for label in LABELS})
-            for metric in runs["baseline"][0]}})
+        rows.append(verdicts(f"server, {threads} thread{'s' if threads > 1 else ''}", runs))
     return rows
 
 
 def run(args, driver) -> int:
-    extra = dict(setting.split("=", 1) for setting in args.env)
+    extra = dict(text.split("=", 1) for text in args.env)
     core = driver.build(args.jobs, harness=False)
-    baseline = Path(args.baseline).resolve() if Path(args.baseline).is_file() else driver.baseline_library(args.baseline, args.jobs)
-    candidate = Path(args.candidate).resolve(strict=True) if args.candidate else Path(core["rust_library"])
+    baseline, candidate = driver.compared_libraries(args, core)
+    check_settings(candidate, extra)
     libraries = {"baseline": baseline, "again": baseline, "candidate": candidate}
-    print(f"baseline  {baseline}\ncandidate {candidate}" + "".join(f"\n          {setting}" for setting in args.env), flush=True)
+    print(f"baseline  {baseline}\ncandidate {candidate}" + "".join(f"\n          {text}" for text in args.env), flush=True)
     generator = random.Random(1)
     programs = run_programs(args, libraries, extra, generator)
-    if programs:
-        show(programs, METRICS)
+    show(programs)
     servers = []
-    if not args.only or any("server".startswith(part) or part.startswith("server") for part in args.only):
+    if not args.only or any(part in "server" for part in args.only):
         servers = run_server(args, libraries, extra, generator, driver, core)
-        show(servers, ("thousand_per_s", "cpu_us_each", "peak_mb"))
+        show(servers)
     if not programs and not servers:
         raise driver.BenchError(f"no program matches {args.only}")
-    print("\n* larger than the difference between two sets of runs of the baseline; the rest is noise")
+    print("\n* a real difference: chance alone would show one this clear less than once in 1000 numbers")
     write_json(CACHE / "last.json", {"baseline": str(baseline), "candidate": str(candidate), "candidate_env": extra,
                                      "rows": programs + servers})
     print(f"Every run: {CACHE / 'last.json'}")

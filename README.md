@@ -66,8 +66,9 @@ benchmarks/bench.py programs --env RIMALLOC_ALLOW_THP=0 --only jq    # try a set
 ```
 
 This runs real programs (Python, jq, git, Perl, Ruby, SQLite, clang) and a web server at 1, 8
-and 16 threads, and reports cycles, peak memory and page faults. The baseline runs twice, so
-that a difference is marked only when it is larger than the baseline's from itself.
+and 16 threads, and reports cycles, peak memory and page faults. The baseline runs twice, and
+a difference is marked only if chance would show one as clear less than once in 1000 numbers;
+more `--rounds` find smaller ones. An option that the library does not know is an error.
 `bench.py screen` compares the synthetic workloads instead.
 
 ## Verification

@@ -163,7 +163,7 @@ def wrk_run(config, port, seconds, directory, name, pid):
                 samples.append({"seconds": time.monotonic() - start, **nginx.memory_cpu([pid])})
                 if time.monotonic() > start + seconds + 15:
                     raise TimeoutError("wrk timed out")
-                time.sleep(config.get("sample_secs", 1))
+                time.sleep(min(1, seconds / 20))
             if process.returncode:
                 raise ValueError(f"wrk exited {process.returncode}")
         finally:
@@ -269,7 +269,7 @@ def report(directory, manifest=None):
         writer.writeheader(); writer.writerows(rows)
     lines = [f"# TechEmpower axum webserver ({'complete' if complete else 'INCOMPLETE'})", "",
              f"Median of {manifest['controls']['repeats']} run(s) of {manifest['controls']['duration_secs']} s each. "
-             "Throughput ratio is allocator/Rust; below 1.0 favours Rust. Server PSS is sampled once a second. "
+             "Throughput ratio is allocator/Rust; below 1.0 favours Rust. Server PSS is sampled at least once a second. "
              "Local closed-loop wrk; not fixed-rate latency. Plaintext is pipelined 16 deep, where wrk latency is unreliable.", "",
              "| Scenario | Allocator | Requests/s | vs Rust | HTTP p99 ms | Peak server PSS MiB | Server CPU us/request |",
              "|---|---|---:|---:|---:|---:|---:|"]
@@ -300,12 +300,7 @@ def add_arguments(parser, positive, default_jobs):
 
 
 def cpu_sets(args, allowed):
-    physical = []; seen = set()
-    for cpu in allowed:
-        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-        identity = ((topology / "physical_package_id").read_text(), (topology / "core_id").read_text())
-        if identity not in seen:
-            physical.append(cpu); seen.add(identity)
+    physical = [cpus[0] for cpus in nginx.physical_cores(allowed)]
     automatic = physical if len(physical) >= 2 else allowed
     half = len(automatic) // 2
     return {"server_cpus": nginx.cpu_set(args.server_cpus) if args.server_cpus else automatic[:half],

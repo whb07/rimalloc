@@ -4,6 +4,7 @@
 
 use core::{fmt, str};
 
+use crate::allocator::config::STATS_ENABLED;
 use crate::allocator::options::write_diagnostic_message;
 use crate::allocator::os;
 use crate::allocator::page::{
@@ -271,20 +272,19 @@ pub(super) fn print(stats: &LocalStats) {
 
     if stats.pages.total != 0 {
         print_header("pages", out);
-        stat_print_ex(
-            &stats.page_committed,
-            "touched",
-            StatUnit::Bytes,
-            out,
-            Some(""),
-        );
+        if STATS_ENABLED {
+            // Only the total: nothing is subtracted when a page is freed.
+            stat_total_print(&stats.page_committed, "touched", AmountScale::Bytes(1), out);
+        }
         stat_print(&stats.pages, "pages", StatUnit::Count, out);
         stat_print(&stats.pages_abandoned, "abandoned", StatUnit::Count, out);
         stat_counter_print(&stats.pages_reclaim_on_alloc, "reclaima", out);
         stat_counter_print(&stats.pages_reclaim_on_free, "reclaimf", out);
         stat_counter_print(&stats.pages_reabandon_full, "reabandon", out);
-        stat_counter_print(&stats.pages_extended, "extended", out);
-        stat_counter_print(&stats.pages_retire, "retire", out);
+        if STATS_ENABLED {
+            stat_counter_print(&stats.pages_extended, "extended", out);
+            stat_counter_print(&stats.pages_retire, "retire", out);
+        }
         stat_average_print(
             stats.page_searches_count.total,
             stats.page_searches.total,

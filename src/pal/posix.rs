@@ -283,7 +283,8 @@ pub(crate) fn process_info_rusage(pinfo: &mut ProcessInfo) -> Option<sys::rusage
     }
     pinfo.utime = timeval_ms(&usage.ru_utime);
     pinfo.stime = timeval_ms(&usage.ru_stime);
-    pinfo.page_faults = usage.ru_majflt as usize;
+    // As Windows counts them: with and without reading from disk.
+    pinfo.page_faults = (usage.ru_minflt + usage.ru_majflt) as usize;
     Some(usage)
 }
 

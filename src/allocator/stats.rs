@@ -267,3 +267,15 @@ pub(super) fn process_info() -> ProcessInfo {
     pinfo.peak_rss = pinfo.peak_commit;
     pal::process_info(pinfo)
 }
+
+#[cfg(all(test, rimalloc_os_process))]
+mod tests {
+    #[test]
+    fn page_faults_include_memory_touched_for_the_first_time() {
+        let before = super::process_info().page_faults;
+        let touched = std::hint::black_box(vec![1u8; 4 << 20]);
+        let after = super::process_info().page_faults;
+        assert!(after > before, "{before} faults before, {after} after");
+        drop(touched);
+    }
+}

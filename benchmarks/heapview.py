@@ -4,6 +4,7 @@
     heapview.py -- git log --stat          run a program and sample it until it exits
     heapview.py --pid 1234                 one look at a running program
     heapview.py --pid 1234 --seconds 10    sample a running program
+    heapview.py --callers -- jq . file     also record which functions allocated the memory
     heapview.py --core FILE                look at a core dump
     heapview.py --pid 1234 --explain 0x7f5e10a4c040
                                            what an address in the program is; also with --core
@@ -13,6 +14,10 @@ Works on ordinary release builds: the library carries a table of its structure l
 (`src/allocator/inspect.rs`) and this reads the structures through /proc/PID/mem. The program
 is not slowed down, except for the moments it is stopped: with --freeze and --explain, and
 by --check to look again at pages that seem damaged.
+
+Child processes are sampled too, except those that end within a few milliseconds. If there are
+any, a list shows them, and the details are those of the largest program, or of the largest one
+with --program's text in its command.
 
 Three amounts are shown for the memory in allocator pages:
   handed out   the pages' whole block area
@@ -25,8 +30,9 @@ Reading a program that this did not start needs the same rights as a debugger: u
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import contextlib
+import ctypes
 import itertools
 import json
 import os
@@ -37,12 +43,14 @@ import subprocess
 import sys
 import time
 
+import callers
 import retention
 
 MAGIC = b"rimalloc-view-02"
 MIB = 1 << 20
 MAX_SAMPLES = 2000
 MAX_ROWS = 12
+MAX_PROGRAMS = 20
 AMOUNTS = ("handed_out", "touched", "in_use")
 # Counters worth showing as they grow; `--json` has every counter.
 EVENTS = {"new pages": "pages", "abandoned": "pages_abandoned",
@@ -78,14 +86,21 @@ class LiveMemory:
             raise OSError(f"short read at {address:#x}")
         return data
 
-    def regions(self) -> list[tuple[str, int, int]]:
-        """Private file-backed mappings, where the table can be: path, start and end."""
-        found = []
+    def mapped_files(self):
+        """The mappings of files: start, end, offset in the file, path, permissions."""
         for line in Path(f"/proc/{self.pid}/maps").read_text().splitlines():
             fields = line.split(maxsplit=5)
-            if len(fields) == 6 and fields[5].startswith("/") and fields[1][0] == "r" and fields[1][2:] == "-p":
-                found.append((fields[5], *(int(part, 16) for part in fields[0].split("-"))))
-        return found
+            if len(fields) == 6 and fields[5].startswith("/"):
+                start, end = (int(part, 16) for part in fields[0].split("-"))
+                yield start, end, int(fields[2], 16), fields[5], fields[1]
+
+    def mappings(self) -> list[tuple[int, int, int, str]]:
+        return [mapping[:4] for mapping in self.mapped_files()]
+
+    def regions(self) -> list[tuple[str, int, int]]:
+        """Private file-backed mappings, where the table can be: path, start and end."""
+        return [(path, start, end) for start, end, _, path, permissions in self.mapped_files()
+                if permissions[0] == "r" and permissions[2:] == "-p"]
 
     def thread_name(self, thread: int) -> str | None:
         try:
@@ -175,6 +190,9 @@ class CoreMemory:
         if not same:
             raise ViewError(f"{path} has changed since the core dump was made")
 
+    def mappings(self) -> list[tuple[int, int, int, str]]:
+        return self.mapped
+
     def regions(self) -> list[tuple[str, int, int]]:
         """Mapped files, where the table can be: first those in the dump, then the parts of
         programs and libraries that are not, because the process never changed them."""
@@ -245,8 +263,8 @@ class Reader:
     """Reads the allocator's structures. The program may change them at the same time, so
     records that make no sense are counted in `skipped` rather than trusted."""
 
-    def __init__(self, memory, layout: Layout):
-        self.memory, self.layout = memory, layout
+    def __init__(self, memory, layout: Layout, recorder: callers.Recorder | None = None):
+        self.memory, self.layout, self.recorder = memory, layout, recorder
         self.encoded = bool(layout.constants["encoded_free_lists"])
         fields = {name: at for name, at in layout.offsets["Page"].items() if name != "keys" or self.encoded}
         order = sorted(fields, key=fields.get)
@@ -496,6 +514,9 @@ def explain(reader: Reader, address: int) -> list[str]:
     if index < page["capacity"]:
         data = reader.memory.read(block, min(size, 64))
         lines += [f"  +{at:<4}  {data[at:at + 16].hex(' ', 8)}" for at in range(0, len(data), 16)]
+    if reader.recorder and (stack := reader.recorder.of_block(block, size)):
+        names = callers.name_addresses(set(stack), reader.memory.mappings())
+        lines += ["  allocated by", *(f"    {name}" for name in callers.condense(callers.interesting([name for at in stack for name in names[at]])))]
     return lines
 
 
@@ -539,13 +560,13 @@ def print_check(reader: Reader, pause=None) -> int:
 
 def describe(reader: Reader, state: dict) -> dict:
     """A snapshot with its totals, without the lists of pages and threads."""
-    return {"names": thread_names(reader.memory, state), **{key: state[key] for key in (
+    return {"callers": reader.recorder.live() if reader.recorder else None, "names": thread_names(reader.memory, state), **{key: state[key] for key in (
         "arenas", "counters", "huge_pages_on", "options", "skipped")}, **summarize(state, reader.layout)}
 
 
 def open_reader(memory) -> Reader | None:
     layout = Layout.find(memory)
-    return Reader(memory, layout) if layout else None
+    return Reader(memory, layout, callers.Recorder.find(memory)) if layout else None
 
 
 def thread_states(pid: int) -> set[str]:
@@ -578,11 +599,11 @@ def frozen(pid: int, wanted: bool = True):
 class Viewer:
     """Samples one process."""
 
-    def __init__(self, pid: int, freeze: bool):
+    def __init__(self, pid: int, freeze: bool, start: float | None = None):
         self.pid, self.freeze = pid, freeze
         self.memory = LiveMemory(pid)
         self.reader: Reader | None = None
-        self.start = time.monotonic()
+        self.start = time.monotonic() if start is None else start
 
     def sample(self) -> dict | None:
         """The state now, or None while there is nothing (consistent) to read."""
@@ -596,7 +617,7 @@ class Viewer:
                 if not state["counters"]["heaps.current"]:
                     return None  # not initialized yet
                 kernel = retention.sample(self.pid, "heapview")
-            described = describe(self.reader, state)
+                described = describe(self.reader, state)
             return {"pid": self.pid, "seconds": began - self.start, "read_seconds": time.monotonic() - began,
                     "kernel": kernel, **described}
         except (OSError, struct.error, ValueError):
@@ -607,24 +628,104 @@ class Viewer:
             return None
 
 
-def watch(viewer: Viewer, alive, interval: float, seconds: float | None) -> list[dict]:
-    """Sample while `alive()`, more slowly when reading takes long or the run does."""
-    samples: list[dict] = []
-    deadline = time.monotonic() + seconds if seconds else None
-    while alive() and (deadline is None or time.monotonic() < deadline):
-        began = time.monotonic()
+def family(pid: int) -> list[tuple[int, int]]:
+    """A process and its descendants, each with its parent, parents first."""
+    found = [(pid, 0)]
+    for parent, _ in found:
+        with contextlib.suppress(OSError):
+            for task in Path(f"/proc/{parent}/task").iterdir():
+                with contextlib.suppress(OSError):  # this thread just exited
+                    found += [(int(child), parent) for child in (task / "children").read_text().split()]
+    return found
+
+
+def command_line(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
+
+
+class Program:
+    """One program run by one process: a process that starts another program (`exec`) becomes a new one."""
+
+    def __init__(self, pid: int, parent: int, freeze: bool, interval: float, start: float):
+        self.pid, self.freeze, self.interval, self.start = pid, freeze, interval, start
+        self.command = command_line(pid)
+        # Until it starts its own program, a new process is a copy of its parent.
+        self.copy = bool(parent) and self.command == command_line(parent)
+        self.viewer: Viewer | None = None
+        self.samples: list[dict] = []
+        self.peak: dict = {}
+        self.due = self.misses = 0
+
+    @staticmethod
+    def identity(pid: int) -> tuple | None:
+        """What stays the same for as long as the process runs this program; None if it has ended."""
         try:
-            sample = viewer.sample()
-        except (FileNotFoundError, ProcessLookupError, ViewError):
-            break  # it exited; what is left of it until `alive` notices cannot be read
+            started = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            return pid, started, os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return None
+
+    def look(self) -> None:
+        """Take a sample if it is time, more slowly when that takes long or the run does."""
+        began = time.monotonic()
+        if began < self.due:
+            return
+        self.viewer = self.viewer or Viewer(self.pid, self.freeze, self.start)
+        sample = self.viewer.sample()
         if sample:
-            samples.append(sample)
-        if len(samples) > MAX_SAMPLES:
-            peak = max(samples, key=lambda s: s["kernel"]["rss_bytes"])
-            samples = [s for i, s in enumerate(samples) if i % 2 == 0 or s is peak]
-            interval *= 2
-        time.sleep(max(interval if sample else interval / 4, 9 * (time.monotonic() - began)))
-    return samples
+            self.misses, pause = 0, self.interval
+            self.add(sample)
+        else:
+            # Not started yet, or a program without rimalloc, which is not worth looking at often.
+            self.misses, pause = self.misses + 1, min(self.interval / 4 * 1.5**self.misses, 1)
+        self.due = time.monotonic() + max(pause, 9 * (time.monotonic() - began))
+
+    def add(self, sample: dict) -> None:
+        previous = [self.peak, *self.samples[-1:]]
+        self.samples.append(sample)
+        if not self.peak or sample["kernel"]["rss_bytes"] > self.peak["kernel"]["rss_bytes"]:
+            self.peak = sample
+        # Call stacks take much space and are only shown for these.
+        for old in previous:
+            if all(old is not kept for kept in (self.samples[0], self.peak, sample)):
+                old.pop("callers", None)
+        if len(self.samples) > MAX_SAMPLES:
+            self.samples = [s for i, s in enumerate(self.samples) if i % 2 == 0 or s is self.peak or s is sample]
+            self.interval *= 2
+
+
+def watch(root: int, alive, freeze: bool, interval: float, seconds: float | None, own_children: bool = False) -> list[Program]:
+    """Sample a process and its descendants while `alive()`, or until interrupted. `own_children`:
+    follow all descendants of this process, with those whose own parent has exited."""
+    programs: dict[tuple, Program] = {}
+    start = time.monotonic()
+    try:
+        while alive() and (seconds is None or time.monotonic() < start + seconds):
+            began = time.monotonic()
+            processes = family(os.getpid())[1:] if own_children else family(root)
+            pause = max(interval / 4, 9 * (time.monotonic() - began))
+            for pid, parent in processes:
+                identity = Program.identity(pid)
+                if identity is None:
+                    continue
+                if identity not in programs:
+                    programs[identity] = Program(pid, parent, freeze, interval, start)
+                try:
+                    programs[identity].look()
+                except (FileNotFoundError, ProcessLookupError):
+                    pass  # it exited; what is left of it until its parent notices cannot be read
+                except ViewError:
+                    if pid == root and not programs[identity].samples and Program.identity(pid):
+                        raise
+            time.sleep(pause)
+    except KeyboardInterrupt:
+        print("interrupted: this is what was seen until now", file=sys.stderr)
+    # Leave out copies of a parent that then started their own program.
+    last = {identity[:2]: program for identity, program in programs.items()}
+    return [program for identity, program in programs.items() if not program.copy or program is last[identity[:2]]]
 
 
 def megabytes(value: float) -> str:
@@ -665,6 +766,8 @@ def print_state(sample: dict) -> None:
     parts = ("size", "taken", "idle_used_before", "never_used", "waiting_for_purge")
     table("Arenas (MB)", ["arena", *(part.replace("_", " ") for part in parts)],
           [[arena["index"], *(megabytes(arena[part]) for part in parts)] for arena in sample["arenas"][:MAX_ROWS]])
+    if sample.get("callers"):
+        callers.print_callers("By caller, in use", sample)
     kernel = sample.get("kernel")
     if kernel:
         print(f"\nKernel: {megabytes(kernel['rss_bytes'])} MB resident, {megabytes(kernel['huge_bytes'])} MB of it in huge pages")
@@ -674,6 +777,22 @@ def print_state(sample: dict) -> None:
                                               for name, option in sample["options"].items()))
     if sample["skipped"]:
         print(f"{sample['skipped']} page records changed while they were read and are left out; --freeze avoids that")
+
+
+def print_programs(programs: list[Program], shown: Program) -> None:
+    """All programs that were sampled, each at its own peak."""
+    seen = sorted((program for program in programs if program.samples), key=lambda p: -p.peak["kernel"]["rss_bytes"])
+    hidden = seen[MAX_PROGRAMS:]
+    table("Programs, each at its own peak (MB)", ["program", "process", "from", "to", "resident", *(a.replace("_", " ") for a in AMOUNTS)],
+          [[("> " if program is shown else "  ") + (program.command if len(program.command) <= 60 else program.command[:57] + "..."),
+            program.pid, *(f"{program.samples[i]['seconds'] * 1e3:.0f} ms" for i in (0, -1)),
+            megabytes(program.peak["kernel"]["rss_bytes"]), *(megabytes(program.peak["total"][a]) for a in AMOUNTS)]
+           for program in seen[:MAX_PROGRAMS]],
+          f"and {len(hidden)} smaller ones" if hidden else "")
+    missed = Counter(Path(program.command.split(" ")[0]).name or "?" for program in programs if not program.samples)
+    if missed:
+        print("  not read, because they ended too soon or do not use rimalloc: "
+              + ", ".join(name + (f" ({count} times)" if count > 1 else "") for name, count in missed.most_common(MAX_ROWS)))
 
 
 def print_growth(first: dict, last: dict) -> None:
@@ -689,6 +808,8 @@ def print_growth(first: dict, last: dict) -> None:
     rows.sort(key=lambda row: -row[0])
     table("Growth from the first sample to the last, by block size (MB in use)",
           ["bytes", "first", "last", "growth", "blocks", "pages"], [row for _, row in rows[:MAX_ROWS]])
+    if last.get("callers"):
+        callers.print_callers("Growth from the first sample to the last, by caller", last, first)
 
 
 def print_timeline(samples: list[dict]) -> None:
@@ -731,6 +852,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--seconds", type=float, help="how long to sample (default: until exit; with --pid, once)")
     parser.add_argument("--interval-ms", type=float, default=20, help="time between samples; longer if reading is slow")
     parser.add_argument("--freeze", action="store_true", help="stop the program during each sample, for exact numbers")
+    parser.add_argument("--callers", type=int, nargs="?", const=callers.INTERVAL, metavar="BYTES",
+                        help="record the call stack of one allocation for every so many bytes (default %(const)s; 1 records "
+                             "every block). Needs a program that calls malloc or C++ new: in a Rust program that links rimalloc "
+                             "in, leave out #[global_allocator] for this. Makes the program slower")
+    parser.add_argument("--program", metavar="TEXT", help="show the details of the largest program with this in its command")
     parser.add_argument("--library", help="rimalloc .so to preload (default: build the working tree); "
                                           "'none' if the program has rimalloc linked in")
     parser.add_argument("--json", type=Path, help="write every sample to this file; counters that this build does not collect are 0")
@@ -740,11 +866,42 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("give a program to run, after --, or --pid, or --core")
     if (args.explain is not None or args.check) and args.command:
         parser.error("--explain and --check need --pid or --core")
+    if args.callers is not None and not (args.command and args.callers > 0):
+        parser.error("--callers needs a positive number, and a program to run, after --")
     return args
 
 
+def preload(args: argparse.Namespace) -> dict[str, str]:
+    """The environment for the program to run."""
+    libraries, environment = [], dict(os.environ)
+    if args.callers:
+        libraries.append(str(callers.build()))
+        environment["HEAPVIEW_INTERVAL"] = str(args.callers)
+    if args.library != "none":
+        if args.library is None:
+            import bench
+            args.library = bench.build(bench.default_jobs(), harness=False)["rust_library"]
+        libraries.append(str(Path(args.library).resolve(strict=True)))
+    if libraries:
+        environment["LD_PRELOAD"] = ":".join(libraries)
+    return environment
+
+
+def run_command(args: argparse.Namespace) -> tuple[list[Program], int]:
+    """Run a program and sample it and its children until it ends."""
+    # A child whose own parent exits becomes a child of this process, and can still be read.
+    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+    process = subprocess.Popen(args.command, env=preload(args))
+    try:
+        programs = watch(process.pid, lambda: process.poll() is None, args.freeze, args.interval_ms / 1e3, args.seconds, True)
+        return programs, process.wait()
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+
+
 def run(args: argparse.Namespace) -> int:
-    code, once = 0, False
     if args.core or args.check or args.explain is not None:
         memory = CoreMemory(args.core) if args.core else LiveMemory(args.pid)
         with contextlib.closing(memory), frozen(args.pid, args.explain is not None and not args.core):
@@ -756,38 +913,43 @@ def run(args: argparse.Namespace) -> int:
                 return 0
             if args.check:
                 return print_check(reader, None if args.core else lambda: frozen(args.pid))
-            samples, once = [describe(reader, reader.snapshot())], True
-    elif args.pid:
+            samples = [describe(reader, reader.snapshot())]
+        return show(args, samples)
+    if args.pid and args.seconds is None:
         viewer = Viewer(args.pid, args.freeze)
-        once = args.seconds is None
-        if once:
-            samples = list(itertools.islice(filter(None, (viewer.sample() for _ in range(20))), 1))
-        else:
-            samples = watch(viewer, lambda: True, args.interval_ms / 1e3, args.seconds)
+        return show(args, list(itertools.islice(filter(None, (viewer.sample() for _ in range(20))), 1)))
+    code = 0
+    if args.pid:
+        programs = watch(args.pid, lambda: Program.identity(args.pid), args.freeze, args.interval_ms / 1e3, args.seconds)
     else:
-        environment = dict(os.environ)
-        if args.library != "none":
-            if args.library is None:
-                import bench
-                args.library = bench.build(bench.default_jobs(), harness=False)["rust_library"]
-            environment["LD_PRELOAD"] = str(Path(args.library).resolve(strict=True))
-        process = subprocess.Popen(args.command, env=environment)
-        try:
-            samples = watch(Viewer(process.pid, args.freeze), lambda: process.poll() is None,
-                            args.interval_ms / 1e3, args.seconds)
-            code = process.wait()
-        except BaseException:
-            process.kill()
-            process.wait()
-            raise
+        programs, code = run_command(args)
+        code = 128 - code if code < 0 else code  # ended by a signal: as shells report it
         if code:
             print(f"note: the program exited with status {code}", file=sys.stderr)
+    seen = [program for program in programs if program.samples and (args.program or "") in program.command]
+    if not seen:
+        raise ViewError(f"no program with {args.program!r} in its command was read" if args.program else NOT_FOUND)
+    shown = max(seen, key=lambda program: (bool(args.pid) and not args.program and program.pid == args.pid,
+                                           program.peak["kernel"]["rss_bytes"]))
+    everything = [{"program": program.command, **sample} for program in programs for sample in program.samples] if args.json else []
+    if len(programs) > 1:
+        print_programs(programs, shown)
+        print(f"\n=== {shown.command} ===")
+    return show(args, shown.samples, everything) or code
+
+
+def show(args: argparse.Namespace, samples: list[dict], everything: list[dict] | None = None) -> int:
     if not samples:
         raise ViewError(NOT_FOUND)
+    callers.resolve(samples)
     if args.json:
-        args.json.write_text(json.dumps(samples) + "\n")
-    print_state(samples[0]) if once else print_timeline(samples)
-    return code
+        callers.resolve(everything or [])
+        args.json.write_text(json.dumps(everything or samples) + "\n")
+    if args.callers and not any(sample["callers"]["callers"] for sample in samples if sample.get("callers")):
+        print("\nNo allocation of this program was recorded: it is too small for this --callers interval, or it does not "
+              "call malloc or C++ new")
+    print_state(samples[0]) if args.core or args.pid and args.seconds is None else print_timeline(samples)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

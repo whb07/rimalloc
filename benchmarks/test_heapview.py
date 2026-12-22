@@ -1,5 +1,6 @@
 """Check the viewer against a program whose allocations are known exactly."""
 import contextlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -130,6 +131,20 @@ int main(int argc, char** argv) {
 }
 """
 
+# Holds so many megabytes for so many milliseconds.
+HOLD = r"""
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char** argv) {
+  (void)argc;
+  for (int i = 0; i < atoi(argv[1]) * 1000; i++) memset(malloc(1000), 1, 1000);
+  usleep(atoi(argv[2]) * 1000);
+  return 0;
+}
+"""
+
 # Keeps starting and ending threads that allocate and free, also each other's blocks.
 BUSY = r"""
 #include <pthread.h>
@@ -197,8 +212,8 @@ class KnownProgram(unittest.TestCase):
         cls.directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.directory.cleanup)
         root = Path(cls.directory.name)
-        cls.program, cls.damage, cls.busy = (
-            compile_c(root, name, source) for name, source in (("program", PROGRAM), ("damage", DAMAGE), ("busy", BUSY)))
+        cls.program, cls.damage, cls.busy, cls.hold = (compile_c(root, name, source) for name, source in (
+            ("program", PROGRAM), ("damage", DAMAGE), ("busy", BUSY), ("hold", HOLD)))
         library = Path(os.environ.get("HEAPVIEW_LIBRARY") or bench.build(bench.default_jobs(), harness=False)["rust_library"])
         stripped = root / "librenamed.so"
         subprocess.run(["strip", "-s", library, "-o", stripped], check=True)
@@ -282,7 +297,8 @@ class KnownProgram(unittest.TestCase):
                     while heapview.thread_states(process.pid) != {"Z"}:
                         time.sleep(.001)
                 return True
-            self.assertEqual(len(heapview.watch(heapview.Viewer(process.pid, False), alive, .001, 5)), 1)
+            program, = heapview.watch(process.pid, alive, False, .001, 5)
+            self.assertEqual(len(program.samples), 1)
 
     def test_addresses_are_explained(self):
         for name, library in (("built", self.libraries["built"]), ("encoded free lists", secure_library())):
@@ -354,6 +370,41 @@ class KnownProgram(unittest.TestCase):
                     finally:
                         with contextlib.suppress(ProcessLookupError):
                             os.kill(pid, signal.SIGKILL)
+
+    def view(self, *arguments, interrupt_after: float | None = None) -> tuple[str, list[dict]]:
+        """Run the viewer itself; returns what it prints and its samples."""
+        written = Path(self.directory.name) / "samples.json"
+        with subprocess.Popen([sys.executable, heapview.__file__, "--library", self.libraries["built"], "--json", written, *arguments],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True) as process:
+            if interrupt_after is not None:
+                time.sleep(interrupt_after)
+                os.killpg(process.pid, signal.SIGINT)  # as Ctrl-C does
+            output, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0 if interrupt_after is None else 130, errors)
+        return output, json.loads(written.read_text())
+
+    def test_child_processes_are_sampled(self):
+        # A job in the background, one whose parent is gone, and a program that replaces the shell.
+        script = f"{self.hold} 30 400 & ({self.hold} 20 400 &); exec {self.hold} 10 600"
+        output, samples = self.view("--", "sh", "-c", script)
+        peaks: dict[str, float] = {}
+        for sample in samples:
+            command = sample["program"].replace(str(self.hold), "hold")
+            peaks[command] = max(peaks.get(command, 0), sample["total"]["in_use"] / 1e6)
+        for megabytes in (30, 20, 10):
+            peak, = (peak for command, peak in peaks.items() if command.startswith(f"hold {megabytes} "))
+            self.assertTrue(megabytes <= peak < megabytes * 1.1, peaks)
+        self.assertIn(f"=== {self.hold} 30 400 ===", output)  # the largest
+        # What the shell was before each program started is not a program of its own.
+        self.assertLessEqual(len(peaks), 4, peaks)
+
+        output, _ = self.view("--program", " 20 ", "--", "sh", "-c", script)
+        self.assertIn(f"=== {self.hold} 20 400 ===", output)
+
+    def test_ctrl_c_shows_what_was_seen(self):
+        output, samples = self.view("--", self.hold, "15", "20000", interrupt_after=1.5)
+        self.assertGreater(len(samples), 3)
+        self.assertIn("At the peak", output)
 
     def test_changed_options_are_shown(self):
         with started(self.damage, "none", library=self.libraries["built"], RIMALLOC_PURGE_DELAY="-1") as (process, _):

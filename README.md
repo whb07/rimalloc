@@ -48,15 +48,24 @@ the rest follows `RIMALLOC_PURGE_DELAY` (milliseconds, default 1000).
 `benchmarks/heapview.py` shows how much memory a running program was handed, has touched
 and has in use, by page kind, block size, thread and arena, over time and at its peak,
 which block sizes grew, and which options are not at their defaults. It reads ordinary
-release builds from outside, so the program runs at full speed.
+release builds from outside, so the program runs at full speed. Child processes are included.
 
 ```sh
 benchmarks/heapview.py -- git log --stat                 # preloads a build of this tree
 benchmarks/heapview.py --library none -- ./my-program    # rimalloc is linked in
+benchmarks/heapview.py --callers -- ./my-program         # which functions allocated the memory?
 sudo benchmarks/heapview.py --pid 1234 --seconds 10
 benchmarks/heapview.py --core FILE --explain 0x7f5e10a4c040   # which block is this, is it free?
 benchmarks/heapview.py --core FILE --check               # writes to freed blocks, double frees
 ```
+
+`--callers` preloads a small library that records the call stacks of a sample of the
+allocations, one for every 64 KiB; the program then takes 5 to 25% more CPU time. `--callers 1`
+records every block, which can take 30 times as long, and `--explain` then names the caller of
+any block. The library sees calls of `malloc` and C++ `new`, so leave out `#[global_allocator]`
+in a Rust program for this. To look at a service while it runs, or at its core dump, start it
+with `LD_PRELOAD=target/heapview/librimalloc-callers.so:librimalloc.so` (built by the first
+`--callers`) and use `--pid` or `--core`.
 
 ## Comparing two builds (Linux)
 

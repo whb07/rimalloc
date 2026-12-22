@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use crate::allocator::alloc::GuardedSampler;
 use crate::allocator::arena::meta;
 use crate::allocator::options::{self, error_message};
-use crate::allocator::page::PROCESS_MULTI_THREADED;
+use crate::allocator::page::note_other_thread;
 use crate::allocator::scalar::DiagnosticError;
 use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr, Tld, TldPtr, create_theap};
 use crate::allocator::thread_local;
@@ -194,7 +194,7 @@ fn tld_alloc_non_main<P: Pal>() -> Option<TldPtr> {
             tld,
             Tld::new_for_thread::<P>(thread_seq, main_subproc, alloc.memid),
         );
-        PROCESS_MULTI_THREADED.store(true, Ordering::Relaxed);
+        note_other_thread();
         Some(TldPtr::new_unchecked(tld))
     }
 }

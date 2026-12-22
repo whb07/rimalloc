@@ -87,11 +87,22 @@ impl<'h> FullPage<'h> {
     }
 }
 
-/// Set once a thread other than the main thread initializes its allocator state
-/// (Rust-only). Until then no other thread can reclaim an abandoned page, so full pages
-/// stay in their owner's full queue, where the owner's next free returns them without atomics.
+/// Set once a thread other than the main thread initializes its allocator state or frees a
+/// block of a page it does not own (Rust-only). Until then full pages stay in their owner's
+/// full queue, where the owner's next free returns them without atomics. A free by another
+/// thread does not take a page off that queue, so the owner must stop keeping pages there.
 pub(crate) static PROCESS_MULTI_THREADED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// Record that a thread other than a page's owner uses the allocator.
+#[inline(always)]
+pub(crate) fn note_other_thread() {
+    use core::sync::atomic::Ordering::Relaxed;
+    // Read first: every remote free runs this, and a store would contend.
+    if !PROCESS_MULTI_THREADED.load(Relaxed) {
+        PROCESS_MULTI_THREADED.store(true, Relaxed);
+    }
+}
 
 impl HeapToken<'_> {
     /// Abandon the full pages a theap kept while the process had one thread, as C would have when they

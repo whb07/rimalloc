@@ -601,7 +601,8 @@ class KnownProgram(unittest.TestCase):
         # A new counter must get an explanation, or a reason not to have one.
         self.assertEqual(decisions.shown() | decisions.NOT_SHOWN, set(counters))
         self.assertFalse(decisions.shown() & decisions.NOT_SHOWN)
-        self.assertTrue(0 < counters["remote_list_blocks_scanned"] <= 20000)
+        # Every block that the other thread freed, and one for each page that a thread took over by freeing it.
+        self.assertTrue(0 < counters["remote_list_blocks_scanned"] <= 20000 + counters["abandoned_reclaim_success"])
         # Each attempt ends in one way.
         for whole, start in (("abandoned_reclaim_attempts", "abandoned_reclaim_"), ("reabandon_attempts", "reabandon_")):
             self.assertEqual(sum(count for name, count in counters.items() if name.startswith(start) and name != whole), counters[whole])

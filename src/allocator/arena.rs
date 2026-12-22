@@ -27,7 +27,8 @@ use crate::allocator::page::{
 use crate::allocator::page_map;
 use crate::allocator::ptr::ptr_is_aligned;
 use crate::allocator::scalar::{
-    Alignment, ArenaIndex, BlockSize, DiagnosticError, NumaNode, ReservedBlockCount, SliceCount,
+    Alignment, ArenaIndex, BlockSize, DiagnosticError, NumaNode, PageCapacity, ReservedBlockCount,
+    SliceCount,
 };
 use crate::allocator::thread_heap::{HeapToken, ThreadHeapLocal, ThreadScope};
 use crate::allocator::tracking;
@@ -1345,12 +1346,6 @@ impl HeapToken<'_> {
         alloc_debug_assert!(fresh.is_abandoned());
         alloc_debug_assert!(fresh.is_owned());
 
-        if crate::pal::HAS_TRANSPARENT_HUGE_PAGES && memid.is_arena() {
-            // The TLD names the subprocess whose arena served this published
-            // page, and rollback is no longer possible past registration.
-            self.tld().subproc().thp_pages_added(alloc_size);
-        }
-
         Some(registered.publish())
     }
 }
@@ -1662,9 +1657,6 @@ impl AllFreePage<'_, Abandoned> {
         let full_size = page_ptr.live().full_size().get();
         let memid = page_ptr.memid();
         let is_arena = arena_membership.is_some();
-        if crate::pal::HAS_TRANSPARENT_HUGE_PAGES && is_arena {
-            thp_pages_removed(full_size);
-        }
         if let Some(membership) = arena_membership {
             let arena = membership.arena();
             let range = membership.range();
@@ -1753,15 +1745,35 @@ impl OwnedAbandonedPage<Published> {
 }
 
 // Lazy transparent huge pages (Rust-only).
-/// Arena page bytes in use above which huge pages are requested.
-const THP_ARENA_THRESHOLD: usize = 32 * MIB;
+/// Arena memory brought into use above which huge pages are requested.
+const THP_ARENA_THRESHOLD: usize = 8 * MIB;
 
-static ARENA_PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Arena memory brought into use so far, as [`thp_newly_used`] counts it. It only grows:
+/// using memory again causes no page faults that huge pages could save.
+static ARENA_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static THP_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// The size of a huge page.
 const THP_REGION_SIZE: usize = 2 * MIB;
 const THP_REGION_SLICES: usize = THP_REGION_SIZE / ARENA_SLICE_SIZE;
+
+/// How many bytes count as brought into use when a page of `size` bytes, in memory never
+/// used before, grows from `before` to `after` of its `reserved` blocks.
+///
+/// A page counts once all its blocks are in use. Each thread holds a partly used page of
+/// every size it allocates, so counting pages as they are handed out would give a server
+/// with many threads huge pages that stay mostly empty. A page larger than a huge page
+/// counts a quarter at once: only a few of the regions already in use when huge pages are
+/// requested are converted.
+const fn thp_newly_used(size: usize, before: usize, after: usize, reserved: usize) -> usize {
+    if size > THP_REGION_SIZE && reserved > 1 {
+        if before == 0 { size / 4 } else { 0 }
+    } else if after == reserved {
+        size
+    } else {
+        0
+    }
+}
 
 impl ArenaRef {
     /// Turn the 2 MiB regions of this arena whose slices have all been handed out
@@ -1835,20 +1847,21 @@ impl Subproc {
         }
     }
 
-    /// Count `bytes` of arena pages handed out, and arm huge pages on first crossing the threshold.
-    fn thp_pages_added(&'static self, bytes: usize) {
+    /// Count `bytes` of arena memory brought into use, and arm huge pages on first crossing the
+    /// threshold.
+    fn thp_bytes_used(&'static self, bytes: usize) {
         // Once armed the count is no longer needed.
-        if THP_ARMED.load(Ordering::Relaxed) {
+        if bytes == 0 || THP_ARMED.load(Ordering::Relaxed) {
             return;
         }
-        let prev = ARENA_PAGE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        let prev = ARENA_USED_BYTES.fetch_add(bytes, Ordering::Relaxed);
         if prev + bytes < THP_ARENA_THRESHOLD {
             return;
         }
         // Only the threshold crossing (`prev < THP_ARENA_THRESHOLD`) needs a
         // `SeqCst` fence against a concurrent `Config::set_allow_thp(true)` ->
         // `on_thp_enabled()`; once already above the threshold, `on_thp_enabled()`
-        // observes `ARENA_PAGE_BYTES >= THP_ARENA_THRESHOLD` directly.
+        // observes `ARENA_USED_BYTES >= THP_ARENA_THRESHOLD` directly.
         if prev < THP_ARENA_THRESHOLD {
             core::sync::atomic::fence(Ordering::SeqCst);
         }
@@ -1859,7 +1872,26 @@ impl Subproc {
     }
 }
 
-/// Arm transparent huge pages immediately if THP is enabled after live arena
+impl ThreadHeapLocal<'_> {
+    /// Count what `page` brings into use by growing from `before` blocks to its capacity.
+    pub(crate) fn thp_page_extended(self, page: HeldPage<'_>, before: PageCapacity) {
+        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES {
+            return;
+        }
+        let memid = page.memid();
+        if memid.is_arena() && memid.initially_zero() {
+            let reserved = page.reserved().as_usize();
+            self.tld().subproc().thp_bytes_used(thp_newly_used(
+                reserved * page.block_size().get(),
+                before.as_usize(),
+                page.capacity().as_usize(),
+                reserved,
+            ));
+        }
+    }
+}
+
+/// Arm transparent huge pages immediately if THP is enabled after arena
 /// usage has already crossed [`THP_ARENA_THRESHOLD`].
 pub(crate) fn on_thp_enabled() {
     if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES || THP_ARMED.load(Ordering::Relaxed) {
@@ -1867,24 +1899,21 @@ pub(crate) fn on_thp_enabled() {
     }
     core::sync::atomic::fence(Ordering::SeqCst);
     if !options::thp_policy().is_enabled()
-        || ARENA_PAGE_BYTES.load(Ordering::Relaxed) < THP_ARENA_THRESHOLD
+        || ARENA_USED_BYTES.load(Ordering::Relaxed) < THP_ARENA_THRESHOLD
     {
         return;
     }
     crate::allocator::init::current_subproc().arm_thp_arenas();
 }
 
-/// Count `bytes` of arena pages returned.
-fn thp_pages_removed(bytes: usize) {
-    if !THP_ARMED.load(Ordering::Relaxed) {
-        ARENA_PAGE_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-    }
-}
-
 #[cfg(test)]
 mod claim_tests {
     use super::*;
     use crate::allocator::arena::Arena;
+    #[cfg(rimalloc_os_process)]
+    use crate::allocator::init::tests::is_child_running;
+    #[cfg(rimalloc_os_process)]
+    use crate::allocator::page::bins::bin_block_size;
     use crate::internal::bitmap::{BinnedBitmap, Bitmap, TestBinnedBitmap, TestBitmap};
     use core::mem::MaybeUninit;
     use core::ptr;
@@ -2146,7 +2175,7 @@ mod claim_tests {
         }
     }
 
-    /// Handing out arena pages past the threshold arms huge pages (arming is one-way, so this
+    /// Using arena memory past the threshold arms huge pages (arming is one-way, so this
     /// holds whatever other tests in the process have allocated).
     #[test]
     fn arena_pages_past_the_threshold_arm_huge_pages() {
@@ -2157,14 +2186,83 @@ mod claim_tests {
         options.set_enabled(crate::allocator::options::OptionId::AllowThp, true);
         // SAFETY: each block is allocated and freed once on this thread.
         unsafe {
-            let blocks: [_; 16] =
-                core::array::from_fn(|_| crate::allocator::alloc::malloc(THP_ARENA_THRESHOLD / 8));
+            // Blocks that reuse what other tests freed count for nothing, so keep going.
+            let mut blocks = std::vec::Vec::new();
+            while !THP_ARMED.load(Ordering::Relaxed) && blocks.len() < 512 {
+                blocks.push(crate::allocator::alloc::malloc(THP_ARENA_THRESHOLD / 8));
+                assert!(!blocks.last().unwrap().is_null());
+            }
+            assert!(THP_ARMED.load(Ordering::Relaxed));
+            for p in blocks {
+                crate::allocator::free::free(p);
+            }
+        }
+    }
+
+    /// Pages that were handed out but barely used do not arm huge pages, however many there
+    /// are; memory that is filled does.
+    #[cfg(rimalloc_os_process)]
+    #[test]
+    fn huge_pages_wait_for_memory_in_use() {
+        const TEST: &str = "allocator::arena::claim_tests::huge_pages_wait_for_memory_in_use";
+        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES
+            || !is_child_running(
+                "RIMALLOC_THP_USE_TEST_CHILD",
+                TEST,
+                &[("RIMALLOC_ALLOW_THP", "1")],
+            )
+        {
+            return;
+        }
+
+        const THREADS: usize = 24;
+        // The first bins, whose pages hold many more blocks than are linked at a time.
+        const BINS: usize = 27;
+        const { assert!(THREADS * BINS * ARENA_SLICE_SIZE > 4 * THP_ARENA_THRESHOLD) };
+        let all_hold = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    // SAFETY: each block is freed once, by the thread that allocated it.
+                    unsafe {
+                        let blocks: [_; BINS] = core::array::from_fn(|i| {
+                            crate::allocator::alloc::malloc(bin_block_size(i + 1))
+                        });
+                        assert!(blocks.iter().all(|p| !p.is_null()));
+                        all_hold.wait();
+                        for p in blocks {
+                            crate::allocator::free::free(p);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(!THP_ARMED.load(Ordering::Relaxed));
+
+        // SAFETY: each block is freed once on this thread.
+        unsafe {
+            let blocks: std::vec::Vec<_> = (0..2 * THP_ARENA_THRESHOLD / 1024)
+                .map(|_| crate::allocator::alloc::malloc(1024))
+                .collect();
             assert!(blocks.iter().all(|p| !p.is_null()));
             assert!(THP_ARMED.load(Ordering::Relaxed));
             for p in blocks {
                 crate::allocator::free::free(p);
             }
         }
+    }
+
+    #[test]
+    fn a_page_counts_as_used_when_it_is_full_or_larger_than_a_huge_page() {
+        let small = ARENA_SLICE_SIZE;
+        assert_eq!(thp_newly_used(small, 0, 4, 64), 0);
+        assert_eq!(thp_newly_used(small, 60, 64, 64), small);
+        assert_eq!(thp_newly_used(small, 0, 64, 64), small);
+        let large = 2 * THP_REGION_SIZE;
+        assert_eq!(thp_newly_used(large, 0, 1, 8), large / 4);
+        assert_eq!(thp_newly_used(large, 7, 8, 8), 0);
+        // A block with a page to itself is in use as a whole.
+        assert_eq!(thp_newly_used(large, 0, 1, 1), large);
     }
 
     /// Arming collapses only regions whose slices are all in use, which an arena's own
@@ -2181,55 +2279,43 @@ mod claim_tests {
         }
     }
 
-    #[cfg(not(miri))]
+    #[cfg(rimalloc_os_process)]
     #[test]
     fn thp_armed_waits_for_allow_thp_and_arms_when_enabled() {
-        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES {
-            return;
-        }
-        const CHILD_ENV: &str = "RIMALLOC_THP_LATCH_TEST_CHILD";
-        const TEST_NAME: &str =
+        const TEST: &str =
             "allocator::arena::claim_tests::thp_armed_waits_for_allow_thp_and_arms_when_enabled";
-
-        if std::env::var_os(CHILD_ENV).is_some() {
-            options::init();
-            assert!(!options::thp_policy().is_enabled());
-            assert!(!THP_ARMED.load(Ordering::Acquire));
-
-            // Ensure at least one real arena exists before crossing the threshold
-            // so `arm_thp_arenas()` invokes `pal::thp_enable` on a live mapping.
-            let layout = core::alloc::Layout::from_size_align(64, 8).unwrap();
-            let block = crate::Rimalloc.allocate(layout).unwrap();
-            let subproc = crate::allocator::init::current_subproc();
-            assert!(subproc.arena_count(Ordering::Acquire) > 0);
-
-            // Crossing the threshold while `allow_thp == 0` must not latch `THP_ARMED`.
-            subproc.thp_pages_added(THP_ARENA_THRESHOLD);
-            assert!(!THP_ARMED.load(Ordering::Acquire));
-
-            // Enabling THP afterwards must arm immediately because live arena bytes
-            // already reached the threshold.
-            crate::Config::set_allow_thp(true);
-            assert!(THP_ARMED.load(Ordering::Acquire));
-
-            // SAFETY: `block` was allocated above with `layout`.
-            unsafe { crate::Rimalloc.deallocate(block.cast(), layout) };
+        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES
+            || !is_child_running(
+                "RIMALLOC_THP_LATCH_TEST_CHILD",
+                TEST,
+                &[("RIMALLOC_ALLOW_THP", "0")],
+            )
+        {
             return;
         }
 
-        let current_exe = std::env::current_exe().expect("current test executable path");
-        let status = std::process::Command::new(current_exe)
-            .arg("--exact")
-            .arg(TEST_NAME)
-            .arg("--nocapture")
-            .env(CHILD_ENV, "1")
-            .env("RIMALLOC_ALLOW_THP", "0")
-            .status()
-            .expect("run THP latch child process");
-        assert!(
-            status.success(),
-            "THP latch child process failed with status {status}"
-        );
+        options::init();
+        assert!(!options::thp_policy().is_enabled());
+        assert!(!THP_ARMED.load(Ordering::Acquire));
+
+        // Ensure at least one real arena exists before crossing the threshold
+        // so `arm_thp_arenas()` invokes `pal::thp_enable` on a live mapping.
+        let layout = core::alloc::Layout::from_size_align(64, 8).unwrap();
+        let block = crate::Rimalloc.allocate(layout).unwrap();
+        let subproc = crate::allocator::init::current_subproc();
+        assert!(subproc.arena_count(Ordering::Acquire) > 0);
+
+        // Crossing the threshold while `allow_thp == 0` must not latch `THP_ARMED`.
+        subproc.thp_bytes_used(THP_ARENA_THRESHOLD);
+        assert!(!THP_ARMED.load(Ordering::Acquire));
+
+        // Enabling THP afterwards must arm immediately because arena usage
+        // has already reached the threshold.
+        crate::Config::set_allow_thp(true);
+        assert!(THP_ARMED.load(Ordering::Acquire));
+
+        // SAFETY: `block` was allocated above with `layout`.
+        unsafe { crate::Rimalloc.deallocate(block.cast(), layout) };
     }
 
     /// Runs `test` with a subprocess and a heap of their own, so that it can

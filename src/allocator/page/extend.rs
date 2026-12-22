@@ -200,6 +200,7 @@ impl ThreadHeapLocal<'_> {
             }
         }
         unsafe { page_ptr.add_capacity(extend as u16) };
+        self.thp_page_extended(page_ptr, capacity);
         model_event!(
             Extend,
             page_ptr.ptr().as_ptr().addr(),

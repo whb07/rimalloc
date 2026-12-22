@@ -1544,10 +1544,10 @@ fn broken_try_purge_arenas_rearm_without_seqcst_leaves_stale_deadline() {
 
 const THP_MODEL_THRESHOLD: usize = 32;
 
-/// Loom mirror of `Subproc::thp_pages_added`, `thp_pages_removed`, and
-/// `on_thp_enabled` (`src/allocator/arena.rs`).
+/// Loom mirror of `Subproc::thp_bytes_used` and `on_thp_enabled`
+/// (`src/allocator/arena.rs`).
 struct ThpModelState {
-    arena_page_bytes: LoomAtomicUsize,
+    arena_used_bytes: LoomAtomicUsize,
     allow_thp: LoomAtomicBool,
     thp_armed: LoomAtomicBool,
 }
@@ -1555,18 +1555,18 @@ struct ThpModelState {
 impl ThpModelState {
     fn new() -> Self {
         Self {
-            arena_page_bytes: LoomAtomicUsize::new(0),
+            arena_used_bytes: LoomAtomicUsize::new(0),
             allow_thp: LoomAtomicBool::new(false),
             thp_armed: LoomAtomicBool::new(false),
         }
     }
 
-    fn pages_added(&self, bytes: usize) {
+    fn bytes_used(&self, bytes: usize) {
         if self.thp_armed.load(LoomOrdering::Relaxed) {
             return;
         }
         let prev = self
-            .arena_page_bytes
+            .arena_used_bytes
             .fetch_add(bytes, LoomOrdering::Relaxed);
         if prev + bytes < THP_MODEL_THRESHOLD {
             return;
@@ -1580,18 +1580,11 @@ impl ThpModelState {
         let _ = self.thp_armed.swap(true, LoomOrdering::AcqRel);
     }
 
-    fn pages_removed(&self, bytes: usize) {
-        if !self.thp_armed.load(LoomOrdering::Relaxed) {
-            self.arena_page_bytes
-                .fetch_sub(bytes, LoomOrdering::Relaxed);
-        }
-    }
-
     fn on_thp_enabled(&self) {
         if !self.thp_armed.load(LoomOrdering::Relaxed) {
             loom_fence(LoomOrdering::SeqCst);
             if self.allow_thp.load(LoomOrdering::Relaxed)
-                && self.arena_page_bytes.load(LoomOrdering::Relaxed) >= THP_MODEL_THRESHOLD
+                && self.arena_used_bytes.load(LoomOrdering::Relaxed) >= THP_MODEL_THRESHOLD
             {
                 let _ = self.thp_armed.swap(true, LoomOrdering::AcqRel);
             }
@@ -1599,11 +1592,11 @@ impl ThpModelState {
     }
 }
 
-/// Covers `Subproc::thp_pages_added` (using `Relaxed` `fetch_add` and emitting a
+/// Covers `Subproc::thp_bytes_used` (using `Relaxed` `fetch_add` and emitting a
 /// `SeqCst` fence only on the `prev < THRESHOLD <= prev + bytes` crossing)
 /// racing against `Config::set_allow_thp(true)` -> `on_thp_enabled()` and steady-state
-/// allocations above the threshold: whenever `allow_thp` is enabled and live bytes
-/// remain at or above `THRESHOLD`, `thp_armed` is guaranteed to latch.
+/// allocations above the threshold: whenever `allow_thp` is enabled and used bytes
+/// are at or above `THRESHOLD`, `thp_armed` is guaranteed to latch.
 #[test]
 fn thp_threshold_crossing_fences_only_on_crossing_and_never_misses_arm() {
     loom::model(|| {
@@ -1615,8 +1608,8 @@ fn thp_threshold_crossing_fences_only_on_crossing_and_never_misses_arm() {
         let crossed_and_steady = {
             let state = LoomArc::clone(&state);
             thread::spawn(move || {
-                state.pages_added(THP_MODEL_THRESHOLD);
-                state.pages_added(8);
+                state.bytes_used(THP_MODEL_THRESHOLD);
+                state.bytes_used(8);
             })
         };
 
@@ -1637,50 +1630,7 @@ fn thp_threshold_crossing_fences_only_on_crossing_and_never_misses_arm() {
 
         assert!(
             state.thp_armed.load(LoomOrdering::Acquire),
-            "THP failed to arm despite allow_thp=true and arena_page_bytes >= THRESHOLD"
+            "THP failed to arm despite allow_thp=true and arena_used_bytes >= THRESHOLD"
         );
     });
-}
-
-/// Covers `thp_pages_added` + `thp_pages_removed` churn (both staying above
-/// `THRESHOLD` via `2*T -> T` without re-fencing and dipping `T -> 0 -> T` with
-/// a fresh crossing fence) against concurrent `on_thp_enabled()`.
-#[test]
-fn thp_remove_churn_above_and_across_threshold_never_misses_arm() {
-    for dip_below in [false, true] {
-        loom::model(move || {
-            let state = LoomArc::new(ThpModelState::new());
-
-            let churn = {
-                let state = LoomArc::clone(&state);
-                thread::spawn(move || {
-                    if dip_below {
-                        state.pages_added(THP_MODEL_THRESHOLD);
-                        state.pages_removed(THP_MODEL_THRESHOLD);
-                        state.pages_added(THP_MODEL_THRESHOLD);
-                    } else {
-                        state.pages_added(THP_MODEL_THRESHOLD);
-                        state.pages_added(THP_MODEL_THRESHOLD);
-                        state.pages_removed(THP_MODEL_THRESHOLD);
-                    }
-                })
-            };
-
-            let enabler = {
-                let state = LoomArc::clone(&state);
-                thread::spawn(move || {
-                    state.allow_thp.store(true, LoomOrdering::Release);
-                    state.on_thp_enabled();
-                })
-            };
-
-            churn.join().expect("churn thread failed");
-            enabler.join().expect("enabler thread failed");
-
-            assert!(
-                state.thp_armed.load(LoomOrdering::Acquire),
-                "THP failed to arm after churn (dip_below={dip_below})"
-            );
-        });
-    }
 }

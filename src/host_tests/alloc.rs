@@ -12,7 +12,9 @@ use rimalloc_core::__raw::alloc::{calloc, zalloc};
 #[cfg(any(unix, not(miri), feature = "guarded"))]
 use rimalloc_core::__raw::free::free;
 #[cfg(any(unix, feature = "guarded"))]
-use rimalloc_core::__raw::init::{default_theap, empty_theap};
+use rimalloc_core::__raw::init::default_theap;
+#[cfg(unix)]
+use rimalloc_core::__raw::init::empty_theap;
 #[cfg(any(unix, feature = "guarded"))]
 use rimalloc_core::__raw::thread_heap::ThreadHeapPtr;
 

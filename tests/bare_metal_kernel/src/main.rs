@@ -169,6 +169,7 @@ _start:
     orr x0, x0, #(1 << 0)   // M: enable Stage-1 MMU
     orr x0, x0, #(1 << 2)   // C: enable data cache
     orr x0, x0, #(1 << 12)  // I: enable instruction cache
+    orr x0, x0, #(1 << 1)   // A: fault on unaligned accesses (the target is strict-align)
     msr sctlr_el1, x0
     isb
 
@@ -273,6 +274,19 @@ extern "C" fn kmain() -> ! {
     drop(greeting);
     drop(vec);
     drop(boxed);
+
+    // Growing a zeroed block zeroes a tail that starts and ends unaligned.
+    for (old, new) in [(33, 101), (7, 41), (101, 205), (1001, 1500), (3001, 5003)] {
+        let old_layout = Layout::from_size_align(old, 1).unwrap();
+        let new_layout = Layout::from_size_align(new, 1).unwrap();
+        let p = NonNull::new(unsafe { GLOBAL.alloc_zeroed(old_layout) }).unwrap();
+        let grown = unsafe { GLOBAL.grow_zeroed(p, old_layout, new_layout) }
+            .unwrap()
+            .cast::<u8>();
+        let bytes = unsafe { core::slice::from_raw_parts(grown.as_ptr(), new) };
+        assert!(bytes.iter().all(|&b| b == 0), "grown tail not zeroed");
+        unsafe { GLOBAL.dealloc(grown.as_ptr(), new_layout) };
+    }
 
     // 2. Over-aligned allocations (64 B, 256 B, 4 KiB) and large object in (84.7 KiB, 512 KiB].
     for align in [64usize, 256, 4096] {

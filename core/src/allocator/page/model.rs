@@ -11,7 +11,7 @@ use crate::allocator::block::{
     AtomicThreadFree, AvailableFreeList, Block, BlockPtr, LocalFreeList, PageKeys,
 };
 use crate::allocator::config::{
-    LARGE_MAX_OBJ_SIZE, PAGE_FLAG_MASK, PAGE_HAS_INTERIOR_POINTERS, PAGE_IN_FULL_QUEUE,
+    LARGE_MAX_OBJ_SIZE, PAGE_ALIGN, PAGE_FLAG_MASK, PAGE_HAS_INTERIOR_POINTERS, PAGE_IN_FULL_QUEUE,
     THREADID_ABANDONED_MAPPED,
 };
 use crate::allocator::heap::{HeapMeta, HeapPtr};
@@ -582,10 +582,16 @@ impl SharedPage {
         if self.block_size().get() > LARGE_MAX_OBJ_SIZE {
             return true;
         }
+        // An over-aligned page starts at least `PAGE_ALIGN` into its mapping. A
+        // page of a normal bin may start less far in, where the platform could
+        // not trim the head of an over-reserved mapping.
         match self.memid() {
-            MemId::Os { base, .. } => {
-                base.is_some_and(|base| base.as_ptr().addr() < ptr::from_ref(self).addr())
-            }
+            MemId::Os { base, .. } => base.is_some_and(|base| {
+                let offset = ptr::from_ref(self)
+                    .addr()
+                    .saturating_sub(base.as_ptr().addr());
+                offset >= PAGE_ALIGN
+            }),
             _ => false,
         }
     }

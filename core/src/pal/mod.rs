@@ -26,17 +26,16 @@ pub(crate) const MAX_VABITS: usize = if cfg!(target_arch = "x86_64") { 47 } else
 /// is nothing to fork, and one shard saves memory.
 pub(crate) const FORK_GATE_SHARD_BITS: u32 = if cfg!(target_os = "none") { 0 } else { 6 };
 
-/// Defines a `static` with hidden visibility and a crate-private link name
-/// on ELF targets so `static_addr!` and hosted ELF TLS bind directly to this
-/// image's copy without exporting a symbol. On other targets it expands to an
-/// ordinary Rust static.
+/// Defines a `static` with hidden visibility on ELF targets so `static_addr!`
+/// and hosted ELF TLS bind directly to this image's copy without exporting a
+/// symbol. It keeps its mangled name, so two copies of this crate can be linked
+/// into one image. On other targets it expands to an ordinary Rust static.
 #[cfg(rimalloc_elf)]
 macro_rules! elf_hidden_static {
     ($(#[$meta:meta])* $vis:vis static $name:ident: $ty:ty = $init:expr;) => {
         $(#[$meta])*
-        #[unsafe(export_name = concat!("__rimalloc_", stringify!($name)))]
         $vis static $name: $ty = $init;
-        core::arch::global_asm!(concat!(".hidden __rimalloc_", stringify!($name)));
+        core::arch::global_asm!(".hidden {name}", name = sym $name);
     };
 }
 #[cfg(not(rimalloc_elf))]

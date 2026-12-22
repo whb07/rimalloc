@@ -116,6 +116,16 @@ fn low_vm_direct_fallback_and_config_arena_max_object_size() {
         ALLOC.free_raw(Some(large));
     }
 
+    // Below 256 KiB such a page comes from an over-reserved mapping whose head
+    // cannot be trimmed, so it starts above the mapping's base; it still
+    // belongs to its normal bin.
+    let blocks: Vec<_> = (0..16)
+        .map(|_| ALLOC.alloc_raw(100 * 1024).expect("100 KiB alloc"))
+        .collect();
+    for block in blocks {
+        unsafe { ALLOC.free_raw(Some(block)) };
+    }
+
     // Initialize the page map using a small allocation, then enable tight
     // 64 KiB-only VM mode where 128 KiB over-reserve fails with ENOMEM.
     let warmup = ALLOC.alloc_raw(64).expect("warmup");

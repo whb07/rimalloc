@@ -95,6 +95,7 @@ if [[ $1 == --quick ]]; then
   debug() {
     scripts/check-fmt.sh || return 1
     cargo clippy -q --workspace --all-targets --all-features || return 1
+    cargo clippy -q --workspace --all-targets || return 1
     cargo test -q --features std --lib || return 1
     cargo test -q -p rimalloc-core --lib || return 1
   }
@@ -133,6 +134,7 @@ T="$wt/vtarget" # target directories kept between runs
 lint_test() {
   scripts/check-fmt.sh || return 1
   cargo clippy -q --workspace --all-targets --all-features || return 1
+  cargo clippy -q --workspace --all-targets || return 1
   cargo test --workspace --all-targets --all-features || return 1
 }
 

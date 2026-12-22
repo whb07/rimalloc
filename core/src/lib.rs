@@ -5,7 +5,6 @@
 //! [`Memory`], [`RawLock`], [`Threads`], [`Services`]) and optional ready-made
 //! building blocks in [`parts`].
 
-#![cfg_attr(rimalloc_sanitizer_runtime, feature(sanitize))]
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(
     not(test),

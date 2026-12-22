@@ -174,6 +174,21 @@ fn forked_child_spawning_threads_and_freeing_parent_blocks() {
     use std::sync::mpsc;
     use std::sync::{Barrier, Mutex};
 
+    // In a process of its own: `std` holds a lock while a thread starts or
+    // exits, and a child forked while another test's thread does so could
+    // never start a thread.
+    const ALONE: &str = "FORK_SAFETY_TEST_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("forked_child_spawning_threads_and_freeing_parent_blocks")
+            .env(ALONE, "1")
+            .status()
+            .expect("run this test alone");
+        assert!(status.success(), "{status}");
+        return;
+    }
+
     const WORKERS: usize = 8;
     const BLOCKS_PER_WORKER: usize = 64;
     let layout = Layout::from_size_align(64, 8).unwrap();

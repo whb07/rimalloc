@@ -18,7 +18,7 @@ use crate::allocator::ptr::ptr_is_aligned;
 use crate::allocator::scalar::{DiagnosticError, PageMapIndex, PageMapSubIndex, SliceCount};
 use crate::internal::atomic::AllocMutex;
 use crate::internal::bitmap::BFIELD_BITS;
-use crate::internal::{DEBUG_MODE, SECURE_MODE, align_up, alloc_debug_assert};
+use crate::internal::{DEBUG_MODE, SECURE_MODE, align_down, align_up, alloc_debug_assert};
 use crate::pal::{self, Memory as _, Pal};
 
 /// # Safety
@@ -352,16 +352,44 @@ unsafe fn ensure_committed<P: Pal>(idx: PageMapIndex) -> bool {
         let commit = commit_status(idx);
         if !commit.is_committed() {
             let base = PAGE_MAP.load(Ordering::Acquire);
-            let start = unsafe { base.cast::<u8>().add(commit.byte_offset()) };
-            if unsafe { os::commit::<P>(start, PAGE_MAP_COMMIT_CHUNK_BYTES) }.is_err() {
+            // SAFETY: the map is live and the chunk, below its count, is not
+            // committed; the lock keeps other committers out.
+            let Some(mask) = (unsafe { commit_chunk::<P>(base, commit) }) else {
                 drop(_guard);
                 report_commit_failure::<P>();
                 return false;
-            }
-            PAGE_MAP_COMMIT.fetch_or(commit.mask(), Ordering::AcqRel);
+            };
+            PAGE_MAP_COMMIT.fetch_or(mask, Ordering::AcqRel);
         }
     }
     true
+}
+
+/// Commits the chunk of the top level that `chunk` names, together with the
+/// chunks that share its OS page, and makes it read as null entries. Returns
+/// the commit bits to publish, or `None` when the platform refused.
+///
+/// # Safety
+/// `base` must be the reserved top level, the chunk must be uncommitted and
+/// lie in it, and nothing may read the chunk before its bits are published.
+unsafe fn commit_chunk<P: Pal>(base: *mut TopSlot, chunk: PageMapCommitStatus) -> Option<usize> {
+    // Both are powers of two. An OS page larger than a chunk is committed once:
+    // `Memory::commit` need not preserve what a page already holds.
+    let chunks = (os::page_size::<P>() / PAGE_MAP_COMMIT_CHUNK_BYTES).max(1);
+    let first = PageMapCommitStatus {
+        bit_index: align_down(chunk.bit_index, chunks),
+        ..chunk
+    };
+    let size = chunks * PAGE_MAP_COMMIT_CHUNK_BYTES;
+    // SAFETY: the top level is a whole number of OS pages, so the range is in it.
+    unsafe {
+        let start = base.cast::<u8>().add(first.byte_offset());
+        let zeroed = os::commit::<P>(start, size).ok()?;
+        if !zeroed.0 {
+            pal::memset_fast::<P>(start, 0, size);
+        }
+    }
+    Some((usize::MAX >> (BFIELD_BITS - chunks)) * first.mask())
 }
 
 /// The number of address bits the page map covers.
@@ -477,7 +505,12 @@ pub unsafe fn init<P: Pal>() -> bool {
     let initial_commit_mask = if memid.initially_committed() {
         usize::MAX
     } else {
-        if unsafe { os::commit::<P>(base.cast::<u8>(), PAGE_MAP_COMMIT_CHUNK_BYTES) }.is_err() {
+        let first = PageMapCommitStatus {
+            bit_index: 0,
+            committed: false,
+        };
+        // SAFETY: the reserved map is not published yet.
+        let Some(mask) = (unsafe { commit_chunk::<P>(base, first) }) else {
             subproc_stats().committed.decrease(submap_size);
             unsafe {
                 os::free_with_commit::<P>(base.cast::<u8>(), reserve_size, false, memid, None);
@@ -485,8 +518,8 @@ pub unsafe fn init<P: Pal>() -> bool {
             drop(meta);
             report_commit_failure::<P>();
             return false;
-        }
-        1usize
+        };
+        mask
     };
 
     unsafe {

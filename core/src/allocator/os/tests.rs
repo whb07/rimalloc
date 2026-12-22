@@ -1144,7 +1144,8 @@ fn the_topology_is_known_before_the_first_allocation() {
         "same_thread",
     ) {
         assert_eq!(NUMA_NODE_COUNT.load(Ordering::Relaxed), 0);
-        super::init::<P>();
+        // The core has no loader hook; its embedder runs this at start-up.
+        unsafe { crate::allocator::init::process_init::<P>() };
         assert_ne!(NUMA_NODE_COUNT.load(Ordering::Relaxed), 0);
     }
 }

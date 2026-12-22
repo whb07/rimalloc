@@ -163,7 +163,8 @@ pub unsafe fn alloc_routed<P: Pal, R: alloc::AllocResult>(
     }
 }
 
-#[inline]
+// Forced: at LLVM's threshold, and each caller is a one-line public method.
+#[inline(always)]
 fn allocate_in<P: Pal>(
     heap_ptr: Option<HeapRef<'_>>,
     layout: Layout,

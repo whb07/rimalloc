@@ -238,9 +238,12 @@ impl Subproc {
         };
         let start = alloc.as_ptr();
         let memid = alloc.memid;
-        // Pinned (huge-page) arenas are not charged slice-by-slice on first use in
-        // `ArenaRef::try_alloc_at`, so restore the pre-adjustment when pinned or uncommitted.
-        let deferred_overcommit = if adjust && (memid.is_pinned() || !memid.initially_committed()) {
+        // Arenas that are pinned (huge pages) or did not start zeroed are not charged
+        // slice-by-slice on first use in `ArenaRef::try_alloc_at`, so restore the
+        // pre-adjustment for them, and when uncommitted.
+        let deferred_overcommit = if adjust
+            && (memid.is_pinned() || !memid.initially_committed() || !memid.initially_zero())
+        {
             self.stats().committed.adjust_increase(size);
             false
         } else {

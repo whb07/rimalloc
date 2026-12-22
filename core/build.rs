@@ -120,12 +120,15 @@ fn main() {
     let sanitizer_runtime = env::var_os("CARGO_CFG_RIMALLOC_SANITIZER_RUNTIME").is_some();
     let miri = env::var_os("CARGO_CFG_MIRI").is_some();
 
+    // The kernels use vector registers and, on x86-64, the System V calling
+    // convention.
+    let has_feature = |name| target_features.split(',').any(|feature| feature == name);
     let zero_asm = !miri
         && !sanitizer_runtime
-        && (target_arch == "aarch64"
+        && ((target_arch == "aarch64" && has_feature("neon"))
             || (target_arch == "x86_64"
-                && target_os != "windows"
-                && target_features.split(',').any(|feature| feature == "sse2")));
+                && !matches!(target_os.as_str(), "windows" | "cygwin" | "uefi")
+                && has_feature("sse2")));
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/track_shim.c");

@@ -16,7 +16,9 @@ use core::ptr;
 use super::ActivePal as P;
 use rimalloc_core::__raw::config::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
 #[cfg(all(unix, not(miri)))]
-use rimalloc_core::{Memory as _, Services as _};
+use rimalloc_core::Memory as _;
+#[cfg(not(miri))]
+use rimalloc_core::Services as _;
 use rimalloc_core::{Pal, ThreadSlot, Tls as _};
 
 type ActiveTls = <P as Pal>::Tls;
@@ -224,6 +226,17 @@ fn write_stderr_preserves_errno_even_when_write_fails() {
         .status()
         .expect("spawn child test");
     assert!(status.success(), "child process failed: {status}");
+}
+
+#[cfg(not(miri))]
+#[test]
+fn the_system_entropy_source_works() {
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    assert!(<P as Pal>::Services::random_buf(&mut a));
+    assert!(<P as Pal>::Services::random_buf(&mut b));
+    assert_ne!(a, [0; 32]);
+    assert_ne!(a, b);
 }
 
 #[cfg(all(unix, not(miri)))]

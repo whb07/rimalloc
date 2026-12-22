@@ -16,7 +16,11 @@ __attribute__((visibility("hidden"))) void* __rimalloc_cxx_malloc_aligned(
 // The `noexcept` operators below call the new-handler, so the compiler attaches the C++
 // personality routine to them. That reference is weak for the same reason: a process that is not
 // C++ has nothing to resolve it with and no exception that could reach it.
+// Clang also calls the two functions that end the process when a handler throws out of a `noexcept`
+// operator.
 __asm__(".weak __gxx_personality_v0");
+__asm__(".weak __cxa_begin_catch");
+__asm__(".weak _ZSt9terminatev");
 
 static std::new_handler rimalloc_cxx_get_new_handler() {
   using get_new_handler_fn = std::new_handler (*)();

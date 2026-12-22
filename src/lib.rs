@@ -72,7 +72,11 @@
 //! use rimalloc::{pal, raw, safe};
 //! ```
 
-#![cfg_attr(rimalloc_sanitizer_runtime, feature(sanitize))]
+// Only the Apple backend uses `#[sanitize]`; an unused feature is an error.
+#![cfg_attr(
+    all(rimalloc_sanitizer_runtime, target_vendor = "apple", not(miri)),
+    feature(sanitize)
+)]
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(
     not(test),

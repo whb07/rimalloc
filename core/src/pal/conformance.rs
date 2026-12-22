@@ -120,6 +120,18 @@ pub fn check_tls<T: Tls>() -> Result<(), ConformanceError> {
     // Snapshot initial slot values, probe each slot independently without
     // allocating, and restore before checking the snapshots.
     let initial = read_all_slots::<T>();
+    require(
+        T::INIT_AS_NULL
+            || [
+                ThreadSlot::THEAP_DEFAULT,
+                ThreadSlot::THEAP_CACHED,
+                ThreadSlot::THREAD_LOCALS,
+            ]
+            .iter()
+            .all(|&slot| !initial[slot].is_null()),
+        "check_tls",
+        "INIT_AS_NULL is false but a sentinel slot is null",
+    )?;
     let mut markers = [0usize; ThreadSlot::COUNT];
     let mut observed = [[ptr::null_mut(); ThreadSlot::COUNT]; ThreadSlot::COUNT];
     for (slot, marker) in markers.iter_mut().enumerate() {
@@ -254,6 +266,20 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
     let ptr = alloc.ptr;
 
     let check_result = (|| -> Result<(), ConformanceError> {
+        let (base, span) = if M::ADDRESS_BASE {
+            (cfg.address_base(), cfg.address_span())
+        } else {
+            (0, 1usize << cfg.virtual_address_bits())
+        };
+        require(
+            ptr.addr()
+                .get()
+                .checked_sub(base)
+                .and_then(|offset| offset.checked_add(gran))
+                .is_some_and(|end| end <= span),
+            "check_memory",
+            "Memory::alloc returned a range outside the configured address range",
+        )?;
         require(
             ptr.addr().get().is_multiple_of(page),
             "check_memory",
@@ -360,6 +386,13 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
                     slice.iter().all(|&b| b == 0),
                     "check_memory",
                     "Memory::commit reported is_zero = true on non-zero reserved memory",
+                )?;
+            }
+            if reserved.is_zero {
+                require(
+                    slice.iter().all(|&b| b == 0),
+                    "check_memory",
+                    "Memory::alloc(ReserveOnly) reported is_zero = true but the range was not zero once committed",
                 )?;
             }
             slice[0] = 0x55;

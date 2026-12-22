@@ -2,8 +2,9 @@
 //! `check_memory`) against ready-made core parts and a custom `WaitWord`
 //! implementation (runs on all platforms including Windows and Miri).
 
+use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
 use std::thread;
 
@@ -13,8 +14,8 @@ use rimalloc_core::parts::{
     WaitLock, WaitWord,
 };
 use rimalloc_core::{
-    CommitOutcome, DecommitOutcome, LockWord, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError,
-    PageAccess, RawLock as _,
+    CommitMode, CommitOutcome, DecommitOutcome, LockWord, MemConfig, Memory, OsAlloc,
+    OsAllocRequest, OsError, PageAccess, RawLock, Tls,
 };
 
 struct StdYield;
@@ -173,6 +174,103 @@ fn ready_made_parts_pass_conformance_checks() {
         }
     }
     assert!(check_memory::<MisalignedBaseMemory>().is_err());
+}
+
+/// `StdAllocMemory` that can reserve, with one promise broken: `ZERO` claims a
+/// reservation reads zero though `commit` hands out dirty memory, `BITS` is the
+/// address width it reports.
+struct Broken<const ZERO: bool, const BITS: usize>;
+
+// SAFETY: not upheld on purpose; only `check_memory` uses it.
+unsafe impl<const ZERO: bool, const BITS: usize> Memory for Broken<ZERO, BITS> {
+    const OS_ALLOC_AVAILABLE: bool = true;
+    const HAS_VIRTUAL_RESERVE: bool = true;
+    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const FOREIGN_POINTERS: bool = true;
+    const ADDRESS_BASE: bool = false;
+
+    fn mem_config() -> MemConfig {
+        MemConfig::new(4096, 4096, BITS)
+    }
+    unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+        let reserve = req.commit == CommitMode::ReserveOnly;
+        // SAFETY: forwarded.
+        let alloc = unsafe { StdAllocMemory::alloc(req) }?;
+        Ok(OsAlloc {
+            is_zero: !reserve || ZERO,
+            ..alloc
+        })
+    }
+    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
+        // SAFETY: forwarded.
+        unsafe { StdAllocMemory::free(addr, size) }
+    }
+    unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
+        // SAFETY: the range is live and exclusively owned.
+        unsafe { start.as_ptr().write_bytes(0xAA, size) };
+        Ok(CommitOutcome { is_zero: false })
+    }
+    unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
+        // SAFETY: forwarded.
+        unsafe { StdAllocMemory::decommit(start, size) }
+    }
+    unsafe fn reset(_start: NonNull<u8>, _size: usize) -> Result<(), OsError> {
+        Ok(())
+    }
+    unsafe fn protect(_: NonNull<u8>, _: usize, _: PageAccess) -> Result<(), OsError> {
+        Err(OsError::ENOSYS)
+    }
+}
+
+/// Slots shared by every thread and thread identity, as if `Tls` were a global.
+struct OneSlot;
+
+// SAFETY: not upheld on purpose; only `check_tls` uses it, on one thread.
+unsafe impl Tls for OneSlot {
+    const INIT_AS_NULL: bool = true;
+
+    fn get<const SLOT: usize>() -> *mut u8 {
+        ONE_SLOT.load(Ordering::Relaxed)
+    }
+    fn set<const SLOT: usize>(value: *mut u8) {
+        ONE_SLOT.store(value, Ordering::Relaxed);
+    }
+    fn thread_id() -> NonZeroUsize {
+        NonZeroUsize::new(16).unwrap()
+    }
+}
+
+static ONE_SLOT: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+
+/// A lock everyone gets.
+struct OpenLock;
+
+// SAFETY: not upheld on purpose; only `check_lock` uses it, on one thread.
+unsafe impl RawLock for OpenLock {
+    fn try_lock(_word: &LockWord) -> bool {
+        true
+    }
+    fn lock(_word: &LockWord) {}
+    unsafe fn unlock(_word: &LockWord) {}
+}
+
+#[test]
+fn check_tls_rejects_slots_that_alias() {
+    assert!(check_tls::<OneSlot>().is_err());
+}
+
+#[test]
+fn check_lock_rejects_a_lock_that_does_not_exclude() {
+    assert!(check_lock::<OpenLock>().is_err());
+}
+
+#[test]
+fn check_memory_rejects_false_zero_claims_and_unreachable_addresses() {
+    const BITS: usize = MemConfig::DEFAULT.virtual_address_bits();
+    check_memory::<Broken<false, BITS>>().expect("dirty commit, truthfully reported");
+    assert!(check_memory::<Broken<true, BITS>>().is_err());
+    // No host maps memory below 64 KiB.
+    assert!(check_memory::<Broken<false, 16>>().is_err());
 }
 
 #[test]

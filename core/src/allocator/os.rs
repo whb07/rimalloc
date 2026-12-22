@@ -495,6 +495,11 @@ unsafe fn decommit_range<P: Pal>(
                 needs_recommit: true,
             });
         };
+        if !can_decommit::<P>() {
+            return Ok(pal::DecommitOutcome {
+                needs_recommit: false,
+            });
+        }
         let start = range.start();
         let csize = range.size().get();
 
@@ -837,7 +842,10 @@ unsafe fn alloc_raw<P: Pal>(
         }
 
         let large_page_size = cfg.large_page_size();
-        if large_page_size > 0
+        // Memory carved from a donated region has no large pages to align to, and
+        // `page_map::reserve_bound` counts on requests staying as they are.
+        if P::Memory::OS_ALLOC_AVAILABLE
+            && large_page_size > 0
             && size >= 8 * large_page_size
             && try_alignment.is_power_of_two()
             && try_alignment < large_page_size

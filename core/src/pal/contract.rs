@@ -503,7 +503,8 @@ impl NumaNodeMask {
 /// `allocator::os` or `allocator::options`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OsAllocRequest {
-    /// Requested mapping length in bytes.
+    /// Requested mapping length in bytes: a multiple of the page size, not
+    /// necessarily of the allocation granularity.
     pub size: NonZeroUsize,
     /// Desired alignment hint in bytes (power of two).
     pub try_alignment: NonZeroUsize,
@@ -529,7 +530,10 @@ pub struct OsAlloc {
     pub ptr: NonNull<u8>,
     /// True if backed by explicit OS large pages.
     pub is_large: bool,
-    /// True if every byte of the range is guaranteed zero-initialized.
+    /// True if every byte of the range is guaranteed zero-initialized. For a
+    /// [`CommitMode::ReserveOnly`] range this promises that every byte reads
+    /// zero once it is first committed, whatever that `commit` reports; a
+    /// platform that commits recycled memory must say `false`.
     pub is_zero: bool,
 }
 
@@ -590,7 +594,8 @@ impl ThreadSlot {
 pub unsafe trait Tls: 'static {
     /// True if every slot starts null. When false, `THEAP_DEFAULT`,
     /// `THEAP_CACHED` and `THREAD_LOCALS` start as their sentinels and the
-    /// core never stores null in them.
+    /// core never stores null in them. The sentinels are not public, so only
+    /// the hosted crate can choose false.
     const INIT_AS_NULL: bool;
 
     /// Hosted-only: true if cold slots (`THEAP_MAIN`, `THREAD_LOCALS`,
@@ -613,7 +618,8 @@ pub unsafe trait Tls: 'static {
     /// The allocator calls [`Self::get`] and [`Self::thread_id`] before this
     /// (the first allocation reads the thread's heap slot to find that
     /// nothing is initialized), so both must already work: a slot that needs
-    /// setup reads as its initial value until then.
+    /// setup reads as its initial value until then. A warning about an invalid
+    /// option also calls [`Self::set`] on [`ThreadSlot::RECURSE`] before this.
     fn process_init() {}
 
     /// Hosted-only: releases OS TLS keys at process exit.
@@ -635,6 +641,9 @@ pub unsafe trait Tls: 'static {
 /// - Every range from `alloc` (or donated via `add_region`) is exclusively the
 ///   allocator's until freed, aligned to at least `mem_config().page_size()`,
 ///   and reports `is_zero` truthfully.
+/// - Every range from `alloc` lies in the addresses the page map covers: below
+///   `2^virtual_address_bits`, or in the address range of a platform with
+///   [`Self::ADDRESS_BASE`]. Memory outside it cannot be used.
 /// - Operations reachable from `free` (`free`, `decommit`, `reset`, `protect`)
 ///   leave `errno` / `LastError` unchanged.
 /// - No method allocates from this allocator or unwinds.
@@ -697,6 +706,9 @@ pub unsafe trait Memory: 'static {
     /// `addr..addr + size` must be a live range returned by [`Self::alloc`].
     unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError>;
 
+    /// Makes a reserved or decommitted range readable and writable. It is not
+    /// called on a page that is already committed.
+    ///
     /// # Safety
     /// `start..start + size` must lie inside a range returned by [`Self::alloc`].
     unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError>;
@@ -715,6 +727,10 @@ pub unsafe trait Memory: 'static {
         Ok(())
     }
 
+    /// Changes the access to a committed range. Refusing `NoAccess` only leaves
+    /// a guard page out; restoring `ReadWrite` afterwards must succeed, as the
+    /// range is then used again.
+    ///
     /// # Safety
     /// `start..start + size` must lie inside a range returned by [`Self::alloc`].
     unsafe fn protect(start: NonNull<u8>, size: usize, access: PageAccess) -> Result<(), OsError>;
@@ -943,9 +959,10 @@ pub unsafe trait Pal: Sized + 'static {
     /// Process abort and optional platform services provider.
     type Services: Services;
 
-    /// May zero-fill kernels use vector/SIMD registers (and `DC ZVA` on
-    /// cacheable `aarch64` RAM). `false` selects general-register / portable
-    /// zeroing on every architecture.
+    /// May zero-fill kernels use vector/SIMD registers, unaligned stores and
+    /// `DC ZVA` on `aarch64`. That needs FP/SIMD enabled, alignment checking
+    /// off, and heap memory that is normal and cacheable. `false` selects the
+    /// compiler's `memset` on every architecture.
     const SIMD_ZERO: bool = false;
 
     /// Copies `n` bytes from `src` to `dst`, for a reallocation that moves.

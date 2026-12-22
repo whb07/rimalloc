@@ -31,7 +31,8 @@ pub unsafe fn memzero_fast<P: super::contract::Pal>(dst: *mut u8, n: usize) -> *
         unsafe { zero::memzero_simd(dst, n) }
     } else {
         // SAFETY: forwarded from caller.
-        unsafe { zero::memzero_gpr(dst, n) }
+        unsafe { fill(dst, 0, n) };
+        dst
     }
 }
 
@@ -234,11 +235,12 @@ pub(super) mod zero {
     /// symbol the hosted `calloc` assembly jumps to by name. Naming the
     /// kernel by its Rust path instead would export it from this crate, and
     /// Rust calls to an exported assembly routine go through the GOT in a
-    /// shared library (see [`memzero_simd`]).
+    /// shared library (see [`memzero_simd`]). Weak, because an image may hold
+    /// two copies of this crate; either copy's kernel serves both.
     #[cfg(rimalloc_elf)]
     macro_rules! memzero_entry_label {
         () => {
-            ".globl __rimalloc_memzero\n.hidden __rimalloc_memzero\n.type __rimalloc_memzero,@function\n__rimalloc_memzero:"
+            ".weak __rimalloc_memzero\n.hidden __rimalloc_memzero\n.type __rimalloc_memzero,@function\n__rimalloc_memzero:"
         };
     }
     #[cfg(not(rimalloc_elf))]
@@ -420,31 +422,21 @@ pub(super) mod zero {
     // Mach-O binds calls within an image directly, so no detour is needed.
     #[cfg(target_vendor = "apple")]
     pub(crate) use memzero as memzero_simd;
-
-    /// Portable non-SIMD zeroing when `Pal::SIMD_ZERO == false` on `x86_64`.
-    ///
-    /// # Safety
-    /// As for [`memzero`].
-    #[inline]
-    pub(crate) unsafe fn memzero_gpr(dst: *mut u8, n: usize) -> *mut u8 {
-        // SAFETY: forwarded from caller.
-        unsafe { super::fill(dst, 0, n) };
-        dst
-    }
 }
 
 /// Dedicated `aarch64` zero-fill kernels (`memzero`), returning `dst` in `x0`
-/// (never modified) without touching `x18`. All share a GPR `<= 64 B` front end
-/// (`stp xzr, xzr`, `tbz` sub-16 B tiers); above it:
+/// (never modified) without touching `x18`, for `Pal::SIMD_ZERO` platforms
+/// (every hosted backend). `<= 64 B` takes GPR stores (`stp xzr, xzr`, `tbz`
+/// sub-16 B tiers), `65..=255 B` 4, 6 or 8 NEON `stp q0, q0`, and `>= 256 B`
+/// 64-byte `DC ZVA`. On Apple (`apple_else!`), `65..=128 B` and
+/// `193 B..1 KiB` take GPR stores instead, the latter the GPR store loop
+/// (`memzero_gpr_large`), as Apple cores retire them faster than NEON pairs or
+/// `DC ZVA` there.
 ///
-/// - `Pal::SIMD_ZERO` platforms (every hosted backend): `65..=255 B` with 4, 6 or 8 NEON
-///   `stp q0, q0`, and `>= 256 B` with 64-byte `DC ZVA`. On Apple
-///   (`apple_else!`), `65..=128 B` and `193 B..1 KiB` take GPR stores
-///   instead, the latter the GPR store loop (`memzero_gpr_large`), as Apple
-///   cores retire them faster than NEON pairs or `DC ZVA` there.
-/// - Other platforms (the default for an embedder or bare metal): GPR only.
-///   Memory there may be device memory, where `DC ZVA` faults, and FP/SIMD
-///   may be disabled.
+/// The stores are unaligned. Other platforms (the default for an embedder or
+/// bare metal) take the compiler's `memset`, which honours the target's
+/// alignment rules: alignment checking may be on, memory may be device memory,
+/// where unaligned stores and `DC ZVA` fault, and FP/SIMD may be disabled.
 ///
 /// `DC ZVA` runs where `DCZID_EL0` permits it with 64-byte blocks (probed once,
 /// cached in `ZVA64_STATE`); otherwise the GPR store loop. Below 1.5 KiB (on
@@ -561,7 +553,6 @@ pub(super) mod zero {
         )
     }
 
-    #[cfg(target_feature = "neon")]
     mod hosted {
         use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -785,39 +776,7 @@ pub(super) mod zero {
         }
     }
 
-    #[cfg(target_feature = "neon")]
     pub(crate) use hosted::memzero as memzero_simd;
-    #[cfg(not(target_feature = "neon"))]
-    pub(crate) use memzero_gpr as memzero_simd;
-
-    /// GPR-only zeroing for platforms with `Pal::SIMD_ZERO == false` (or
-    /// `aarch64` targets without NEON). Preserves `x0` (`dst`).
-    ///
-    /// # Safety
-    /// For `n > 0`, `dst..dst + n` must be valid for writes. For `n == 0`,
-    /// `dst` is not accessed.
-    #[unsafe(naked)]
-    pub(crate) unsafe extern "C" fn memzero_gpr(_dst: *mut u8, _n: usize) -> *mut u8 {
-        aarch64_memzero!(
-            gt64 = [
-                // 65..=128 bytes: 8x 16B `stp xzr, xzr`.
-                "cmp x1, #128",
-                "b.hi 35f",
-                "stp xzr, xzr, [x0]",
-                "stp xzr, xzr, [x0, #16]",
-                "stp xzr, xzr, [x0, #32]",
-                "stp xzr, xzr, [x0, #48]",
-                "stp xzr, xzr, [x2, #-64]",
-                "stp xzr, xzr, [x2, #-48]",
-                "stp xzr, xzr, [x2, #-32]",
-                "stp xzr, xzr, [x2, #-16]",
-                "ret",
-                "35:",
-                "b {gpr}",
-            ],
-            syms = [gpr = sym memzero_gpr_large,]
-        )
-    }
 }
 
 /// Portable zero-fill fallback (Miri, sanitizers, Windows `x86_64`, `riscv64`).
@@ -825,13 +784,6 @@ pub(super) mod zero {
 mod zero {
     #[inline(always)]
     pub(crate) unsafe fn memzero_simd(dst: *mut u8, n: usize) -> *mut u8 {
-        // SAFETY: forwarded from `memzero_fast`'s contract.
-        unsafe { super::fill(dst, 0, n) };
-        dst
-    }
-
-    #[inline(always)]
-    pub(crate) unsafe fn memzero_gpr(dst: *mut u8, n: usize) -> *mut u8 {
         // SAFETY: forwarded from `memzero_fast`'s contract.
         unsafe { super::fill(dst, 0, n) };
         dst

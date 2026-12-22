@@ -204,6 +204,7 @@ pub(crate) fn reclaim_limit(context: ReclaimContext) -> PageReclaimLimit {
 // Guarded allocation.
 
 #[inline]
+#[cfg_attr(not(feature = "guarded"), allow(clippy::extra_unused_type_parameters))]
 pub(crate) fn guarded_precise<P: Pal>() -> bool {
     #[cfg(feature = "guarded")]
     {

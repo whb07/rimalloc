@@ -405,10 +405,14 @@ impl ArenaRef {
             0
         };
         let mut first_use_of_committed = 0usize;
-        if already_committed > 0 && os::has_overcommit::<P>() && !arena_memid.is_pinned() {
-            if !initially_zero {
-                first_use_of_committed = already_committed;
-            } else if already_committed == slice_count {
+        // Without dirty bits a first use cannot be told from a reuse, so an arena
+        // that did not start zeroed was charged in full when it was reserved.
+        if already_committed > 0
+            && initially_zero
+            && os::has_overcommit::<P>()
+            && !arena_memid.is_pinned()
+        {
+            if already_committed == slice_count {
                 first_use_of_committed = slice_count - already_dirty;
             } else {
                 let _ = slices_committed.for_each_run(

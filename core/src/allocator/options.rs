@@ -71,6 +71,7 @@ impl OptionId {
 
 /// Whether this build includes guarded allocations and sampling is active.
 #[inline]
+#[cfg_attr(not(feature = "guarded"), allow(clippy::extra_unused_type_parameters))]
 fn guarded_sampling_enabled<P: crate::pal::Pal>() -> bool {
     #[cfg(feature = "guarded")]
     {

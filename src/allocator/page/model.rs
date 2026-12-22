@@ -16,6 +16,8 @@ use crate::allocator::config::{
 };
 use crate::allocator::heap::{HeapMeta, HeapPtr};
 use crate::allocator::init::heap_main;
+#[cfg(rimalloc_inspect)]
+use crate::allocator::inspect;
 use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::page::access::{HeldPage, PageRef};
@@ -172,6 +174,24 @@ impl Page {
             memid: MemId::static_mem(),
         }
     }
+}
+
+#[cfg(rimalloc_inspect)]
+impl Page {
+    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(Page {
+        xthread_id,
+        free,
+        used,
+        capacity,
+        reserved,
+        local_free,
+        xthread_free,
+        block_size,
+        start,
+        theap,
+        heap,
+        next,
+    });
 }
 
 static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page::empty());

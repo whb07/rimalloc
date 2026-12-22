@@ -7,6 +7,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use crate::allocator::config::STATS_ENABLED;
+#[cfg(rimalloc_inspect)]
+use crate::allocator::inspect;
 
 use super::BIN_HUGE;
 
@@ -470,6 +472,50 @@ macro_rules! define_stats_structs {
 }
 
 for_each_stat_field!(define_stats_structs);
+
+#[cfg(rimalloc_inspect)]
+macro_rules! define_stats_fields {
+    ($($kind:ident $field:ident,)*) => {
+        impl ThreadStats {
+            pub(crate) const FIELDS: inspect::Fields =
+                inspect::fields!(ThreadStats { $($field,)* malloc_bins, page_bins });
+        }
+
+        impl AtomicStats {
+            pub(crate) const FIELDS: inspect::Fields =
+                inspect::fields!(AtomicStats { $($field,)* malloc_bins, page_bins });
+        }
+
+        /// For every scalar statistic, 1 if it also has a current and a peak value.
+        pub(crate) const STAT_KINDS: inspect::Fields = inspect::Fields::new(
+            concat!("StatKinds" $(, " ", stringify!($field))*),
+            &[$(define_stats_fields!(@$kind)),*],
+            0,
+        );
+    };
+    (@count) => { 1 };
+    (@counter) => { 0 };
+}
+#[cfg(rimalloc_inspect)]
+for_each_stat_field!(define_stats_fields);
+
+#[cfg(rimalloc_inspect)]
+impl StatCount {
+    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(StatCount {
+        total,
+        peak,
+        current
+    });
+}
+
+// The reader uses the offsets of `StatCount` for both.
+#[cfg(rimalloc_inspect)]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(StatCount, total) == offset_of!(AtomicStatCount, total));
+    assert!(offset_of!(StatCount, peak) == offset_of!(AtomicStatCount, peak));
+    assert!(offset_of!(StatCount, current) == offset_of!(AtomicStatCount, current));
+};
 
 #[cfg(test)]
 mod tests {

@@ -419,6 +419,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(rimalloc_export_cxx_aliases)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_pal, values(\"hooks\"))");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_os_process)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_inspect)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_sanitizer_runtime)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno_get)");
@@ -449,6 +450,11 @@ fn main() {
     // rejects a build where this disagrees with the flags the compiler was given.
     if !hooks && !miri {
         println!("cargo:rustc-cfg=rimalloc_os_process");
+    }
+    // `rimalloc_inspect`: carry the layout table with which `benchmarks/heapview.py` reads
+    // the allocator's state through `/proc`.
+    if !hooks && !miri && target_os == "linux" {
+        println!("cargo:rustc-cfg=rimalloc_inspect");
     }
 
     if export_cxx_aliases {

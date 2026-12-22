@@ -43,6 +43,18 @@ Memory freed on one node is not reused by another node's threads right away. Whe
 one node grows, idle memory beyond 128 MiB on the others is returned to the OS;
 the rest follows `RIMALLOC_PURGE_DELAY` (milliseconds, default 1000).
 
+## Looking inside a program (Linux)
+
+`benchmarks/heapview.py` shows how much memory a running program was handed, has touched
+and has in use, by page kind, block size, thread and arena, over time and at its peak.
+It reads ordinary release builds from outside, so the program runs at full speed.
+
+```sh
+benchmarks/heapview.py -- git log --stat                 # preloads a build of this tree
+benchmarks/heapview.py --library none -- ./my-program    # rimalloc is linked in
+sudo benchmarks/heapview.py --pid 1234 --seconds 10
+```
+
 ## Verification
 
 ```sh

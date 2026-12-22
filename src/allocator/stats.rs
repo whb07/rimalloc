@@ -58,6 +58,8 @@ mod counters;
 #[cfg(rimalloc_os_process)]
 mod render;
 
+#[cfg(rimalloc_inspect)]
+pub(crate) use counters::STAT_KINDS;
 pub(crate) use counters::{AtomicStatCounter, AtomicStats, LocalStats, ThreadStats};
 #[cfg(rimalloc_os_process)]
 pub(crate) use counters::{StatCount, StatCounter};

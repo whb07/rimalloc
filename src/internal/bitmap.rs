@@ -17,6 +17,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use loom::sync::atomic::{AtomicUsize, Ordering};
 
 use super::alloc_debug_assert;
+#[cfg(rimalloc_inspect)]
+use crate::allocator::inspect;
 
 mod bfield;
 mod chunkmap;
@@ -109,6 +111,16 @@ pub(crate) struct BinnedBitmap {
     _padding: [usize; BCHUNK_FIELDS - 3],
     chunkmap: BitChunk,
     chunkmap_bins: [BitChunk; ChunkBin::COUNT],
+}
+
+#[cfg(rimalloc_inspect)]
+impl Bitmap {
+    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(Bitmap { chunk_count });
+}
+
+#[cfg(rimalloc_inspect)]
+impl BinnedBitmap {
+    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(BinnedBitmap { chunk_count });
 }
 
 const _: () = {

@@ -7,6 +7,8 @@ pub(crate) mod config;
 pub(crate) mod free;
 pub(crate) mod heap;
 pub(crate) mod init;
+#[cfg(rimalloc_inspect)]
+pub(crate) mod inspect;
 pub(crate) mod layout;
 pub(crate) mod memid;
 pub(crate) mod model_trace;

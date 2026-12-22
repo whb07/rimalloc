@@ -7,6 +7,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use super::{ARENA_SLICE_SIZE, size_of_slices};
 use crate::allocator::config::{ARENA_BIN_COUNT, MAX_ARENAS};
 use crate::allocator::heap::{HeapMeta, HeapRef, Subproc};
+#[cfg(rimalloc_inspect)]
+use crate::allocator::inspect;
 use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes};
 use crate::allocator::page::{HeldPage, Page, PagePtr, PageRef};
 use crate::allocator::ptr::{OsMemPtr, SliceStart};
@@ -112,6 +114,25 @@ pub struct Arena {
     pub(in crate::allocator::arena) slices_purge: Option<NonNull<Bitmap>>,
     pub(in crate::allocator::arena) pages_meta: Option<NonNull<Page>>,
     pub(in crate::allocator::arena) pages_main: ArenaPages,
+}
+
+#[cfg(rimalloc_inspect)]
+impl ArenaPages {
+    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(ArenaPages { pages });
+}
+
+#[cfg(rimalloc_inspect)]
+impl Arena {
+    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(Arena {
+        slice_count,
+        info_slices,
+        slices_free,
+        slices_committed,
+        slices_dirty,
+        slices_purge,
+        pages_meta,
+        pages_main,
+    });
 }
 
 /// A published arena: initialized and registered in its subprocess (or set up

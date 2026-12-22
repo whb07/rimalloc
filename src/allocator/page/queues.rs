@@ -9,6 +9,8 @@ use super::model::{Page, PagePtr};
 use super::states::{Active, AllFreePage, Detached, DetachedPage, Full};
 use super::{ActivePage, FullPage};
 use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_SIZE, SMALL_SIZE_MAX};
+#[cfg(rimalloc_inspect)]
+use crate::allocator::inspect;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::page::empty_page;
 use crate::allocator::ptr::define_ptr_wrapper;
@@ -64,6 +66,9 @@ pub struct PageQueue {
 }
 
 impl PageQueue {
+    #[cfg(rimalloc_inspect)]
+    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(PageQueue { first, count });
+
     /// An empty queue of `kind`.
     pub(crate) const fn empty(kind: PageQueueKind) -> Self {
         Self {

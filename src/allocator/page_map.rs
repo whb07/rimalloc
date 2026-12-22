@@ -290,7 +290,7 @@ struct PageMapMeta {
 // and is only accessed while holding `PAGE_MAP_META`.
 unsafe impl Send for PageMapMeta {}
 
-static PAGE_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static PAGE_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PAGE_MAP_META: AllocMutex<PageMapMeta> = AllocMutex::new(PageMapMeta {
     memid: MemId::none(),
 });

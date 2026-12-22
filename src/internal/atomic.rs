@@ -123,6 +123,11 @@ pub(crate) struct AllocMutex<T> {
     data: UnsafeCell<T>,
 }
 
+#[cfg(rimalloc_inspect)]
+impl<T> AllocMutex<T> {
+    pub(crate) const DATA_OFFSET: usize = core::mem::offset_of!(Self, data);
+}
+
 // SAFETY: `AllocLock` provides mutual exclusion; moving or sharing `T` across
 // threads is safe whenever `T: Send`.
 unsafe impl<T: Send> Send for AllocMutex<T> {}

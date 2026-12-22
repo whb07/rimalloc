@@ -17,6 +17,8 @@ use crate::allocator::init::{
     default_theap_safe, heap_main, heap_main_stats, main_theap_safe, theap_cached_set, thread_init,
     thread_is_initialized,
 };
+#[cfg(rimalloc_inspect)]
+use crate::allocator::inspect;
 use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::os;
 use crate::allocator::page::{AbandonedPage, HeldPage, OwnedAbandonedPage, Page, PagePtr};
@@ -96,6 +98,8 @@ pub struct Subproc {
     heap_total_count: AtomicUsize,
     purge_expire: AlignedPurgeExpire,
     stats: AtomicStats,
+    #[cfg(rimalloc_inspect)]
+    inspect: &'static inspect::Table,
 }
 
 /// Per-heap metadata shared across threads. `#[repr(C)]` keeps each lock on the
@@ -174,8 +178,19 @@ impl Subproc {
             heap_total_count: AtomicUsize::new(0),
             purge_expire: AlignedPurgeExpire(AtomicPurgeExpire::unscheduled()),
             stats: AtomicStats::new(),
+            #[cfg(rimalloc_inspect)]
+            inspect: &inspect::TABLE,
         }
     }
+
+    #[cfg(rimalloc_inspect)]
+    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(Subproc {
+        arena_count,
+        arenas,
+        heaps = core::mem::offset_of!(Subproc, heaps)
+            + AllocMutex::<IntrusiveList<SubprocHeapLinks>>::DATA_OFFSET,
+        stats,
+    });
 }
 
 impl HeapMeta {
@@ -198,6 +213,18 @@ impl HeapMeta {
             stats: AtomicStats::new(),
         }
     }
+
+    #[cfg(rimalloc_inspect)]
+    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(HeapMeta {
+        heap_seq,
+        next,
+        theaps = core::mem::offset_of!(HeapMeta, theaps)
+            + AllocMutex::<IntrusiveList<HeapThreadLinks>>::DATA_OFFSET,
+        os_abandoned_pages = core::mem::offset_of!(HeapMeta, os_abandoned_pages)
+            + AllocMutex::<IntrusiveList<OsAbandonedLinks>>::DATA_OFFSET,
+        arena_pages,
+        stats,
+    });
 }
 
 // There is one subprocess, the static `SUBPROC_MAIN`, never freed (process

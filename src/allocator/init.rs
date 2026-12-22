@@ -39,7 +39,7 @@ static MAIN_THREAD_ID: AtomicUsize = AtomicUsize::new(0);
 static PROCESS_DONE: AtomicBool = AtomicBool::new(false);
 static OS_PRELOADING: AtomicBool = AtomicBool::new(true);
 crate::pal::elf_hidden_static! {
-    static SUBPROC_MAIN: SyncCell<Subproc> = SyncCell::new(Subproc::new_main());
+    pub(crate) static SUBPROC_MAIN: SyncCell<Subproc> = SyncCell::new(Subproc::new_main());
 }
 
 /// Addresses of the statics that point at each other.

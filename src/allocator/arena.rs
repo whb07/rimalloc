@@ -1751,7 +1751,7 @@ const THP_ARENA_THRESHOLD: usize = 8 * MIB;
 /// Arena memory brought into use so far, as [`thp_newly_used`] counts it. It only grows:
 /// using memory again causes no page faults that huge pages could save.
 static ARENA_USED_BYTES: AtomicUsize = AtomicUsize::new(0);
-static THP_ARMED: AtomicBool = AtomicBool::new(false);
+pub(crate) static THP_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// The size of a huge page.
 const THP_REGION_SIZE: usize = 2 * MIB;

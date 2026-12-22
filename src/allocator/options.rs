@@ -11,6 +11,8 @@ pub(crate) use diagnostics::write_diagnostic_message;
 pub(crate) use diagnostics::{assert_fail, error_message, print, verbose_message, warning_message};
 #[cfg(test)]
 pub(crate) use storage::OptionOverrides;
+#[cfg(rimalloc_inspect)]
+pub(crate) use storage::{OPTION_ENTRIES, OPTION_VALUES};
 pub(crate) use typed::*;
 
 #[repr(usize)]

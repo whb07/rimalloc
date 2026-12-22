@@ -6,6 +6,8 @@ use core::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use crate::allocator::arena::{ARENA_BCHUNK_BITS, ARENA_SLICE_SIZE};
 use crate::allocator::config::{GIB, KIB, MIB};
 use crate::allocator::init::{is_preloading, is_process_initialized};
+#[cfg(rimalloc_inspect)]
+use crate::allocator::inspect::OptionEntry;
 use crate::allocator::page::MAX_ALLOC_SIZE;
 use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocLock;
@@ -484,7 +486,7 @@ enum OptionInit {
     Initialized = 2,
 }
 
-static OPTION_VALUES: [AtomicI64; OptionId::COUNT] = {
+pub(crate) static OPTION_VALUES: [AtomicI64; OptionId::COUNT] = {
     let mut values = [const { AtomicI64::new(0) }; OptionId::COUNT];
     let mut i = 0;
     while i < OptionId::COUNT {
@@ -492,6 +494,17 @@ static OPTION_VALUES: [AtomicI64; OptionId::COUNT] = {
         i += 1;
     }
     values
+};
+
+#[cfg(rimalloc_inspect)]
+pub(crate) static OPTION_ENTRIES: [OptionEntry; OptionId::COUNT] = {
+    let mut entries = [const { OptionEntry::new(" ", 0) }; OptionId::COUNT];
+    let mut i = 0;
+    while i < OptionId::COUNT {
+        entries[i] = OptionEntry::new(OPTION_SPECS[i].name, OPTION_SPECS[i].default);
+        i += 1;
+    }
+    entries
 };
 
 static OPTION_INITS: [AtomicU8; OptionId::COUNT] =

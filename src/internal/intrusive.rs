@@ -113,6 +113,7 @@ impl<L: IntrusiveLinks> Iterator for IntrusiveIter<L> {
 /// The head of an intrusive list. Keep it under the lock that guards the
 /// list's links (`AllocMutex<IntrusiveList<_>>`), so every mutation goes
 /// through `&mut` access the lock hands out.
+#[repr(transparent)]
 pub(crate) struct IntrusiveList<L: IntrusiveLinks> {
     head: Link<L::Node>,
     _links: PhantomData<L>,

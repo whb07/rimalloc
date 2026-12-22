@@ -46,14 +46,16 @@ the rest follows `RIMALLOC_PURGE_DELAY` (milliseconds, default 1000).
 ## Looking inside a program (Linux)
 
 `benchmarks/heapview.py` shows how much memory a running program was handed, has touched
-and has in use, by page kind, block size, thread and arena, over time and at its peak.
-It reads ordinary release builds from outside, so the program runs at full speed.
+and has in use, by page kind, block size, thread and arena, over time and at its peak,
+which block sizes grew, and which options are not at their defaults. It reads ordinary
+release builds from outside, so the program runs at full speed.
 
 ```sh
 benchmarks/heapview.py -- git log --stat                 # preloads a build of this tree
 benchmarks/heapview.py --library none -- ./my-program    # rimalloc is linked in
 sudo benchmarks/heapview.py --pid 1234 --seconds 10
 benchmarks/heapview.py --core FILE --explain 0x7f5e10a4c040   # which block is this, is it free?
+benchmarks/heapview.py --core FILE --check               # writes to freed blocks, double frees
 ```
 
 ## Comparing two builds (Linux)

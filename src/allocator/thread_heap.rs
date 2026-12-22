@@ -13,8 +13,6 @@ use crate::allocator::arena::{PurgeMode, VisitScope, meta};
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, PAGES_DIRECT};
 use crate::allocator::heap::{HeapMeta, HeapPtr, HeapRef, Subproc};
 use crate::allocator::init::{default_theap, empty_theap, subproc_stats};
-#[cfg(rimalloc_inspect)]
-use crate::allocator::inspect;
 use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{error_message, warning_message};
@@ -79,23 +77,19 @@ pub struct ThreadHeap {
 }
 
 #[cfg(rimalloc_inspect)]
-impl ThreadHeap {
-    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(ThreadHeap {
-        tld,
-        heap,
-        hnext,
-        pages,
-        stats,
-    });
-}
+crate::allocator::inspect::fields!(ThreadHeap {
+    tld,
+    hnext,
+    pages,
+    stats,
+});
+#[cfg(rimalloc_inspect)]
+crate::allocator::inspect::fields!(Tld {
+    thread_id,
+    thread_seq,
+});
 
 impl Tld {
-    #[cfg(rimalloc_inspect)]
-    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(Tld {
-        thread_id,
-        thread_seq,
-    });
-
     /// A statically allocated TLD (the empty sentinel's or the main thread's),
     /// owned by `subproc`, whose thread-heap list starts at `theaps`.
     pub(crate) const fn new_static(

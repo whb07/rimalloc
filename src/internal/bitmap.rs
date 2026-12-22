@@ -17,8 +17,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use loom::sync::atomic::{AtomicUsize, Ordering};
 
 use super::alloc_debug_assert;
-#[cfg(rimalloc_inspect)]
-use crate::allocator::inspect;
 
 mod bfield;
 mod chunkmap;
@@ -114,14 +112,9 @@ pub(crate) struct BinnedBitmap {
 }
 
 #[cfg(rimalloc_inspect)]
-impl Bitmap {
-    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(Bitmap { chunk_count });
-}
-
+crate::allocator::inspect::fields!(Bitmap { chunk_count });
 #[cfg(rimalloc_inspect)]
-impl BinnedBitmap {
-    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(BinnedBitmap { chunk_count });
-}
+crate::allocator::inspect::fields!(BinnedBitmap { chunk_count });
 
 const _: () = {
     assert!(core::mem::size_of::<BitChunk>() == BCHUNK_SIZE);

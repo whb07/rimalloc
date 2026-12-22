@@ -3,9 +3,11 @@ import contextlib
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import bench
@@ -62,7 +64,7 @@ static void report_addresses(void) {
   printf("address %p in use\n", (void*)(blocks[1] + 100));
   printf("address %p free\n", (void*)blocks[2]);
   printf("address %p freed by another thread\n", (void*)blocks[5]);
-  printf("address %p never handed out\n", (void*)(blocks[0] + 11 * usable));
+  printf("address %p not handed out since its page was set up\n", (void*)(blocks[0] + 11 * usable));
   printf("address %p not memory that rimalloc manages\n", (void*)&other);
 }
 
@@ -81,8 +83,9 @@ static void* leave(void* unused) {
 int main(int argc, char** argv) {
   (void)argv;
   pthread_t staying, leaving;
-  static char output[4096];
+  static char output[4096], input[64];
   setvbuf(stdout, output, _IOFBF, sizeof output);
+  setvbuf(stdin, input, _IOFBF, sizeof input);  /* or it takes a block, of a size reported below in some builds */
   pthread_barrier_init(&holding, NULL, 2);
   pthread_barrier_init(&done, NULL, 2);
   hold("main", 1500, 5000, 2);
@@ -106,6 +109,87 @@ int main(int argc, char** argv) {
 """
 
 
+# Frees blocks of one page and then, as a faulty program would, damages the page's free list.
+DAMAGE = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char** argv) {
+  char* blocks[12];
+  for (int i = 0; i < 12; i++) blocks[i] = malloc(5000);
+  for (int i = 1; i < 6; i++) free(blocks[i]);
+  if (!strcmp(argv[1], "text")) memcpy(blocks[3], "overwritten text", 16);
+  if (!strcmp(argv[1], "bit")) blocks[3][0] ^= 0x40;
+  if (!strcmp(argv[1], "twice")) free(blocks[3]);
+  printf("%p %p\n", (void*)blocks[3], (void*)blocks[8]);
+  fflush(stdout);
+  if (argc > 2) abort();
+  getchar();
+  return 0;
+}
+"""
+
+# Keeps starting and ending threads that allocate and free, also each other's blocks.
+BUSY = r"""
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static _Atomic(char*) shared[256];
+
+static void* work(void* seed) {
+  unsigned state = (unsigned)(size_t)seed;
+  for (int i = 0; i < 20000; i++) free(atomic_exchange(&shared[rand_r(&state) % 256], malloc(8 + rand_r(&state) % 3000)));
+  return NULL;
+}
+
+static void* restart(void* seed) {
+  for (;;) {
+    pthread_t thread;
+    pthread_create(&thread, NULL, work, seed);
+    pthread_join(thread, NULL);
+  }
+}
+
+int main(void) {
+  pthread_t thread;
+  for (size_t i = 1; i <= 8; i++) pthread_create(&thread, NULL, restart, (void*)i);
+  puts("ready");
+  fflush(stdout);
+  getchar();
+  _Exit(0);
+}
+"""
+
+
+def compile_c(directory: Path, name: str, source: str) -> Path:
+    (directory / f"{name}.c").write_text(source)
+    subprocess.run(["cc", "-O1", "-fno-builtin", "-w", "-pthread", directory / f"{name}.c", "-o", directory / name, "-ldl"], check=True)
+    return directory / name
+
+
+@contextlib.contextmanager
+def started(*command, library: Path, **environment):
+    """A program with `library` preloaded, and the first line it printed."""
+    with subprocess.Popen(command, env={**os.environ, **environment, "LD_PRELOAD": str(library)}, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as process:
+        try:
+            yield process, process.stdout.readline()
+        finally:
+            process.kill()
+
+
+def secure_library() -> Path:
+    """A build that encodes its free lists."""
+    output = bench.execute(["cargo", "rustc", "-p", "rimalloc-capi", "--locked", "--release", "--features", "interpose,secure",
+                            "--target-dir", str(bench.ROOT / "target/heapview-secure"),
+                            "--message-format=json-render-diagnostics", "--crate-type", "cdylib"],
+                           bench.ROOT / "target/heapview-secure.log")
+    return bench.cargo_artifact(output, "rimalloc", shared=True)
+
+
 @unittest.skipUnless(sys.platform == "linux", "the viewer reads /proc")
 class KnownProgram(unittest.TestCase):
     @classmethod
@@ -113,9 +197,8 @@ class KnownProgram(unittest.TestCase):
         cls.directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.directory.cleanup)
         root = Path(cls.directory.name)
-        cls.program = root / "program"
-        (root / "program.c").write_text(PROGRAM)
-        subprocess.run(["cc", "-O1", "-fno-builtin", "-pthread", root / "program.c", "-o", cls.program, "-ldl"], check=True)
+        cls.program, cls.damage, cls.busy = (
+            compile_c(root, name, source) for name, source in (("program", PROGRAM), ("damage", DAMAGE), ("busy", BUSY)))
         library = Path(os.environ.get("HEAPVIEW_LIBRARY") or bench.build(bench.default_jobs(), harness=False)["rust_library"])
         stripped = root / "librenamed.so"
         subprocess.run(["strip", "-s", library, "-o", stripped], check=True)
@@ -127,7 +210,11 @@ class KnownProgram(unittest.TestCase):
         with subprocess.Popen([self.program], env={**os.environ, "LD_PRELOAD": str(library)},
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
             try:
-                yield process.pid, list(iter(process.stdout.readline, "ready\n"))
+                lines = []
+                while (line := process.stdout.readline()) != "ready\n":
+                    self.assertTrue(line, "the program stopped early")
+                    lines.append(line)
+                yield process.pid, lines
             finally:
                 process.communicate("\n", timeout=10)
             self.assertEqual(process.returncode, 0)
@@ -153,6 +240,8 @@ class KnownProgram(unittest.TestCase):
         reported = [line.split(maxsplit=2)[1:] for line in lines if line.startswith("address")]
         self.assertEqual(len(reported), 5)
         for address, state in reported:
+            if reader.encoded and state.startswith("not handed out"):
+                continue  # such builds set up a page's blocks all at once, in random order
             answer = heapview.explain(reader, int(address, 16))
             self.assertTrue(answer[0].startswith(f"{address}: {state.strip()}"), answer)
         used = "\n".join(heapview.explain(reader, int(reported[0][0], 16)))
@@ -180,11 +269,96 @@ class KnownProgram(unittest.TestCase):
         other = abandoned["in_use"] + stayed["in_use"] - size["leave"] - size["stay"]
         self.assertTrue(0 <= other < 4096, other)
 
+    def test_samples_survive_a_program_that_dies_during_one(self):
+        with subprocess.Popen([self.program], env={**os.environ, "LD_PRELOAD": str(self.libraries["built"])},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+            self.assertTrue(process.stdout.readline())
+            calls = []
+
+            def alive():
+                calls.append(process.pid)
+                if len(calls) == 2:
+                    process.kill()
+                    while heapview.thread_states(process.pid) != {"Z"}:
+                        time.sleep(.001)
+                return True
+            self.assertEqual(len(heapview.watch(heapview.Viewer(process.pid, False), alive, .001, 5)), 1)
 
     def test_addresses_are_explained(self):
-        with self.running(self.libraries["built"]) as (pid, lines):
-            with contextlib.closing(heapview.LiveMemory(pid)) as memory:
-                self.check_addresses(heapview.open_reader(memory), lines)
+        for name, library in (("built", self.libraries["built"]), ("encoded free lists", secure_library())):
+            with self.subTest(library=name), self.running(library) as (pid, lines):
+                with contextlib.closing(heapview.LiveMemory(pid)) as memory:
+                    reader = heapview.open_reader(memory)
+                    self.assertEqual(reader.encoded, name != "built")
+                    self.check_addresses(reader, lines)
+                    self.assertEqual(heapview.check(reader)[1], {})
+
+    def test_damaged_free_lists_are_found_and_explained(self):
+        for kind, expected in (("none", None), ("text", "something wrote to it after it was freed"),
+                               ("bit", "something wrote to it after it was freed"), ("twice", "it was freed twice")):
+            with self.subTest(kind=kind), started(self.damage, kind, library=self.libraries["built"]) as (process, line):
+                damaged, held = line.split()
+                with contextlib.closing(heapview.LiveMemory(process.pid)) as memory:
+                    reader = heapview.open_reader(memory)
+                    count, found = heapview.check(reader, lambda: heapview.frozen(process.pid))
+                    self.assertGreater(count, 0)
+                    answer = heapview.explain(reader, int(held, 16))
+                    if expected is None:
+                        self.assertEqual(found, {})
+                        self.assertEqual(answer[0], f"{held}: in use")
+                        continue
+                    (where, what), = (damage for page in found.values() for damage in page)
+                    self.assertEqual(where, int(damaged, 16))
+                    self.assertIn(expected, what)
+                    # A block that is not on the readable part of the lists may be on the rest.
+                    self.assertIn("unknown, because the page's free lists are damaged", answer[0])
+                    self.assertTrue(any(line.startswith(f"  damage {damaged}: ") for line in answer), answer)
+                self.assertNotIn("T", heapview.thread_states(process.pid))
+
+    def test_a_busy_program_has_no_damage_and_goes_on(self):
+        with started(self.busy, library=self.libraries["built"]) as (process, _):
+            with contextlib.closing(heapview.LiveMemory(process.pid)) as memory:
+                reader = heapview.open_reader(memory)
+                for _ in range(20):
+                    self.assertEqual(heapview.check(reader, lambda: heapview.frozen(process.pid))[1], {})
+            # Its threads end all the time, also while they are being stopped.
+            for _ in range(200):
+                with contextlib.suppress(OSError), heapview.frozen(process.pid):
+                    pass
+                self.assertNotEqual(heapview.thread_states(process.pid), {"T"})
+
+    def test_an_interrupted_viewer_lets_the_program_go_on(self):
+        # The viewer must have started the program to be allowed to read it.
+        viewer = ("import os, runpy, subprocess, sys\n"
+                  "program = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n"
+                  "program.stdout.readline(); print(program.pid, flush=True)\n"
+                  "sys.argv = [sys.argv[1], '--pid', str(program.pid), '--freeze', '--seconds', '20', '--interval-ms', '1']\n"
+                  "os.environ.pop('LD_PRELOAD'); runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        for ending in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            for delay in (0, .0005, .002):
+                with self.subTest(signal=ending.name, delay=delay), subprocess.Popen(
+                        ["env", f"LD_PRELOAD={self.libraries['built']}", sys.executable, "-c", viewer, heapview.__file__, self.program],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as process:
+                    pid = int(process.stdout.readline())
+                    try:
+                        deadline = time.monotonic() + 10
+                        while heapview.thread_states(pid) != {"T"}:
+                            self.assertLess(time.monotonic(), deadline)
+                        time.sleep(delay)
+                        process.send_signal(ending)
+                        process.wait(timeout=10)
+                        time.sleep(.01)
+                        # Its input ended with the viewer, so it may have exited by now.
+                        with contextlib.suppress(FileNotFoundError):
+                            self.assertNotIn("T", heapview.thread_states(pid))
+                    finally:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(pid, signal.SIGKILL)
+
+    def test_changed_options_are_shown(self):
+        with started(self.damage, "none", library=self.libraries["built"], RIMALLOC_PURGE_DELAY="-1") as (process, _):
+            sample = heapview.Viewer(process.pid, False).sample()
+        self.assertEqual(sample["options"], {"purge_delay": {"value": -1, "default": 1000}})
 
     @unittest.skipUnless(shutil.which("gdb"), "needs gdb to write a core dump")
     def test_a_core_dump_shows_the_same(self):
@@ -199,7 +373,7 @@ class KnownProgram(unittest.TestCase):
                  if line.startswith(("main ", "heap ", "stay ", "leave ", "address "))]
         with contextlib.closing(heapview.CoreMemory(core)) as memory:
             reader = heapview.open_reader(memory)
-            self.check_blocks(held_blocks(lines), heapview.describe(reader))
+            self.check_blocks(held_blocks(lines), heapview.describe(reader, reader.snapshot()))
             self.check_addresses(reader, lines)
             # Another build in the library's place must not be read as if it were this one.
             original = library.read_bytes()
@@ -209,6 +383,24 @@ class KnownProgram(unittest.TestCase):
                 memory.check_unchanged(str(library))
 
 
+class CoreFiles(unittest.TestCase):
+    def test_the_table_is_also_looked_for_in_program_files(self):
+        """The kernel leaves out of a dump what the process never changed: in a statically linked
+        program without relocations that includes the table."""
+        with tempfile.TemporaryDirectory() as directory:
+            program, data = Path(directory) / "program", Path(directory) / "data"
+            program.write_bytes(b"\x7fELF".ljust(4096, b"\0") + b"unchanged".ljust(4096, b"\0"))
+            data.write_bytes(bytes(8192))
+            memory = heapview.CoreMemory.__new__(heapview.CoreMemory)
+            memory.file = open(program, "rb")
+            self.addCleanup(memory.close)
+            memory.segments = [(0x1000, 4096, 0)]  # only the start of the program is in the dump
+            memory.mapped = [(0x1000, 0x2000, 0, str(program)), (0x2000, 0x3000, 4096, str(program)),
+                             (0x5000, 0x6000, 0, str(data)), (0x7000, 0x8000, 0, "/nonexistent")]
+            self.assertEqual(memory.regions(), [(str(program), 0x1000, 0x2000), (str(program), 0x2000, 0x3000)])
+            self.assertEqual(memory.read(0x2000, 9), b"unchanged")
+
+
 def held_blocks(lines: list[str]) -> list[list[str]]:
     return [line.split() for line in lines if not line.startswith("address")]
 
@@ -216,13 +408,15 @@ def held_blocks(lines: list[str]) -> list[list[str]]:
 class Records(unittest.TestCase):
     def test_impossible_page_records_are_counted_not_trusted(self):
         layout = heapview.Layout.__new__(heapview.Layout)
-        layout.offsets = {"Page": {"start": 0, "used": 8, "capacity": 10, "reserved": 12, "block_size": 16}}
-        layout.sizes = {"Page": 24}
+        layout.offsets = {"Page": {"start": 0, "used": 8, "capacity": 10, "reserved": 12, "block_size": 16,
+                                   "xthread_id": 24, "theap": 32}}
+        layout.sizes, layout.constants = {"Page": 40}, {"abandoned_max": 7, "encoded_free_lists": 0}
         reader = heapview.Reader(None, layout)
         pack = reader.page_struct.pack
-        self.assertEqual(reader.page(64, pack(4096, 1, 2, 3, 16))["used"], 1)
+        owned, abandoned = (reader.page(0, pack(4096, 1, 2, 3, 16, owner, 64)) for owner in (8, 7))
+        self.assertEqual((owned["used"], owned["owner"], abandoned["owner"]), (1, 64, 0))
         for broken in ((4096, 3, 2, 3, 16), (4096, 1, 4, 3, 16), (4096, 1, 2, 3, 0), (0, 1, 2, 3, 16)):
-            self.assertIsNone(reader.page(64, pack(*broken)))
+            self.assertIsNone(reader.page(0, pack(*broken, 8, 64)))
         self.assertEqual(reader.skipped, 4)
 
 

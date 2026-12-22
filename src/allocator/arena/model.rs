@@ -7,8 +7,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use super::{ARENA_SLICE_SIZE, size_of_slices};
 use crate::allocator::config::{ARENA_BIN_COUNT, MAX_ARENAS};
 use crate::allocator::heap::{HeapMeta, HeapRef, Subproc};
-#[cfg(rimalloc_inspect)]
-use crate::allocator::inspect;
 use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes};
 use crate::allocator::page::{HeldPage, Page, PagePtr, PageRef};
 use crate::allocator::ptr::{OsMemPtr, SliceStart};
@@ -117,23 +115,15 @@ pub struct Arena {
 }
 
 #[cfg(rimalloc_inspect)]
-impl ArenaPages {
-    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(ArenaPages { pages });
-}
-
+crate::allocator::inspect::fields!(ArenaPages { pages });
 #[cfg(rimalloc_inspect)]
-impl Arena {
-    pub(crate) const FIELDS: inspect::Fields = inspect::fields!(Arena {
-        slice_count,
-        info_slices,
-        slices_free,
-        slices_committed,
-        slices_dirty,
-        slices_purge,
-        pages_meta,
-        pages_main,
-    });
-}
+crate::allocator::inspect::fields!(Arena {
+    slice_count,
+    slices_free,
+    slices_dirty,
+    slices_purge,
+    pages_meta,
+});
 
 /// A published arena: initialized and registered in its subprocess (or set up
 /// by the code about to register it, which writes nothing more). Arenas are

@@ -5,6 +5,8 @@
     heapview.py --pid 1234                 one look at a running program
     heapview.py --pid 1234 --seconds 10    sample a running program
     heapview.py --callers -- jq . file     also record which functions allocated the memory
+    heapview.py --slow -- jq . file        also time every call, and explain the slowest
+    heapview.py --decisions -- jq . file   also count why the allocator did what it did
     heapview.py --core FILE                look at a core dump
     heapview.py --pid 1234 --explain 0x7f5e10a4c040
                                            what an address in the program is; also with --core
@@ -15,9 +17,13 @@ Works on ordinary release builds: the library carries a table of its structure l
 is not slowed down, except for the moments it is stopped: with --freeze and --explain, and
 by --check to look again at pages that seem damaged.
 
+The details are shown for the sample with most memory in use. Memory that is freed often stays
+resident for a while, so the most resident memory can be at another time, and is shown apart.
+What happens between two samples is only seen in the counts, and in what --slow keeps.
+
 Child processes are sampled too, except those that end within a few milliseconds. If there are
-any, a list shows them, and the details are those of the largest program, or of the largest one
-with --program's text in its command.
+any, a list shows them, and the details are those of the program with most memory in use, or of
+the one among those with --program's text in their command.
 
 Three amounts are shown for the memory in allocator pages:
   handed out   the pages' whole block area
@@ -44,9 +50,11 @@ import sys
 import time
 
 import callers
+import decisions
 import retention
 
-MAGIC = b"rimalloc-view-02"
+ROOT = Path(__file__).resolve().parent.parent
+MAGIC = b"rimalloc-view-03"
 MIB = 1 << 20
 MAX_SAMPLES = 2000
 MAX_ROWS = 12
@@ -101,6 +109,11 @@ class LiveMemory:
         """Private file-backed mappings, where the table can be: path, start and end."""
         return [(path, start, end) for start, end, _, path, permissions in self.mapped_files()
                 if permissions[0] == "r" and permissions[2:] == "-p"]
+
+    @staticmethod
+    def clock() -> float | None:
+        """The time that the allocator's own times are to be compared with."""
+        return time.monotonic()
 
     def thread_name(self, thread: int) -> str | None:
         try:
@@ -214,6 +227,10 @@ class CoreMemory:
         except OSError:
             return False
 
+    @staticmethod
+    def clock() -> float | None:
+        return None  # when the dump was made is not known on this clock
+
     def thread_name(self, thread: int) -> str | None:
         return self.program if thread in self.threads else None
 
@@ -225,12 +242,12 @@ class Layout:
     """Where the allocator's structures and their fields are, from its own table."""
 
     def __init__(self, memory, address: int):
-        structs, count, self.subproc, self.thp_armed, options, values, option_count = struct.unpack(
-            "<7Q", memory.read(address + len(MAGIC), 56))
+        structs, count, self.subproc, self.thp_armed, options, values, option_count, self.diagnostics, names = struct.unpack(
+            "<9Q", memory.read(address + len(MAGIC), 72))
         self.offsets: dict[str, dict[str, int]] = {}
         self.sizes: dict[str, int] = {}
-        for index in range(count):
-            names, length, offsets, size = struct.unpack("<4Q", memory.read(structs + 32 * index, 32))
+        for record in [structs + 32 * index for index in range(count)] + [names] * bool(names):
+            names, length, offsets, size = struct.unpack("<4Q", memory.read(record, 32))
             name, *fields = memory.read(names, length).decode("ascii").split()
             self.offsets[name] = dict(zip(fields, struct.unpack(f"<{len(fields)}Q", memory.read(offsets, 8 * len(fields)))))
             self.sizes[name] = size
@@ -269,7 +286,7 @@ class Reader:
         fields = {name: at for name, at in layout.offsets["Page"].items() if name != "keys" or self.encoded}
         order = sorted(fields, key=fields.get)
         # The page fields in one unpacking: pointers and sizes are 8 bytes, block counts 2.
-        widths = {"used": ("H", 2), "capacity": ("H", 2), "reserved": ("H", 2), "keys": ("16s", 16)}
+        widths = {"used": ("H", 2), "capacity": ("H", 2), "reserved": ("H", 2), "retire_expire": ("B", 1), "keys": ("16s", 16)}
         parts, position = ["<"], 0
         for name in order:
             code, width = widths.get(name, ("Q", 8))
@@ -431,12 +448,36 @@ class Reader:
             described.append({
                 "index": index, "address": address, "size": arena("slice_count") * slice_size,
                 "taken": (arena("slice_count") - free.bit_count()) * slice_size,
+                "idle_committed": (free & self.bits(arena("slices_committed"))).bit_count() * slice_size,
                 "idle_used_before": (free & dirty).bit_count() * slice_size,
                 "never_used": (free & ~dirty).bit_count() * slice_size,
-                "waiting_for_purge": (free & self.bits(arena("slices_purge"))).bit_count() * slice_size})
+                "waiting_for_purge": (free & self.bits(arena("slices_purge"))).bit_count() * slice_size,
+                "purge": self.purge_time(arena("purge_expire")), "numa_node": self.numa_node(arena("numa_node"))})
         return {"pages": pages, "threads": threads, "arenas": described, "counters": dict(counters),
                 "huge_pages_on": self.memory.read(layout.thp_armed, 1) != b"\0", "skipped": self.skipped,
-                "options": self.changed_options()}
+                "options": self.changed_options(), "decisions": self.decisions()}
+
+    def purge_time(self, deadline: int) -> str:
+        """When an arena's freed memory goes back to the system: a time in ms, 0 if there is nothing to do."""
+        if deadline == 0:
+            return "-"
+        now = self.memory.clock()
+        if deadline == (1 << 63) - 1 or now is None and deadline < 1 << 63:
+            return "later"
+        # A negative time means at once.
+        return "due" if deadline >= 1 << 63 or deadline <= now * 1e3 else f"in {deadline - now * 1e3:.0f} ms"
+
+    @staticmethod
+    def numa_node(word: int) -> int | None:
+        """The node of a `NumaNode`: a tag and the node, a byte each."""
+        return word >> 8 & 0xff if word & 0xff else None
+
+    def decisions(self) -> dict[str, int] | None:
+        """The counters of a `bench-diagnostics` build, or None in others."""
+        if not self.layout.diagnostics:
+            return None
+        data = self.memory.read(self.layout.diagnostics, self.layout.sizes["Diagnostics"])
+        return {name: struct.unpack_from("<Q", data, at)[0] for name, at in self.layout.offsets["Diagnostics"].items()}
 
     def changed_options(self) -> dict[str, dict[str, int]]:
         """The options that are not at their defaults."""
@@ -446,13 +487,15 @@ class Reader:
 
 
 def summarize(state: dict, layout: Layout) -> dict:
-    """Total a snapshot's pages by kind, block size and owning thread."""
+    """Total a snapshot's pages by kind, block size, owning thread and how full they are."""
     limits = [(layout.constants[f"{kind}_max"], kind) for kind in ("small", "medium", "large")]
     names = ("pages", *AMOUNTS)
-    kinds, sizes, owners = (defaultdict(lambda: dict.fromkeys(names, 0)) for _ in range(3))
+    kinds, sizes, owners, fill = (defaultdict(lambda: dict.fromkeys(names, 0)) for _ in range(4))
     for page in state["pages"].values():
         size = page["block_size"]
-        for row in (sizes[size], owners[page["owner"] if page["owner"] in state["threads"] else 0]):
+        full = ("empty" if not page["used"] else "full" if page["used"] == page["reserved"]
+                else "half full or more" if 2 * page["used"] >= page["reserved"] else "less than half full")
+        for row in (sizes[size], owners[page["owner"] if page["owner"] in state["threads"] else 0], fill[full]):
             row["pages"] += 1
             row["handed_out"] += page["reserved"] * size
             row["touched"] += page["capacity"] * size
@@ -462,7 +505,8 @@ def summarize(state: dict, layout: Layout) -> dict:
         for name in names:
             kind[name] += row[name]
     total = {name: sum(row[name] for row in kinds.values()) for name in names}
-    return {"total": total, "kinds": dict(kinds), "sizes": dict(sizes), "owners": dict(owners)}
+    return {"total": total, "kinds": dict(kinds), "sizes": dict(sizes), "owners": dict(owners), "fill": dict(fill),
+            "retired": sum(page["retire_expire"] > 0 for page in state["pages"].values())}
 
 
 def thread_names(memory, state: dict) -> dict[int, str]:
@@ -560,8 +604,9 @@ def print_check(reader: Reader, pause=None) -> int:
 
 def describe(reader: Reader, state: dict) -> dict:
     """A snapshot with its totals, without the lists of pages and threads."""
-    return {"callers": reader.recorder.live() if reader.recorder else None, "names": thread_names(reader.memory, state), **{key: state[key] for key in (
-        "arenas", "counters", "huge_pages_on", "options", "skipped")}, **summarize(state, reader.layout)}
+    return {"callers": reader.recorder.live() if reader.recorder else None,
+            "slow": reader.recorder.slow() if reader.recorder else None, "names": thread_names(reader.memory, state), **{key: state[key] for key in (
+        "arenas", "counters", "decisions", "huge_pages_on", "options", "skipped")}, **summarize(state, reader.layout)}
 
 
 def open_reader(memory) -> Reader | None:
@@ -618,7 +663,7 @@ class Viewer:
                     return None  # not initialized yet
                 kernel = retention.sample(self.pid, "heapview")
                 described = describe(self.reader, state)
-            return {"pid": self.pid, "seconds": began - self.start, "read_seconds": time.monotonic() - began,
+            return {"pid": self.pid, "clock": began, "seconds": began - self.start, "read_seconds": time.monotonic() - began,
                     "kernel": kernel, **described}
         except (OSError, struct.error, ValueError):
             # It changed underneath the reader, replaced its program, or exited.
@@ -646,6 +691,14 @@ def command_line(pid: int) -> str:
         return ""
 
 
+def in_use(sample: dict) -> int:
+    return sample["total"]["in_use"]
+
+
+def resident(sample: dict) -> int:
+    return sample["kernel"]["rss_bytes"]
+
+
 class Program:
     """One program run by one process: a process that starts another program (`exec`) becomes a new one."""
 
@@ -656,7 +709,8 @@ class Program:
         self.copy = bool(parent) and self.command == command_line(parent)
         self.viewer: Viewer | None = None
         self.samples: list[dict] = []
-        self.peak: dict = {}
+        self.peak: dict = {}  # the samples with most memory in use, and with most resident
+        self.largest: dict = {}
         self.due = self.misses = 0
 
     @staticmethod
@@ -686,14 +740,16 @@ class Program:
     def add(self, sample: dict) -> None:
         previous = [self.peak, *self.samples[-1:]]
         self.samples.append(sample)
-        if not self.peak or sample["kernel"]["rss_bytes"] > self.peak["kernel"]["rss_bytes"]:
-            self.peak = sample
-        # Call stacks take much space and are only shown for these.
+        self.peak = max(self.peak or sample, sample, key=in_use)
+        self.largest = max(self.largest or sample, sample, key=resident)
+        # Call stacks and times take much space. The last times include all earlier ones.
         for old in previous:
+            if old is not sample:
+                old.pop("slow", None)
             if all(old is not kept for kept in (self.samples[0], self.peak, sample)):
                 old.pop("callers", None)
         if len(self.samples) > MAX_SAMPLES:
-            self.samples = [s for i, s in enumerate(self.samples) if i % 2 == 0 or s is self.peak or s is sample]
+            self.samples = [s for i, s in enumerate(self.samples) if i % 2 == 0 or any(s is kept for kept in (self.peak, self.largest, sample))]
             self.interval *= 2
 
 
@@ -760,12 +816,17 @@ def print_state(sample: dict) -> None:
     table("By page kind (MB)", ["kind", *columns],
           [*kinds, ["total", total["pages"], *(megabytes(total[a]) for a in AMOUNTS)]])
     table("By block size (MB)", ["bytes", *columns], *rows(sample["sizes"], str))
+    by_fill = [(name, sample["fill"][name]) for name in ("full", "half full or more", "less than half full", "empty") if name in sample["fill"]]
+    table("By how full the pages are (MB)", ["pages that are", *columns],
+          [[name, row["pages"], *(megabytes(row[a]) for a in AMOUNTS)] for name, row in by_fill],
+          f"{sample['retired']} empty pages are kept for a while, in case their block size is needed again" if sample["retired"] else "")
     table("By owner (MB)", ["owner", *columns], *rows(sample["owners"], lambda key: sample["names"].get(key, "abandoned")))
     if 0 in sample["owners"]:
         print("  abandoned: pages of threads that exited, and full pages that running threads gave up")
-    parts = ("size", "taken", "idle_used_before", "never_used", "waiting_for_purge")
-    table("Arenas (MB)", ["arena", *(part.replace("_", " ") for part in parts)],
-          [[arena["index"], *(megabytes(arena[part]) for part in parts)] for arena in sample["arenas"][:MAX_ROWS]])
+    parts = ("size", "taken", "never_used", "idle_used_before", "idle_committed", "waiting_for_purge")
+    table("Arenas (MB)", ["arena", *(part.replace("_", " ") for part in parts), "purge", "NUMA node"],
+          [[arena["index"], *(megabytes(arena[part]) for part in parts), arena["purge"],
+            "any" if arena["numa_node"] is None else arena["numa_node"]] for arena in sample["arenas"][:MAX_ROWS]])
     if sample.get("callers"):
         callers.print_callers("By caller, in use", sample)
     kernel = sample.get("kernel")
@@ -781,12 +842,13 @@ def print_state(sample: dict) -> None:
 
 def print_programs(programs: list[Program], shown: Program) -> None:
     """All programs that were sampled, each at its own peak."""
-    seen = sorted((program for program in programs if program.samples), key=lambda p: -p.peak["kernel"]["rss_bytes"])
+    seen = sorted((program for program in programs if program.samples), key=lambda p: -in_use(p.peak))
     hidden = seen[MAX_PROGRAMS:]
-    table("Programs, each at its own peak (MB)", ["program", "process", "from", "to", "resident", *(a.replace("_", " ") for a in AMOUNTS)],
+    table("Programs, each when it had most memory in use (MB)",
+          ["program", "process", "from", "to", *(a.replace("_", " ") for a in AMOUNTS), "most resident"],
           [[("> " if program is shown else "  ") + (program.command if len(program.command) <= 60 else program.command[:57] + "..."),
             program.pid, *(f"{program.samples[i]['seconds'] * 1e3:.0f} ms" for i in (0, -1)),
-            megabytes(program.peak["kernel"]["rss_bytes"]), *(megabytes(program.peak["total"][a]) for a in AMOUNTS)]
+            *(megabytes(program.peak["total"][a]) for a in AMOUNTS), megabytes(resident(program.largest))]
            for program in seen[:MAX_PROGRAMS]],
           f"and {len(hidden)} smaller ones" if hidden else "")
     missed = Counter(Path(program.command.split(" ")[0]).name or "?" for program in programs if not program.samples)
@@ -812,15 +874,25 @@ def print_growth(first: dict, last: dict) -> None:
         callers.print_callers("Growth from the first sample to the last, by caller", last, first)
 
 
+def print_resident(sample: dict) -> None:
+    """Where resident memory is that the program does not have in use."""
+    total, idle = sample["total"], sum(arena["idle_used_before"] for arena in sample["arenas"])
+    waiting = sum(arena["waiting_for_purge"] for arena in sample["arenas"])
+    print(f"\nMost resident memory: {megabytes(resident(sample))} MB at {sample['seconds'] * 1e3:.0f} ms. The program had "
+          f"{megabytes(total['in_use'])} MB in use then.\n  {megabytes(total['touched'] - total['in_use'])} MB more were free blocks "
+          f"in pages, and up to {megabytes(idle)} MB free memory in the arenas, {megabytes(waiting)} MB of it waiting for a purge.")
+
+
 def print_timeline(samples: list[dict]) -> None:
-    peak = max(samples, key=lambda s: s["kernel"]["rss_bytes"])
-    chosen = sorted({i * len(samples) // MAX_ROWS for i in range(MAX_ROWS)} | {len(samples) - 1, samples.index(peak)})
+    peak, largest = max(samples, key=in_use), max(samples, key=resident)
+    chosen = sorted({i * len(samples) // MAX_ROWS for i in range(MAX_ROWS)}
+                    | {len(samples) - 1, samples.index(peak), samples.index(largest)})
     lines, before = [], None
     for index in chosen:
         sample = samples[index]
         now = {name: sample["counters"][field] for name, field in EVENTS.items()}
         now["faults"] = sample["kernel"]["minor_faults"] + sample["kernel"]["major_faults"]
-        lines.append([f"{sample['seconds'] * 1e3:.0f} ms" + (" *" if sample is peak else ""),
+        lines.append([f"{sample['seconds'] * 1e3:.0f} ms" + (" *" if sample is peak else "") + (" +" if sample is largest else ""),
                       *(megabytes(sample["total"][a]) for a in AMOUNTS), megabytes(sample["kernel"]["rss_bytes"]),
                       megabytes(sample["kernel"]["huge_bytes"]),
                       *(now[name] - (before[name] if before else 0) for name in ("faults", *EVENTS))])
@@ -828,7 +900,7 @@ def print_timeline(samples: list[dict]) -> None:
     read = sorted(sample["read_seconds"] for sample in samples)[len(samples) // 2]
     table(f"Timeline: {len(samples)} samples, {read * 1e3:.1f} ms to read each",
           ["time", "handed out", "touched", "in use", "resident", "huge", "faults", *EVENTS], lines,
-          "* peak. Memory in MB; the counts on the right are since the row above.")
+          "* most memory in use, + most resident. Memory in MB; the counts on the right are since the row above.")
     switched = next((sample for sample in samples if sample["huge_pages_on"]), None)
     if switched is samples[0]:
         print("\nHuge pages were already on at the first sample.")
@@ -836,8 +908,19 @@ def print_timeline(samples: list[dict]) -> None:
         print(f"\nHuge pages switched on by {switched['seconds'] * 1e3:.0f} ms, with "
               f"{megabytes(switched['total']['touched'])} MB touched.")
     print_growth(samples[0], samples[-1])
-    print(f"\n--- At the peak, {peak['seconds'] * 1e3:.0f} ms ---")
+    if largest is not peak:
+        print_resident(largest)
+    print(f"\n--- At the peak, with most memory in use, {peak['seconds'] * 1e3:.0f} ms ---")
     print_state(peak)
+
+
+def print_behaviour(sample: dict, started_here: bool) -> None:
+    """How long calls took and why the allocator did what it did, up to this sample."""
+    if sample.get("slow"):
+        callers.print_slow(sample, started_here)
+    if sample["decisions"]:
+        print("\n--- What the allocator decided, from the start to the last sample ---")
+        print("\n".join(decisions.lines(sample["decisions"])))
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -856,6 +939,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                         help="record the call stack of one allocation for every so many bytes (default %(const)s; 1 records "
                              "every block). Needs a program that calls malloc or C++ new: in a Rust program that links rimalloc "
                              "in, leave out #[global_allocator] for this. Makes the program slower")
+    parser.add_argument("--slow", action="store_true",
+                        help="time every call, show how long they take, and what the slowest ones waited for and who made them. "
+                             "Needs what --callers needs; the program takes 1.1 to 2.6 times the CPU time. Page faults and waits up to "
+                             "10 µs before a call can be counted with it")
+    parser.add_argument("--decisions", action="store_true",
+                        help="run the program with a build that counts what the allocator decides: how long it looks for pages, "
+                             "why it does not reuse abandoned ones, how often threads get in each other's way")
     parser.add_argument("--program", metavar="TEXT", help="show the details of the largest program with this in its command")
     parser.add_argument("--library", help="rimalloc .so to preload (default: build the working tree); "
                                           "'none' if the program has rimalloc linked in")
@@ -868,15 +958,35 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--explain and --check need --pid or --core")
     if args.callers is not None and not (args.command and args.callers > 0):
         parser.error("--callers needs a positive number, and a program to run, after --")
+    if (args.slow or args.decisions) and not args.command:
+        parser.error("--slow and --decisions need a program to run, after --")
+    if args.decisions and args.library:
+        parser.error("--decisions uses its own build of the working tree instead of --library. For a program that has rimalloc "
+                     "linked in, build that with the feature bench-diagnostics, and leave out --decisions")
     return args
+
+
+def build_with(feature: str) -> Path:
+    """Build the working tree's library with one more feature."""
+    import bench
+    target = ROOT / f"target/heapview-{feature}"
+    target.mkdir(parents=True, exist_ok=True)
+    output = bench.execute(["cargo", "rustc", "-p", "rimalloc-capi", "--locked", "--release", "--features", f"interpose,{feature}",
+                            "--target-dir", str(target), "--message-format=json-render-diagnostics", "--crate-type", "cdylib"],
+                           target / "build.log")
+    return bench.cargo_artifact(output, "rimalloc", shared=True)
 
 
 def preload(args: argparse.Namespace) -> dict[str, str]:
     """The environment for the program to run."""
     libraries, environment = [], dict(os.environ)
-    if args.callers:
+    if args.callers or args.slow:
         libraries.append(str(callers.build()))
-        environment["HEAPVIEW_INTERVAL"] = str(args.callers)
+        environment["HEAPVIEW_INTERVAL"] = str(args.callers or 0)
+        if args.slow:
+            environment["HEAPVIEW_SLOW"] = "1"
+    if args.decisions:
+        args.library = build_with("bench-diagnostics")
     if args.library != "none":
         if args.library is None:
             import bench
@@ -930,7 +1040,7 @@ def run(args: argparse.Namespace) -> int:
     if not seen:
         raise ViewError(f"no program with {args.program!r} in its command was read" if args.program else NOT_FOUND)
     shown = max(seen, key=lambda program: (bool(args.pid) and not args.program and program.pid == args.pid,
-                                           program.peak["kernel"]["rss_bytes"]))
+                                           in_use(program.peak)))
     everything = [{"program": program.command, **sample} for program in programs for sample in program.samples] if args.json else []
     if len(programs) > 1:
         print_programs(programs, shown)
@@ -948,7 +1058,10 @@ def show(args: argparse.Namespace, samples: list[dict], everything: list[dict] |
     if args.callers and not any(sample["callers"]["callers"] for sample in samples if sample.get("callers")):
         print("\nNo allocation of this program was recorded: it is too small for this --callers interval, or it does not "
               "call malloc or C++ new")
+    if args.slow and not (samples[-1].get("slow") or {}).get("calls"):
+        print("\nNo call was timed: this program does not call malloc or C++ new")
     print_state(samples[0]) if args.core or args.pid and args.seconds is None else print_timeline(samples)
+    print_behaviour(samples[-1], bool(args.command))
     return 0
 
 

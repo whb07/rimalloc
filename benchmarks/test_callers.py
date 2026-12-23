@@ -1,5 +1,6 @@
 """Check who the recorder says allocated what against a program that knows."""
 import contextlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -63,6 +64,45 @@ int main(int argc, char** argv) {
   return 0;
 }
 """
+# Makes exactly these calls, one of them slow because of the library below, and answers for its child.
+CALLS = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+__attribute__((noinline)) static void* huge(void) { return malloc((size_t)3 << 30); }
+
+int main(int argc, char** argv) {
+  static char output[4096], input[64];
+  setvbuf(stdout, output, _IOFBF, sizeof output);
+  setvbuf(stdin, input, _IOFBF, sizeof input);
+  int count = atoi(argv[1]);
+  void* block = malloc(10);
+  for (int i = 0; i < count; i++) block = realloc(block, 10 + i % 5000);
+  for (int i = 0; i < 2 * count; i++) free(malloc(i % 3000));
+  huge();
+  if (argc > 2 && fork()) return wait(NULL), 0;
+  if (argc > 2) for (int i = 0; i < 77; i++) malloc(5);
+  printf("%d\n", getpid());
+  fflush(stdout);
+  getchar();
+  return 0;
+}
+"""
+# In front of the C library: large mappings take 30 ms.
+SLOW_MMAP = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+void* mmap(void* at, size_t size, int access, int flags, int file, off_t offset) {
+  void* (*next)(void*, size_t, int, int, int, off_t) = dlsym(RTLD_NEXT, "mmap");
+  if (size >= (size_t)3 << 30) usleep(30000);
+  return next(at, size, access, flags, file, offset);
+}
+"""
 HELD = {"small": (30000, 100), "large": (1, 300000), "aligned": (50, 3000), "grown": (1, 50000)}
 
 
@@ -74,6 +114,7 @@ class Recorded(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.directory = Path(directory.name)
         cls.program = known.compile_c(cls.directory, "program", PROGRAM)
+        cls.calls = known.compile_c(cls.directory, "calls", CALLS)
         cls.library = f"{callers.build()}:{bench.build(bench.default_jobs(), harness=False)['rust_library']}"
 
     def look(self, interval: int) -> tuple[dict[str, dict], list[str], str]:
@@ -124,13 +165,29 @@ class Recorded(unittest.TestCase):
         core = self.directory / "core"
         output = subprocess.run(
             ["gdb", "-nx", "-batch", "-ex", "set startup-with-shell off", "-ex", f"set environment LD_PRELOAD {self.library}",
-             "-ex", "set environment HEAPVIEW_INTERVAL 1", "-ex", "run stop", "-ex", f"gcore {core}", "-ex", "kill", str(self.program)],
+             "-ex", "set environment HEAPVIEW_INTERVAL 1", "-ex", "set environment HEAPVIEW_SLOW 1", "-ex", "run stop", "-ex", f"gcore {core}", "-ex", "kill", str(self.program)],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60).stdout
         address = next(line for line in output.splitlines() if line.startswith("0x") and " " not in line)
         with contextlib.closing(heapview.CoreMemory(core)) as memory:
             explained = heapview.explain(heapview.open_reader(memory), int(address, 16))
         self.assertIn("  allocated by", explained)
         self.assertTrue(explained[explained.index("  allocated by") + 1].startswith("    large"), explained)
+        text = self.view("--core", str(core))
+        self.assertIn("Time in the allocator, by call", text)
+        self.assertRegex(text, r"By caller, in use\n\n  3\.2 MB, 30000 blocks of 112 bytes\n    small")
+
+    def view(self, *arguments) -> str:
+        """What the viewer prints."""
+        written = io.StringIO()
+        with contextlib.redirect_stdout(written):
+            self.assertEqual(heapview.main(list(arguments)), 0)
+        return written.getvalue()
+
+    def test_a_running_service_shows_its_slow_calls(self):
+        with known.started(self.calls, "1000", library=self.library, HEAPVIEW_SLOW="1") as (process, _):
+            text = self.view("--pid", str(process.pid))
+        self.assertRegex(text, r"\n  reallocate  +1,000 ")
+        self.assertRegex(text, r" s before the last look\n")
 
     @unittest.skipUnless(shutil.which("c++"), "needs a C++ compiler")
     def test_cplusplus_operators_are_recorded(self):
@@ -140,13 +197,14 @@ class Recorded(unittest.TestCase):
                           "__attribute__((noinline)) void* vectors() { return new std::vector<std::string>(500, std::string(700, 'x')); }\n"
                           "__attribute__((noinline)) void* wide() { return new Wide[30]; }\n"
                           "__attribute__((noinline)) void gone() { delete new Wide; delete[] new int[900]; delete new (std::nothrow) std::string(99, 'y'); }\n"
-                          "void* volatile kept[2];\n"
+                          "void* volatile kept[2]; int* volatile last;\n"
                           "int main() { kept[0] = vectors(); kept[1] = wide(); gone();\n"
                           "  try { kept[0] = operator new(size_t(1) << 62); } catch (std::bad_alloc&) { std::puts(\"caught\"); }\n"
+                          "  for (int i = 0; i < 5000; i++) { last = new int; delete last; }  // still timed after a call that threw\n"
                           "  std::fflush(stdout); std::getchar(); }\n")
         program = self.directory / "operators"
         subprocess.run(["c++", "-O1", source, "-o", program], check=True)
-        with known.started(program, library=self.library, HEAPVIEW_INTERVAL="1") as (process, line):
+        with known.started(program, library=self.library, HEAPVIEW_INTERVAL="1", HEAPVIEW_SLOW="1") as (process, line):
             self.assertEqual(line, "caught\n")
             sample = heapview.Viewer(process.pid, True).sample()
         callers.resolve([sample])
@@ -155,6 +213,71 @@ class Recorded(unittest.TestCase):
             function = next((name.split("(")[0] for name in frames if name.startswith(("vectors", "wide", "gone"))), None)
             held[function] = held.get(function, 0) + stack["blocks"]
         self.assertEqual({name: held.get(name) for name in ("vectors", "wide", "gone")}, {"vectors": 502, "wide": 1, "gone": None})
+        self.assertGreater(sample["slow"]["calls"]["allocate"]["count"], 5500)
+        self.assertGreater(sample["slow"]["calls"]["free"]["count"], 5000)
+
+    def times(self, *arguments) -> dict:
+        """The times of the calls that CALLS made, or its child."""
+        source, slow_mmap = self.directory / "mmap.c", self.directory / "mmap.so"
+        source.write_text(SLOW_MMAP)
+        subprocess.run(["cc", "-O1", "-shared", "-fPIC", source, "-o", slow_mmap, "-ldl"], check=True)
+        with known.started(self.calls, *arguments, library=f"{self.library}:{slow_mmap}", HEAPVIEW_INTERVAL="0",
+                           HEAPVIEW_SLOW="1") as (_, line):
+            sample = heapview.Viewer(int(line), True).sample()
+        self.assertEqual(sample["callers"]["callers"], [])  # an interval of 0 records none
+        callers.resolve([sample])
+        written = io.StringIO()
+        with contextlib.redirect_stdout(written):
+            callers.print_slow(sample, True)
+        return {**sample["slow"], "text": written.getvalue()}
+
+    def test_calls_are_counted_and_the_slowest_explained(self):
+        slow = self.times("50000")
+        counts = {kind: row["count"] for kind, row in slow["calls"].items()}
+        # The C library makes a few calls of its own.
+        self.assertEqual(counts["reallocate"], 50000)
+        self.assertTrue(100002 <= counts["allocate"] < 100050, counts)
+        self.assertTrue(100000 <= counts["free"] < 100050, counts)
+        for row in slow["calls"].values():
+            self.assertTrue(0 < row["p50"] <= row["p99"] <= row["p99.9"] <= row["p99.99"] <= row["p100"], row)
+            self.assertLess(row["p50"], 5000)
+            self.assertGreater(row["ns"], row["count"])
+        self.assertTrue(0 < slow["clock_cost"] < 5000)
+        # The wait in the kernel is voluntary, so the scheduler is not to blame.
+        worst = slow["slowest"][0]
+        self.assertEqual((worst["kind"], worst["requested"]), ("allocate", 3 << 30))
+        self.assertTrue(30e6 <= worst["system"]["mmap"] <= worst["ns"] < 60e6, worst)
+        self.assertGreaterEqual(worst["waits"], 1)
+        self.assertEqual([frame.split(" ")[0] for frame in callers.interesting(worst["frames"])], ["huge", "main"])
+        self.assertRegex(slow["text"], r"allocate 3221225472 bytes, [3-5]\d\.\d ms, at -?\d+ ms\n    [3-5]\d\.\d ms in mmap, .*waited .*\n    huge")
+
+    def test_a_child_counts_its_own_calls(self):
+        slow = self.times("3000", "fork")
+        self.assertTrue(77 <= slow["calls"]["allocate"]["count"] < 100, slow["calls"])
+        self.assertNotIn("reallocate", slow["calls"])
+        self.assertFalse([call for call in slow["slowest"] if call["requested"] == 3 << 30])
+
+    @unittest.skipUnless(shutil.which("taskset"), "needs taskset")
+    def test_interruptions_are_not_blamed_on_the_allocator(self):
+        processor = str(max(os.sched_getaffinity(0)))
+        with subprocess.Popen(["taskset", "-c", processor, sys.executable, "-c", "while True: pass"]) as other:
+            try:
+                slow = self.times_on(processor)
+            finally:
+                other.kill()
+        # The other program gets the processor for some milliseconds each time, often during a call.
+        self.assertGreater(slow["interrupted"][0]["ns"], 1e6)
+        ours = [call for call in slow["slowest"] if call["requested"] != 3 << 30]
+        self.assertLess(ours[0]["ns"], slow["interrupted"][0]["ns"])
+        self.assertIn("the scheduler ran something else", slow["text"])
+
+    def times_on(self, processor: str) -> dict:
+        allowed = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, {int(processor)})  # the program inherits this
+        try:
+            return self.times("3000000")
+        finally:
+            os.sched_setaffinity(0, allowed)
 
     def test_a_forked_child_can_allocate(self):
         """A child must not inherit the recorder's lock from a thread that it does not have."""
@@ -166,7 +289,7 @@ class Recorded(unittest.TestCase):
                   "    os.waitpid(child, 0)\n"
                   "os._exit(0)\n")
         subprocess.run([sys.executable, "-W", "ignore", "-c", script], check=True, timeout=30, env={
-            **os.environ, "LD_PRELOAD": self.library, "HEAPVIEW_INTERVAL": "1", "PYTHONMALLOC": "malloc"})
+            **os.environ, "LD_PRELOAD": self.library, "HEAPVIEW_INTERVAL": "1", "HEAPVIEW_SLOW": "1", "PYTHONMALLOC": "malloc"})
 
 
 class Text(unittest.TestCase):
@@ -199,6 +322,11 @@ class Text(unittest.TestCase):
             named = callers.name_addresses(set(inside.values()), mapping)
             self.assertEqual(named[inside["exported"]], ["exported (library.so)"])
             self.assertRegex(named[inside["hidden"]][0], r"^library\.so\+0x")
+
+    def test_percentiles(self):
+        counts = [0] * 640
+        counts[0], counts[16 + 4], counts[32] = 90, 9, 1  # up to 16 ns, 40 and 41 ns, 64 to 67 ns
+        self.assertEqual([callers.percentile(counts, share) for share in (50, 90, 91, 99, 99.9, 100)], [16, 16, 41, 41, 67, 67])
 
     def test_addresses_without_names_say_where_they_are(self):
         self.assertEqual(callers.name_addresses({0x5010}, [(0x5000, 0x6000, 0x2000, "/nonexistent/lib.so")]), {0x5010: ["lib.so+0x200f"]})

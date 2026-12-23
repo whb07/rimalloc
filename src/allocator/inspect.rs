@@ -6,7 +6,7 @@
 //! allocator reads it. `Subproc` points to it so that the linker keeps it.
 #![deny(unsafe_code)]
 
-use core::sync::atomic::{AtomicBool, AtomicI64};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 
 use crate::allocator::block::atomic::ThreadFreeWord;
 use crate::allocator::config::{
@@ -19,7 +19,7 @@ use crate::internal::atomic::SyncCell;
 use crate::internal::bitmap;
 
 /// Marks the table in memory. Change the digits when the reader must change with the table.
-const MAGIC: [u8; 16] = *b"rimalloc-view-02";
+const MAGIC: [u8; 16] = *b"rimalloc-view-03";
 
 /// One structure's name, field names and field offsets.
 #[repr(C)]
@@ -98,6 +98,9 @@ pub(crate) struct Table {
     options: &'static OptionEntry,
     option_values: &'static AtomicI64,
     option_count: usize,
+    /// The counters of a `bench-diagnostics` build, with their names; null in other builds.
+    diagnostics: Option<&'static AtomicU64>,
+    diagnostic_names: Option<&'static Fields>,
 }
 
 static STRUCTS: [Fields; 15] = [
@@ -139,4 +142,12 @@ pub(crate) static TABLE: Table = Table {
     options: &options::OPTION_ENTRIES[0],
     option_values: &options::OPTION_VALUES[0],
     option_count: options::OPTION_ENTRIES.len(),
+    #[cfg(feature = "bench-diagnostics")]
+    diagnostics: Some(&crate::allocator::bench_diagnostics::COUNTERS[0]),
+    #[cfg(feature = "bench-diagnostics")]
+    diagnostic_names: Some(&crate::allocator::bench_diagnostics::FIELDS),
+    #[cfg(not(feature = "bench-diagnostics"))]
+    diagnostics: None,
+    #[cfg(not(feature = "bench-diagnostics"))]
+    diagnostic_names: None,
 };

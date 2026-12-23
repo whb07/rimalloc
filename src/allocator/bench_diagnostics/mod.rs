@@ -36,6 +36,15 @@ macro_rules! counters {
         const COUNTER_NAMES: [&str; COUNTER_COUNT] = [$($name,)*];
         const COUNTER_COUNT: usize = [$($name,)*].len();
 
+        /// Where each counter is in [`COUNTERS`], for `benchmarks/heapview.py`.
+        #[cfg(rimalloc_inspect)]
+        pub(crate) static FIELDS: crate::allocator::inspect::Fields =
+            crate::allocator::inspect::Fields::new(
+                concat!("Diagnostics" $(, " ", $name)*),
+                &[$(Counter::$variant as usize * size_of::<AtomicU64>()),*],
+                size_of::<[AtomicU64; COUNTER_COUNT]>(),
+            );
+
         $($(
             #[inline(always)]
             pub(crate) fn $fn_name() {
@@ -114,7 +123,8 @@ counters! {
     PageQueueSelected9Plus => "page_queue_selected_9_plus",
 }
 
-static COUNTERS: [AtomicU64; COUNTER_COUNT] = [const { AtomicU64::new(0) }; COUNTER_COUNT];
+pub(crate) static COUNTERS: [AtomicU64; COUNTER_COUNT] =
+    [const { AtomicU64::new(0) }; COUNTER_COUNT];
 
 #[inline(always)]
 fn inc(counter: Counter, amount: u64) {

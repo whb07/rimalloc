@@ -791,8 +791,9 @@ impl PageCapacity {
     }
 }
 
-/// NUMA node affinity.
+/// NUMA node affinity. The representation is fixed for `benchmarks/heapview.py`: a tag, then the node.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
 pub(crate) enum NumaNode {
     /// Any NUMA node is acceptable.
     Any,

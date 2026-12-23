@@ -1,10 +1,14 @@
-/* Records who allocates: preloaded in front of rimalloc by `heapview.py --callers`, which reads
-   `table` below from outside, also from a core dump. The allocator itself is not changed.
+/* Records who allocates, and which calls are slow: preloaded in front of rimalloc by `heapview.py
+   --callers` and `--slow`, which reads `table` below from outside, also from a core dump. The
+   allocator itself is not changed.
 
    One allocation is recorded for every HEAPVIEW_INTERVAL bytes on average, at random, so a block
    of `size` bytes is recorded with probability 1 - exp(-size / interval), whatever the program's
-   pattern; an interval of 1 records every block. A recorded block is forgotten when it is freed.
-   Its call stack comes from the unwinder and needs no frame pointers. */
+   pattern; an interval of 1 records every block, and 0 none. A recorded block is forgotten when it
+   is freed. Its call stack comes from the unwinder and needs no frame pointers.
+
+   With HEAPVIEW_SLOW set, every call is timed. The times are counted by size, and the slowest calls
+   are kept with their call stacks and what the kernel did meanwhile. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -17,6 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
 #include <unwind.h>
 
 enum {
@@ -26,7 +33,15 @@ enum {
   MAX_BLOCKS = 1 << 22,
   FILTER = 1 << 20,
   SKIP = 4,               /* frames of this library that can precede the caller's */
+  STEPS = 16,             /* parts of each power of two in which times are counted, so to 1/16 */
+  TIMES = 40 * STEPS,
+  SHARDS = 64,            /* threads that count without sharing cache lines */
+  SLOWEST = 128,
+  SLOW = 1000,            /* ns: faster calls are never kept */
+  USAGE_AGE = 10000,      /* ns: how old a thread's page fault and switch counts may be before a call */
 };
+enum kind { ALLOCATE, REALLOCATE, FREE, KINDS };
+enum system { MMAP, MUNMAP, MADVISE, MPROTECT, SYSTEMS };
 
 /* One call stack that allocates blocks of one size. */
 struct caller {
@@ -44,6 +59,22 @@ struct block {
   uint64_t caller;
 };
 
+/* How long calls took. */
+struct shard {
+  _Atomic uint64_t calls[KINDS][TIMES];
+  _Atomic uint64_t time[KINDS];
+} __attribute__((aligned(64)));
+
+struct slow {
+  uint64_t duration; /* ns; 0 while the rest is written */
+  uint64_t began;    /* CLOCK_MONOTONIC, ns */
+  uint64_t kind, requested, thread;
+  uint64_t faults, waits;               /* page faults; times the thread gave up its processor, for a lock or the kernel */
+  uint64_t system_calls, system_time[SYSTEMS];
+  uint64_t depth;
+  uintptr_t frames[DEPTH];
+};
+
 static struct {
   char magic[16];
   uint64_t interval;
@@ -52,7 +83,13 @@ static struct {
   uint64_t block_size, block_slots, block_count;
   struct block* blocks;
   uint64_t dropped; /* recorded too many blocks: these are missing */
-} table = {.magic = "rimalloc-call-01", .caller_size = sizeof(struct caller), .block_size = sizeof(struct block)};
+  uint64_t kinds, times, shard_size, shards; /* the shards used so far */
+  struct shard* shard;                       /* null: calls are not timed */
+  uint64_t slow_size, slow_count[2];
+  struct slow* slow[2]; /* the slowest calls; second, those that the scheduler interrupted */
+  uint64_t clock_cost;  /* ns that every time includes */
+} table = {.magic = "rimalloc-call-02", .caller_size = sizeof(struct caller), .block_size = sizeof(struct block),
+           .kinds = KINDS, .times = TIMES, .shard_size = sizeof(struct shard), .slow_size = sizeof(struct slow)};
 
 /* How many recorded blocks have an address with this hash. Nearly every `free` finds a 0 here
    and needs no lock. */
@@ -65,6 +102,13 @@ static _Atomic bool ready;
 LOCAL int64_t countdown; /* bytes until this thread's next recorded allocation */
 LOCAL uint64_t random_state;
 LOCAL bool busy; /* recording: what the unwinder allocates is not recorded */
+LOCAL bool inside; /* a timed call */
+LOCAL uint64_t system_calls, system_time[SYSTEMS]; /* in this timed call */
+LOCAL struct shard* own_shard;
+LOCAL struct {
+  uint64_t taken;
+  long faults, waits, interruptions;
+} usage; /* this thread's, at some time before the timed call */
 
 static uint64_t mix(uint64_t x) {
   x = (x ^ x >> 30) * 0xbf58476d1ce4e5b9u;
@@ -81,6 +125,10 @@ static int64_t draw(void) {
 /* The countdown ran out, or this thread allocates for the first time. */
 static __attribute__((noinline)) bool due_now(size_t size) {
   if (!atomic_load_explicit(&ready, memory_order_acquire)) return false;
+  if (!table.interval) {
+    countdown = INT64_MAX;
+    return false;
+  }
   if (!random_state) {
     random_state = mix((uintptr_t)&countdown ^ (uint64_t)pthread_self() << 16) | 1;
     countdown = draw() - (int64_t)size;
@@ -107,6 +155,24 @@ static _Unwind_Reason_Code step(struct _Unwind_Context* context, void* argument)
   if (!address || walk->count == DEPTH + SKIP) return _URC_END_OF_STACK;
   walk->frames[walk->count++] = address;
   return _URC_NO_REASON;
+}
+
+/* The call stack from the return address `from` on, without this library's own frames before it;
+   returns its depth. */
+static int walk_stack(uintptr_t frames[DEPTH + SKIP], void* from) {
+  struct walk walk = {frames, 0};
+  int first = 0;
+  busy = true;
+  _Unwind_Backtrace(step, &walk);
+  busy = false;
+  while (first < SKIP && first < walk.count && frames[first] != (uintptr_t)from) first++;
+  if (first == SKIP || first >= walk.count) { /* no unwind information */
+    frames[0] = (uintptr_t)from;
+    return 1;
+  }
+  int depth = walk.count - first < DEPTH ? walk.count - first : DEPTH;
+  memmove(frames, frames + first, (size_t)depth * sizeof *frames);
+  return depth;
 }
 
 /* The position of the caller with this call stack and block size; `lock` is held. */
@@ -177,23 +243,11 @@ static void add_block(struct block block) { /* `lock` is held */
 
 static __attribute__((noinline)) void record(void* address, size_t requested, size_t block_size, void* from) {
   uintptr_t frames[DEPTH + SKIP];
-  struct walk walk = {frames, 0};
-  int saved = errno, first = 0;
-  busy = true;
-  _Unwind_Backtrace(step, &walk);
-  busy = false;
-  /* Leave out this library's own frames. */
-  while (first < SKIP && first < walk.count && frames[first] != (uintptr_t)from) first++;
-  if (first == SKIP || first >= walk.count) { /* no unwind information */
-    first = 0;
-    frames[0] = (uintptr_t)from;
-    walk.count = 1;
-  }
-  int depth = walk.count - first < DEPTH ? walk.count - first : DEPTH;
+  int saved = errno, depth = walk_stack(frames, from);
   pthread_mutex_lock(&lock);
   if (table.block_count >= table.block_slots / 4 * 3 && table.block_slots < MAX_BLOCKS) grow_blocks();
   if (table.block_count < table.block_slots / 4 * 3) {
-    struct block block = {(uintptr_t)address, requested, find_caller(block_size, frames + first, depth)};
+    struct block block = {(uintptr_t)address, requested, find_caller(block_size, frames, depth)};
     table.callers[block.caller].total++;
     table.callers[block.caller].total_requested += requested;
     add_block(block);
@@ -249,6 +303,103 @@ static inline struct block forget(void* address) {
     (__typeof__(&name))function;                                                    \
   })
 
+static uint64_t clock_now(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}
+
+static __attribute__((noinline)) void take_usage(uint64_t now) {
+  struct rusage used;
+  getrusage(RUSAGE_THREAD, &used);
+  usage.taken = now;
+  usage.faults = used.ru_minflt + used.ru_majflt;
+  usage.waits = used.ru_nvcsw;
+  usage.interruptions = used.ru_nivcsw;
+}
+
+/* Begin to time a call, unless it is part of another; returns 0 if it is not timed. The kernel's
+   counts for this thread are read only when the last ones are old, because that costs far more
+   than most calls. So what happened up to USAGE_AGE before a call can count as part of it. */
+static inline uint64_t begin(void) {
+  if (__builtin_expect(!table.shard, 1) || inside || busy) return 0;
+  uint64_t now = clock_now();
+  if (now - usage.taken > USAGE_AGE) {
+    take_usage(now);
+    now = clock_now();
+  }
+  inside = true;
+  system_calls = 0;
+  return now;
+}
+
+/* Where a call that took this long belongs: a free place, or that of the fastest one kept if that
+   was faster, or SLOWEST if none. `lock` is held. */
+static uint64_t slow_place(int list, uint64_t duration) {
+  if (table.slow_count[list] < SLOWEST) return table.slow_count[list];
+  uint64_t place = 0;
+  for (uint64_t i = 1; i < SLOWEST; i++)
+    if (table.slow[list][i].duration < table.slow[list][place].duration) place = i;
+  return duration > table.slow[list][place].duration ? place : SLOWEST;
+}
+
+/* Keep a call if it is among the slowest. Those that the scheduler interrupted are kept apart:
+   their time says nothing about the allocator, and they would hide the others. */
+static __attribute__((noinline)) void keep_slow(uint64_t began, uint64_t duration, enum kind kind, size_t requested, void* from) {
+  uintptr_t frames[DEPTH + SKIP];
+  long faults = usage.faults, waits = usage.waits, interruptions = usage.interruptions;
+  take_usage(began + duration);
+  int list = usage.interruptions != interruptions, saved = errno;
+  pthread_mutex_lock(&lock);
+  uint64_t place = slow_place(list, duration);
+  pthread_mutex_unlock(&lock);
+  if (place == SLOWEST) return;
+  int depth = walk_stack(frames, from);
+  pthread_mutex_lock(&lock);
+  place = slow_place(list, duration); /* other threads kept theirs meanwhile */
+  if (place == SLOWEST) {
+    pthread_mutex_unlock(&lock);
+    errno = saved;
+    return;
+  }
+  if (place == table.slow_count[list]) table.slow_count[list]++;
+  struct slow* slow = &table.slow[list][place];
+  __atomic_store_n(&slow->duration, 0, __ATOMIC_SEQ_CST);
+  slow->began = began;
+  slow->kind = kind;
+  slow->requested = requested;
+  slow->thread = (uint64_t)gettid();
+  slow->faults = (uint64_t)(usage.faults - faults);
+  slow->waits = (uint64_t)(usage.waits - waits);
+  slow->system_calls = system_calls;
+  for (int i = 0; i < SYSTEMS; i++) slow->system_time[i] = system_calls ? system_time[i] : 0;
+  slow->depth = (uint64_t)depth;
+  memcpy(slow->frames, frames, (size_t)depth * sizeof *frames);
+  __atomic_store_n(&slow->duration, duration, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&lock);
+  errno = saved;
+}
+
+static inline void finish(uint64_t* began, enum kind kind, size_t requested, void* from) {
+  if (!*began) return;
+  uint64_t duration = clock_now() - *began, time = duration < STEPS ? STEPS : duration;
+  int power = 63 - __builtin_clzll(time); /* at least 4, for 16 steps */
+  uint64_t index = (uint64_t)(power - 4) * STEPS + (time >> (power - 4)) - STEPS;
+  if (!own_shard) own_shard = &table.shard[__atomic_fetch_add(&table.shards, 1, __ATOMIC_RELAXED) % SHARDS];
+  atomic_fetch_add_explicit(&own_shard->calls[kind][index < TIMES ? index : TIMES - 1], 1, memory_order_relaxed);
+  atomic_fetch_add_explicit(&own_shard->time[kind], duration, memory_order_relaxed);
+  if (__builtin_expect(duration >= SLOW, 0)) keep_slow(*began, duration, kind, requested, from);
+}
+
+/* However the call ends: `operator new` can throw. */
+static inline void leave(uint64_t* began) {
+  if (*began) inside = false;
+}
+
+/* Time the rest of the enclosing function up to `TIMED_UNTIL_HERE`. */
+#define TIMED __attribute__((cleanup(leave))) uint64_t began = begin()
+#define TIMED_UNTIL_HERE(kind, size) finish(&began, kind, size, __builtin_return_address(0))
+
 #define EXPORT __attribute__((visibility("default")))
 #define ALLOCATED(address, size)                                                    \
   do {                                                                              \
@@ -257,26 +408,42 @@ static inline struct block forget(void* address) {
     if (block_ && due(size_))                                                       \
       record(block_, size_, NEXT(malloc_usable_size)(block_), __builtin_return_address(0)); \
   } while (0)
+/* A function that allocates `size` bytes with `call`. */
+#define ALLOCATE_WITH(call, size)                                                   \
+  TIMED;                                                                            \
+  void* address = (call);                                                           \
+  TIMED_UNTIL_HERE(ALLOCATE, size);                                                 \
+  ALLOCATED(address, size);                                                         \
+  return address
+
+/* System calls that the allocator makes in a timed call. */
+#define SYSTEM(system, type, name, parameters, arguments)                           \
+  EXPORT type name parameters {                                                     \
+    if (!inside) return NEXT(name) arguments;                                       \
+    uint64_t began = clock_now();                                                   \
+    type result = NEXT(name) arguments;                                             \
+    if (!system_calls++) memset(system_time, 0, sizeof system_time);                \
+    system_time[system] += clock_now() - began;                                     \
+    return result;                                                                  \
+  }
+SYSTEM(MMAP, void*, mmap, (void* at, size_t size, int access, int flags, int file, off_t offset), (at, size, access, flags, file, offset))
+SYSTEM(MUNMAP, int, munmap, (void* at, size_t size), (at, size))
+SYSTEM(MADVISE, int, madvise, (void* at, size_t size, int advice), (at, size, advice))
+SYSTEM(MPROTECT, int, mprotect, (void* at, size_t size, int access), (at, size, access))
 
 EXPORT size_t malloc_usable_size(void* address) { return NEXT(malloc_usable_size)(address); }
 
-EXPORT void* malloc(size_t size) {
-  void* address = NEXT(malloc)(size);
-  ALLOCATED(address, size);
-  return address;
-}
+EXPORT void* malloc(size_t size) { ALLOCATE_WITH(NEXT(malloc)(size), size); }
 
-EXPORT void* calloc(size_t count, size_t size) {
-  void* address = NEXT(calloc)(count, size);
-  ALLOCATED(address, count * size);
-  return address;
-}
+EXPORT void* calloc(size_t count, size_t size) { ALLOCATE_WITH(NEXT(calloc)(count, size), count * size); }
 
 /* What moved or changed size counts as freed and allocated again, by whoever did that. */
 #define REALLOCATE(address, bytes, call)         \
   size_t wanted = (bytes);                       \
   struct block before = forget(address);         \
+  TIMED;                                         \
   void* moved = (call);                          \
+  TIMED_UNTIL_HERE(REALLOCATE, wanted);          \
   if (moved) {                                   \
     ALLOCATED(moved, wanted);                    \
   } else if (before.address && wanted) {         \
@@ -293,42 +460,33 @@ EXPORT void* reallocarray(void* address, size_t count, size_t size) {
 }
 
 EXPORT int posix_memalign(void** result, size_t alignment, size_t size) {
+  TIMED;
   int error = NEXT(posix_memalign)(result, alignment, size);
+  TIMED_UNTIL_HERE(ALLOCATE, size);
   if (!error) ALLOCATED(*result, size);
   return error;
 }
 
-EXPORT void* aligned_alloc(size_t alignment, size_t size) {
-  void* address = NEXT(aligned_alloc)(alignment, size);
-  ALLOCATED(address, size);
-  return address;
-}
+EXPORT void* aligned_alloc(size_t alignment, size_t size) { ALLOCATE_WITH(NEXT(aligned_alloc)(alignment, size), size); }
 
-EXPORT void* memalign(size_t alignment, size_t size) {
-  void* address = NEXT(memalign)(alignment, size);
-  ALLOCATED(address, size);
-  return address;
-}
+EXPORT void* memalign(size_t alignment, size_t size) { ALLOCATE_WITH(NEXT(memalign)(alignment, size), size); }
 
-EXPORT void free(void* address) {
-  forget(address);
-  NEXT(free)(address);
-}
+/* The size of a slow free is not known: looking it up would load what the free then needs. */
+#define FREE_WITH(call)                          \
+  forget(address);                               \
+  TIMED;                                         \
+  call;                                          \
+  TIMED_UNTIL_HERE(FREE, 0)
+
+EXPORT void free(void* address) { FREE_WITH(NEXT(free)(address)); }
 
 /* The C++ operators, by their mangled names; rimalloc has its own, which do not call `malloc`. */
 #define NEW(name, parameters, arguments)          \
   EXPORT void* name parameters;                   \
-  void* name parameters {                         \
-    void* address = NEXT(name) arguments;         \
-    ALLOCATED(address, size);                     \
-    return address;                               \
-  }
+  void* name parameters { ALLOCATE_WITH(NEXT(name) arguments, size); }
 #define DELETE(name, parameters, arguments)       \
   EXPORT void name parameters;                    \
-  void name parameters {                          \
-    forget(address);                              \
-    NEXT(name) arguments;                         \
-  }
+  void name parameters { FREE_WITH(NEXT(name) arguments); }
 #define NEW_AND_DELETE(new, delete)                                                                                \
   NEW(new##m, (size_t size), (size))                                                                               \
   NEW(new##mRKSt9nothrow_t, (size_t size, const void* tag), (size, tag))                                           \
@@ -345,21 +503,39 @@ NEW_AND_DELETE(_Zna, _ZdaPv)
 
 static void before_fork(void) { pthread_mutex_lock(&lock); }
 static void after_fork(void) { pthread_mutex_unlock(&lock); }
+/* A child has its parent's blocks, but has made no calls yet. */
+static void after_fork_in_child(void) {
+  if (table.shard) {
+    memset(table.shard, 0, (table.shards < SHARDS ? table.shards : SHARDS) * sizeof *table.shard);
+    table.slow_count[0] = table.slow_count[1] = 0;
+  }
+  after_fork();
+}
 
 /* Linked with `-z initfirst`, so that it sees what other libraries allocate as they start. That is
    also before the C library knows the environment, so `getenv` would find nothing. */
 static __attribute__((constructor)) void start(int count, char** arguments, char** environment) {
-  static const char name[] = "HEAPVIEW_INTERVAL=";
+  static const char interval[] = "HEAPVIEW_INTERVAL=", slow[] = "HEAPVIEW_SLOW=";
   (void)count, (void)arguments;
   table.interval = 1 << 16;
-  for (; *environment; environment++)
-    if (!strncmp(*environment, name, sizeof name - 1)) table.interval = strtoull(*environment + sizeof name - 1, NULL, 10);
+  for (; *environment; environment++) {
+    if (!strncmp(*environment, interval, sizeof interval - 1))
+      table.interval = strtoull(*environment + sizeof interval - 1, NULL, 10);
+    if (!strncmp(*environment, slow, sizeof slow - 1) && !table.shard) {
+      table.slow[0] = reserve(2 * SLOWEST * sizeof *table.slow[0]);
+      table.slow[1] = table.slow[0] + SLOWEST;
+      uint64_t first = clock_now();
+      for (int i = 0; i < 1000; i++) clock_now();
+      table.clock_cost = (clock_now() - first) / 1001;
+      table.shard = reserve(SHARDS * sizeof *table.shard); /* from here on, calls are timed */
+    }
+  }
   table.callers = reserve(CALLERS * sizeof *table.callers);
   table.caller_count = 1;
   table.blocks = reserve(FIRST_BLOCKS * sizeof *table.blocks);
   table.block_slots = FIRST_BLOCKS;
   caller_index = reserve(2 * CALLERS * sizeof *caller_index);
   filter = reserve(FILTER * sizeof *filter);
-  pthread_atfork(before_fork, after_fork, after_fork);
+  pthread_atfork(before_fork, after_fork, after_fork_in_child);
   atomic_store_explicit(&ready, true, memory_order_release);
 }

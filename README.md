@@ -54,6 +54,8 @@ release builds from outside, so the program runs at full speed. Child processes 
 benchmarks/heapview.py -- git log --stat                 # preloads a build of this tree
 benchmarks/heapview.py --library none -- ./my-program    # rimalloc is linked in
 benchmarks/heapview.py --callers -- ./my-program         # which functions allocated the memory?
+benchmarks/heapview.py --slow -- ./my-program            # how long do calls take, and why are some slow?
+benchmarks/heapview.py --decisions -- ./my-program       # why does the allocator do what it does?
 sudo benchmarks/heapview.py --pid 1234 --seconds 10
 benchmarks/heapview.py --core FILE --explain 0x7f5e10a4c040   # which block is this, is it free?
 benchmarks/heapview.py --core FILE --check               # writes to freed blocks, double frees
@@ -66,6 +68,15 @@ any block. The library sees calls of `malloc` and C++ `new`, so leave out `#[glo
 in a Rust program for this. To look at a service while it runs, or at its core dump, start it
 with `LD_PRELOAD=target/heapview/librimalloc-callers.so:librimalloc.so` (built by the first
 `--callers`) and use `--pid` or `--core`.
+
+`--slow` uses the same library to time every call: the median and the slowest 1%, 0.1% and
+0.01%, and for the slowest calls who made them and whether the time went into system calls, page
+faults or waiting. Calls that the scheduler interrupted are listed apart. The program takes 1.1
+to 2.6 times the CPU time. For a service, set `HEAPVIEW_SLOW=1` as well.
+
+`--decisions` runs a build with the feature `bench-diagnostics`, which counts how long the
+allocator looks for pages, why it does not reuse abandoned ones and how often threads get in each
+other's way, with the options that change it. Compare speed with ordinary builds only.
 
 ## Comparing two builds (Linux)
 

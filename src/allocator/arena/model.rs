@@ -119,7 +119,10 @@ crate::allocator::inspect::fields!(ArenaPages { pages });
 #[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(Arena {
     slice_count,
+    numa_node,
+    purge_expire,
     slices_free,
+    slices_committed,
     slices_dirty,
     slices_purge,
     pages_meta,

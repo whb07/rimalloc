@@ -181,6 +181,7 @@ crate::allocator::inspect::fields!(Page {
     used,
     capacity,
     reserved,
+    retire_expire,
     local_free,
     xthread_free,
     block_size,

@@ -9,9 +9,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 
 import bench
+import decisions
 import heapview
 
 PROGRAM = r"""
@@ -145,6 +147,57 @@ int main(int argc, char** argv) {
 }
 """
 
+# Has 40 MB in use, then frees that and has 80 MB resident that are not the allocator's.
+PEAK = r"""
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+static char* blocks[40000];
+
+int main(void) {
+  for (int i = 0; i < 40000; i++) blocks[i] = memset(malloc(1000), 1, 1000);
+  usleep(200000);
+  for (int i = 0; i < 40000; i++) if (i % 1000) free(blocks[i]);
+  memset(mmap(0, 80000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), 1, 80000000);
+  usleep(200000);
+  return 0;
+}
+"""
+
+# One thread allocates 20000 blocks, another frees them, and the first one allocates as many again.
+# Then a thread frees all that it allocated, whole pages of it.
+REMOTE = r"""
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void* blocks[20000];
+static void allocate(void) { for (int i = 0; i < 20000; i++) blocks[i] = malloc(200); }
+static void* release(void* unused) { for (int i = 0; i < 20000; i++) free(blocks[i]); return unused; }
+static void* visit(void* unused) {
+  void* own[2000];
+  for (int i = 0; i < 2000; i++) own[i] = malloc(3000);
+  for (int i = 0; i < 2000; i++) free(own[i]);
+  return unused;
+}
+
+int main(void) {
+  pthread_t thread;
+  allocate();
+  pthread_create(&thread, NULL, release, NULL);
+  pthread_join(thread, NULL);
+  allocate();
+  pthread_create(&thread, NULL, visit, NULL);
+  pthread_join(thread, NULL);
+  puts("ready");
+  fflush(stdout);
+  getchar();
+  return 0;
+}
+"""
+
 # Keeps starting and ending threads that allocate and free, also each other's blocks.
 BUSY = r"""
 #include <pthread.h>
@@ -196,15 +249,6 @@ def started(*command, library: Path, **environment):
             process.kill()
 
 
-def secure_library() -> Path:
-    """A build that encodes its free lists."""
-    output = bench.execute(["cargo", "rustc", "-p", "rimalloc-capi", "--locked", "--release", "--features", "interpose,secure",
-                            "--target-dir", str(bench.ROOT / "target/heapview-secure"),
-                            "--message-format=json-render-diagnostics", "--crate-type", "cdylib"],
-                           bench.ROOT / "target/heapview-secure.log")
-    return bench.cargo_artifact(output, "rimalloc", shared=True)
-
-
 @unittest.skipUnless(sys.platform == "linux", "the viewer reads /proc")
 class KnownProgram(unittest.TestCase):
     @classmethod
@@ -212,8 +256,8 @@ class KnownProgram(unittest.TestCase):
         cls.directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.directory.cleanup)
         root = Path(cls.directory.name)
-        cls.program, cls.damage, cls.busy, cls.hold = (compile_c(root, name, source) for name, source in (
-            ("program", PROGRAM), ("damage", DAMAGE), ("busy", BUSY), ("hold", HOLD)))
+        cls.program, cls.damage, cls.busy, cls.hold, cls.peak, cls.remote = (compile_c(root, name, source) for name, source in (
+            ("program", PROGRAM), ("damage", DAMAGE), ("busy", BUSY), ("hold", HOLD), ("peak", PEAK), ("remote", REMOTE)))
         library = Path(os.environ.get("HEAPVIEW_LIBRARY") or bench.build(bench.default_jobs(), harness=False)["rust_library"])
         stripped = root / "librenamed.so"
         subprocess.run(["strip", "-s", library, "-o", stripped], check=True)
@@ -248,6 +292,10 @@ class KnownProgram(unittest.TestCase):
             self.assertLessEqual(row["in_use"], row["touched"])
             self.assertLessEqual(row["touched"], row["handed_out"])
         self.assertEqual(sample["skipped"], 0)
+        for amount in ("pages", *heapview.AMOUNTS):
+            self.assertEqual(sum(row[amount] for row in sample["fill"].values()), sample["total"][amount])
+        self.assertEqual(sample["fill"]["full"]["in_use"], sample["fill"]["full"]["handed_out"])
+        self.assertEqual(sample["fill"].get("empty", {"in_use": 0})["in_use"], 0)
         # Found by walking the arenas and lists; counted by the allocator.
         self.assertEqual(sample["total"]["pages"], sample["counters"]["pages.current"])
 
@@ -296,12 +344,12 @@ class KnownProgram(unittest.TestCase):
                     process.kill()
                     while heapview.thread_states(process.pid) != {"Z"}:
                         time.sleep(.001)
-                return True
+                return len(calls) < 20
             program, = heapview.watch(process.pid, alive, False, .001, 5)
             self.assertEqual(len(program.samples), 1)
 
     def test_addresses_are_explained(self):
-        for name, library in (("built", self.libraries["built"]), ("encoded free lists", secure_library())):
+        for name, library in (("built", self.libraries["built"]), ("encoded free lists", heapview.build_with("secure"))):
             with self.subTest(library=name), self.running(library) as (pid, lines):
                 with contextlib.closing(heapview.LiveMemory(pid)) as memory:
                     reader = heapview.open_reader(memory)
@@ -405,6 +453,61 @@ class KnownProgram(unittest.TestCase):
         output, samples = self.view("--", self.hold, "15", "20000", interrupt_after=1.5)
         self.assertGreater(len(samples), 3)
         self.assertIn("At the peak", output)
+
+    def test_the_peak_is_when_most_memory_is_in_use(self):
+        output, samples = self.view("--", self.peak)
+        peak, largest = max(samples, key=heapview.in_use), max(samples, key=heapview.resident)
+        self.assertGreaterEqual(heapview.in_use(peak), 40e6)
+        self.assertLess(heapview.in_use(largest), 5e6)
+        self.assertGreater(heapview.resident(largest), heapview.resident(peak) + 10e6)
+        self.assertIn(f"with most memory in use, {peak['seconds'] * 1e3:.0f} ms ---", output)
+        self.assertIn(f"Most resident memory: {heapview.megabytes(heapview.resident(largest))} MB at", output)
+        details = output[output.index("--- At the peak"):]
+        self.assertRegex(details, rf"\n  total +\d+ .* {heapview.megabytes(heapview.in_use(peak))}\n")
+
+    def test_arenas_show_what_happens_to_freed_memory(self):
+        """Each purge setting has its own schedule for the memory of the thread that left."""
+        for delay, expected in (("-1", "-"), ("60000", r"in [1-6]\d{4} ms")):
+            with self.subTest(delay=delay), started(self.remote, library=self.libraries["built"], RIMALLOC_PURGE_DELAY=delay,
+                                                    RIMALLOC_ARENA_EAGER_COMMIT="0") as (process, _):
+                arena, = heapview.Viewer(process.pid, True).sample()["arenas"]
+                self.assertRegex(arena["purge"], f"^{expected}$")
+                self.assertIsNone(arena["numa_node"])
+                self.assertEqual(arena["taken"] + arena["never_used"] + arena["idle_used_before"], arena["size"])
+                # Without eager commit, memory that was never used is not committed.
+                self.assertLess(arena["idle_committed"], arena["size"] / 2)
+        self.assertEqual([heapview.Reader.numa_node(word) for word in (0x0500, 0x0001, 0x0501, 0xff0301)], [None, 0, 5, 3])
+
+    def test_purge_times(self):
+        reader = heapview.Reader.__new__(heapview.Reader)
+        reader.memory = SimpleNamespace(clock=lambda: 2.0)
+        never, at_once = (1 << 63) - 1, (1 << 64) - 1
+        self.assertEqual([reader.purge_time(at) for at in (0, 2500, 1999, at_once, never)], ["-", "in 500 ms", "due", "due", "later"])
+        reader.memory = SimpleNamespace(clock=lambda: None)  # a core dump
+        self.assertEqual([reader.purge_time(at) for at in (0, 2500, at_once, never)], ["-", "later", "due", "later"])
+
+    def test_decisions_are_counted_and_explained(self):
+        library = heapview.build_with("bench-diagnostics")
+        with started(self.remote, library=library) as (process, _):
+            sample = heapview.Viewer(process.pid, True).sample()
+        counters = sample["decisions"]
+        # A new counter must get an explanation, or a reason not to have one.
+        self.assertEqual(decisions.shown() | decisions.NOT_SHOWN, set(counters))
+        self.assertFalse(decisions.shown() & decisions.NOT_SHOWN)
+        self.assertTrue(0 < counters["remote_list_blocks_scanned"] <= 20000)
+        # Each attempt ends in one way.
+        for whole, start in (("abandoned_reclaim_attempts", "abandoned_reclaim_"), ("reabandon_attempts", "reabandon_")):
+            self.assertEqual(sum(count for name, count in counters.items() if name.startswith(start) and name != whole), counters[whole])
+        self.assertEqual(sum(count for name, count in counters.items() if name.startswith("remote_list_len_")), counters["remote_lists_detached"])
+        self.assertEqual(counters["page_queue_searches"], counters["page_queue_success"] + counters["page_queue_fresh_allocations"])
+        self.assertEqual(sum(count for name, count in counters.items() if name.startswith("page_queue_selected_")), counters["page_queue_success"])
+        text = "\n".join(decisions.lines(counters))
+        # The first thread gives up its full pages, and the one that frees their blocks takes them over. Every build counts that.
+        self.assertGreater(counters["abandoned_reclaim_success"], 10)
+        self.assertEqual(counters["abandoned_reclaim_success"], sample["counters"]["pages_reclaim_on_free"])
+        self.assertRegex(text, rf"{counters['remote_list_blocks_scanned']:,}  blocks taken back, [\d.]+ in each list")
+        self.assertNotIn("Damaged", text)
+        self.assertEqual(self.look(self.libraries["built"], False)[1]["decisions"], None)
 
     def test_changed_options_are_shown(self):
         with started(self.damage, "none", library=self.libraries["built"], RIMALLOC_PURGE_DELAY="-1") as (process, _):

@@ -1,4 +1,5 @@
-"""Who allocates: reads and explains what `callers.c` recorded in a program that `heapview.py` views."""
+"""Who allocates, and which calls are slow: reads and explains what `callers.c` recorded in a program that
+`heapview.py` views."""
 from __future__ import annotations
 
 import bisect
@@ -15,11 +16,15 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 LIBRARY = HERE.parent / "target/heapview/librimalloc-callers.so"
-MAGIC = b"rimalloc-call-01"
+MAGIC = b"rimalloc-call-02"
 INTERVAL = 1 << 16
 MIB = 1 << 20
 MAX_CALLERS = 8
 MAX_FRAMES = 12
+# As in `callers.c`.
+KINDS = ("allocate", "reallocate", "free")
+SYSTEM_CALLS = ("mmap", "munmap", "madvise", "mprotect")
+STEPS, SHARDS, SLOWEST = 16, 64, 128
 # Functions between the one that wanted memory and the allocator.
 PLUMBING = re.compile(r"^(operator new|__rust_|__rdl_|__rg_|alloc::|<alloc::|<?std::(alloc|sys::alloc|__new_allocator|__allocate|"
                       r"allocator|allocator_traits|_Vector_base|__cxx11::basic_string.*::_M_(create|construct))|"
@@ -79,6 +84,16 @@ class Recorder:
                 chance = -math.expm1(-requested / live / interval) if interval > 1 else 1
                 callers.append({"block_size": block_size, "recorded": live, "blocks": live / (chance or 1), "frames": self.frames[index]})
         return {"interval": interval, "dropped": dropped, "callers": callers, "mappings": self.memory.mappings()}
+
+    def slow(self) -> dict | None:
+        """How long the calls took so far, and the slowest ones, unread; None if calls are not timed."""
+        kinds, times, shard_size, shards, shard, size, *counts, first, second, clock_cost = struct.unpack(
+            "<11Q", self.memory.read(self.address + len(MAGIC) + 72, 88))
+        if not shard:
+            return None
+        return {"kinds": kinds, "times": times, "shard_size": shard_size, "size": size, "clock_cost": clock_cost, "mappings": self.memory.mappings(),
+                "shards": self.memory.read(shard, min(shards, SHARDS) * shard_size),
+                "calls": [self.memory.read(at, count * size) for at, count in zip((first, second), counts)]}
 
     def of_block(self, start: int, size: int) -> tuple[int, ...] | None:
         """The call stack that allocated the block at `start`, if it was recorded."""
@@ -182,13 +197,113 @@ def condense(frames) -> list[str]:
 
 
 def resolve(samples: list[dict]) -> None:
-    """Replace the addresses in samples' call stacks by names."""
+    """Replace the addresses in samples' call stacks by names, and read the times of calls."""
     for sample in samples:
+        if sample.get("slow") and "shards" in sample["slow"]:
+            sample["slow"] = read_slow(sample["slow"])
         recorded = sample.get("callers")
         if recorded and "mappings" in recorded:
             names = name_addresses({address for caller in recorded["callers"] for address in caller["frames"]}, recorded.pop("mappings"))
             for caller in recorded["callers"]:
                 caller["frames"] = [name for address in caller["frames"] for name in names[address]]
+
+
+def read_slow(slow: dict) -> dict:
+    """What `Recorder.slow` returned, in words and numbers. Times are in nanoseconds."""
+    kinds, times = slow["kinds"], slow["times"]
+    counts, totals = [[0] * times for _ in range(kinds)], [0] * kinds
+    for start in range(0, len(slow["shards"]), slow["shard_size"]):
+        numbers = struct.unpack_from(f"<{kinds * times + kinds}Q", slow["shards"], start)
+        for kind in range(kinds):
+            counts[kind] = list(map(sum, zip(counts[kind], numbers[kind * times:(kind + 1) * times])))
+            totals[kind] += numbers[kinds * times + kind]
+    kept = []
+    for data in slow["calls"]:
+        calls = []
+        for start in range(0, len(data), slow["size"]):
+            duration, began, kind, requested, thread, faults, waits, system_calls = struct.unpack_from("<8Q", data, start)
+            system = struct.unpack_from(f"<{len(SYSTEM_CALLS)}Q", data, start + 64)
+            depth, = struct.unpack_from("<Q", data, start + 96)
+            if duration and kind < kinds and depth <= (slow["size"] - 104) // 8:  # not just being written
+                calls.append({"ns": duration, "began": began, "kind": KINDS[kind], "requested": requested, "thread": thread,
+                              "faults": faults, "waits": waits, "system_calls": system_calls,
+                              "system": {name: time for name, time in zip(SYSTEM_CALLS, system) if time},
+                              "frames": struct.unpack_from(f"<{depth}Q", data, start + 104)})
+        kept.append(sorted(calls, key=lambda call: -call["ns"]))
+    names = name_addresses({address for calls in kept for call in calls for address in call["frames"]}, slow["mappings"])
+    for call in itertools.chain(*kept):
+        call["frames"] = [name for address in call["frames"] for name in names[address]]
+    return {"calls": {KINDS[kind]: {"count": sum(counts[kind]), "ns": totals[kind],
+                                    **{f"p{share}": percentile(counts[kind], share) for share in (50, 99, 99.9, 99.99, 100)}}
+                      for kind in range(kinds) if any(counts[kind])}, "clock_cost": slow["clock_cost"], "slowest": kept[0], "interrupted": kept[1]}
+
+
+def percentile(counts: list[int], share: float) -> int:
+    """The time that `share` percent of the counted calls did not exceed, to 1/16."""
+    wanted, seen = sum(counts) * share / 100, 0
+    for index, count in enumerate(counts):
+        seen += count
+        if count and seen >= wanted:
+            return (STEPS + index % STEPS + 1 << index // STEPS) - 1
+    return 0
+
+
+def duration(ns: float) -> str:
+    for size, unit in ((1e9, "s"), (1e6, "ms"), (1e3, "µs")):
+        if ns >= size:
+            return f"{ns / size:.{0 if ns >= 100 * size else 1}f} {unit}"
+    return f"{ns:.0f} ns"
+
+
+def causes(call: dict) -> str:
+    """What the kernel did during a slow call."""
+    parts = [f"{duration(time)} in {name}" for name, time in sorted(call["system"].items(), key=lambda item: -item[1])]
+    if call["faults"]:
+        parts.append(f"{call['faults']} page fault{'s' if call['faults'] > 1 else ''}")
+    if call["waits"]:
+        parts.append("waited for a lock or the kernel" + (f" {call['waits']} times" if call["waits"] > 1 else ""))
+    return ", ".join(parts) or "nothing from the kernel: the allocator's own work"
+
+
+def print_slow(sample: dict, started_here: bool) -> None:
+    """How long calls took and where the slowest ones came from. `started_here`: the times of samples count from the program's start."""
+    slow = sample["slow"]
+    if not slow["calls"]:
+        return
+    longest = {kind: max((call["ns"] for call in slow["slowest"] + slow["interrupted"] if call["kind"] == kind), default=None)
+               for kind in slow["calls"]}  # only of calls that took a microsecond or more
+    rows = [["call", "calls", "total", "median", "99%", "99.9%", "99.99%", "slowest"]]
+    for kind, row in slow["calls"].items():
+        rows.append([kind, f"{row['count']:,}", *(duration(row[key]) for key in ("ns", "p50", "p99", "p99.9", "p99.99")),
+                     duration(longest[kind] or row["p100"])])
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    print(f"\nTime in the allocator, by call (each time includes {slow['clock_cost']} ns for reading the clock)")
+    for row in rows:
+        print("  " + "  ".join(cell.ljust(width) if i == 0 else cell.rjust(width) for i, (cell, width) in enumerate(zip(row, widths))))
+
+    groups: dict[tuple, list[dict]] = {}
+    for call in slow["slowest"]:
+        groups.setdefault((call["kind"], *interesting(call["frames"])), []).append(call)
+    ordered = sorted(groups.items(), key=lambda item: -sum(call["ns"] for call in item[1]))
+    if ordered:
+        kept = len(slow["slowest"])
+        print(f"\nThe slowest call{f's: {kept}' if kept > 1 else ''}{', by caller' if len(ordered) > 1 else ''}")
+    for (kind, *frames), calls in ordered[:MAX_CALLERS]:
+        worst = calls[0]
+        size = f" {worst['requested']} bytes" if worst["requested"] else ""
+        at = ""
+        if "clock" in sample:  # not in a core dump
+            before = sample["clock"] - worst["began"] / 1e9
+            at = f", at {(sample['seconds'] - before) * 1e3:.0f} ms" if started_here else f", {before:.1f} s before the last look"
+        many = f"{len(calls)} calls, {duration(sum(call['ns'] for call in calls))} together; the slowest: " if len(calls) > 1 else ""
+        print(f"\n  {many}{kind}{size}, {duration(worst['ns'])}{at}\n    {causes(worst)}")
+        print_frames(condense(frames), "    ")
+    if len(ordered) > MAX_CALLERS:
+        print(f"\n  and {len(ordered) - MAX_CALLERS} more callers")
+    if slow["interrupted"]:
+        count = len(slow["interrupted"])
+        print(f"\n  Left out: {count if count < SLOWEST else f'{count} or more'} slow call{'s' if count > 1 else ''} during which the scheduler ran something "
+              f"else, for up to {duration(slow['interrupted'][0]['ns'])}. That is not the allocator's time.")
 
 
 def by_stack(sample: dict | None) -> dict[tuple[str, ...], dict]:

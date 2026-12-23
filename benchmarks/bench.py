@@ -702,7 +702,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     retention_parser = sub.add_parser("retention", help="X33 burst/idle/reburst with external OS memory sampling")
     retention.add_arguments(retention_parser, minimum, default_jobs())
     programs_parser = sub.add_parser(
-        "programs", help="~2 min A/B of a candidate against a baseline on real programs and a server: cycles, memory, faults")
+        "programs", help="~2 min A/B of a candidate against a baseline on real programs and a server: cycles, cache and TLB misses, memory, faults")
     programs.add_arguments(programs_parser, minimum, default_jobs())
     build_parser = sub.add_parser("build", help="incrementally build the native comparison artifacts")
     build_parser.add_argument("--nginx", action="store_true", help="also fetch/build Nginx production/debug-palloc and wrk")

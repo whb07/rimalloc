@@ -106,10 +106,16 @@ benchmarks/bench.py programs --env RIMALLOC_ALLOW_THP=0 --only jq    # try a set
 ```
 
 This runs real programs (Python, jq, git, Perl, Ruby, SQLite, clang) and a web server at 1, 8
-and 16 threads, and reports cycles, peak memory and page faults. The baseline runs twice, and
-a difference is marked only if chance would show one as clear less than once in 1000 numbers;
-more `--rounds` find smaller ones. An option that the library does not know is an error.
-`bench.py screen` compares the synthetic workloads instead.
+and 16 threads, and reports cycles, cache and TLB misses, peak memory and page faults. The
+baseline runs twice, and a difference is marked only if chance would show one as clear less than
+once in 1000 numbers; more `--rounds` find smaller ones. An option that the library does not know
+is an error. `bench.py screen` compares the synthetic workloads instead.
+
+Cycles say whether a build is faster, and the misses help to say why: whether it places blocks
+better or worse for the processor's caches. They are the program's own, without the kernel's, and
+what exactly counts as one depends on the processor (see `benchmarks/measure.c`), so compare them
+on the same machine only. Other programs running at the same time add many misses. `-` means that
+the processor's counters were not available, as in most virtual machines.
 
 ## Verification
 

@@ -2,6 +2,8 @@
 import argparse
 import bisect
 from collections import Counter
+import contextlib
+import functools
 import itertools
 import json
 import os
@@ -15,12 +17,13 @@ import tempfile
 
 import nginx
 import webserver
-from common import build_c, replacing, write_json
+from common import build_c, replacing, table, write_json
 
 HERE = Path(__file__).resolve().parent
 CACHE = HERE.parent / "target/bench-programs"
 LABELS = ("baseline", "again", "candidate")
 SERVER_THREADS = (1, 8, 16)
+MISSES = {"cache_misses", "tlb_misses"}
 MIN_ROUNDS = 7  # with fewer, no difference is large enough to be more than chance
 # A commit that every clone has, so that git always prints the same history.
 GIT_COMMIT = "b6488aad"
@@ -84,11 +87,23 @@ def measured(measure: Path, library: str, command: list[str], environment: dict[
         process = subprocess.run([str(measure), output.name, library, *command], env=environment, **options)
         if process.returncode:
             raise ValueError(f"measure exited {process.returncode} for {command[0]}")
-        cycles, instructions, user, system, peak, minor, major, status = map(int, output.read().split())
+        cycles, instructions, cache, tlb, user, system, peak, minor, major, status = map(int, output.read().split())
     if status:
         raise ValueError(f"{command[0]} failed with status {status} and {library}")
-    return {"cycles": cycles, "instructions": instructions, "cpu_ms": (user + system) / 1e3,
-            "peak_mb": peak / 1024, "faults": minor + major}, process
+    return {"cycles": cycles, "instructions": instructions, "cache_misses": cache, "tlb_misses": tlb,
+            "cpu_ms": (user + system) / 1e3, "peak_mb": peak / 1024, "faults": minor + major}, process
+
+
+@contextlib.contextmanager
+def counted(measure: Path, counts: dict, pid: int):
+    """Count the misses of a running process while the block runs."""
+    with subprocess.Popen([str(measure), "-p", str(pid)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+        process.stdout.readline()  # it counts from here on
+        yield
+        output, _ = process.communicate()
+    if process.returncode:
+        raise ValueError(f"measure exited {process.returncode} for process {pid}")
+    _, _, counts["cache_misses"], counts["tlb_misses"] = map(int, output.split())
 
 
 def check_settings(library: Path, settings: dict[str, str]) -> None:
@@ -125,11 +140,11 @@ def chance(rounds: dict[str, list[float]]) -> float:
 
 
 def compare(rounds: dict[str, list[float]]) -> dict:
-    """The candidate against the two runs of the baseline. A run shows some 50 numbers, so the
+    """The candidate against the two runs of the baseline. A run shows some 70 numbers, so the
     limit for a real difference is low enough that chance rarely marks any of them."""
+    if not all(itertools.chain(*rounds.values())):
+        return {}  # some runs could not be counted
     baseline = [(a + b) / 2 for a, b in zip(rounds["baseline"], rounds["again"])]
-    if not all(baseline):
-        return {}
     change = statistics.median(c / b for c, b in zip(rounds["candidate"], baseline)) - 1
     luck = chance(rounds)
     return {"baseline": statistics.median(baseline), "candidate": statistics.median(rounds["candidate"]),
@@ -153,21 +168,28 @@ def server_cpus(allowed: list[int]) -> tuple[list[int], list[int]]:
     return order(cores[:half]), order(cores[half:])
 
 
+def cell(metric: str, results: dict[str, dict]) -> str:
+    """What the comparison says about one metric of a program."""
+    result = results[metric]
+    if not result or metric in MISSES and not results["instructions"]:
+        return "-  "
+    # Misses as a share, or a program with hardly any would seem to change a lot. Of the same instructions
+    # for both, so that a candidate that needs fewer of them does not seem to miss more.
+    scale = 1000 / results["instructions"]["baseline"] if metric in MISSES else 1
+    digits = 0 if metric == "faults" else 2 if "misses" in metric else 1
+    text = (f"{result['change'] * 100:+.1f}%" if metric in ("cycles", "instructions")
+            else f"{result['baseline'] * scale:.{digits}f} -> {result['candidate'] * scale:.{digits}f}")
+    return text + (" *" if result["real"] else "  ")
+
+
 def show(rows: list[dict]) -> None:
     if not rows:
         return
-    print(f"\n{'':18}" + "".join(f"{metric:>24}" for metric in rows[0]["metrics"]))
-    for row in rows:
-        cells = []
-        for metric, result in row["metrics"].items():
-            if not result:
-                cells.append("-")
-            elif metric in ("cycles", "instructions"):
-                cells.append(f"{result['change'] * 100:+.1f}%" + (" *" if result["real"] else "  "))
-            else:
-                digits = 0 if metric == "faults" else 1
-                cells.append(f"{result['baseline']:.{digits}f} -> {result['candidate']:.{digits}f}" + (" *" if result["real"] else "  "))
-        print(f"{row['name']:18}" + "".join(f"{cell:>24}" for cell in cells), flush=True)
+    names = [metric + ("/1000" if metric in MISSES else "") + "  " for metric in rows[0]["metrics"]]
+    table("Baseline -> candidate", ["", *names], [[row["name"], *(cell(metric, row["metrics"]) for metric in row["metrics"])] for row in rows],
+          "/1000: for every 1000 instructions of the baseline. Whether that matters, the cycles tell." if MISSES & {*rows[0]["metrics"]} else "")
+    if any(not result for row in rows for result in row["metrics"].values()):
+        print("  -: not counted. The processor's counters are not allowed (perf_event_paranoid), missing (virtual machines) or in use.")
 
 
 def setting(text: str) -> str:
@@ -211,6 +233,7 @@ def run_programs(args, libraries, extra, generator) -> list[dict]:
 
 
 def run_server(args, libraries, extra, generator, driver, core) -> list[dict]:
+    measure = launcher()
     server, load = server_cpus(sorted(os.sched_getaffinity(0)))
     artifacts = webserver.build(core, args.jobs, driver)
     runtime = {"binaries": artifacts["binaries"], "wrk": artifacts["wrk"],
@@ -228,9 +251,12 @@ def run_server(args, libraries, extra, generator, driver, core) -> list[dict]:
                           "load_cpus": load, "load_threads": len(load), "connections": max(64, 16 * threads),
                           "warmup_secs": 0, "duration_secs": args.server_secs,
                           "environment": extra if label == "candidate" else {}}
-                result = webserver.measure(config, directory / f"{threads}-{round_index}-{label}")["run"]
+                counts = {}
+                result = webserver.measure(config, directory / f"{threads}-{round_index}-{label}",
+                                           functools.partial(counted, measure, counts))["run"]
                 runs[label].append({"thousand_per_s": result["requests_per_second"] / 1e3,
                                     "cpu_us_each": result["cpu_seconds_per_request"] * 1e6,
+                                    **{f"{name}_each": count / result["requests"] for name, count in counts.items()},
                                     "peak_mb": result["peak_server_pss_bytes"] / 2**20})
         rows.append(verdicts(f"server, {threads} thread{'s' if threads > 1 else ''}", runs))
     return rows

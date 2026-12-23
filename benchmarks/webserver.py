@@ -4,6 +4,7 @@ Run explicitly with `bench.py webserver`; it is not part of the default suites. 
 (benches/webserver/axum) uses the system allocator, so the allocator under test is injected with
 LD_PRELOAD and confirmed in the server's memory map before any load is applied.
 """
+import contextlib
 import csv
 import hashlib
 import http.client
@@ -186,8 +187,9 @@ def stop(process):
             process.kill(); process.wait()
 
 
-def measure(config, directory):
-    """One allocator and scenario: start the server, verify it, warm up, then measure."""
+def measure(config, directory, watch=contextlib.nullcontext):
+    """One allocator and scenario: start the server, verify it, warm up, then measure.
+    `watch(pid)` is a context that lasts as long as the measured load."""
     directory.mkdir(parents=True, exist_ok=True)
     scenario = config["scenario"]
     library = config["artifacts"]["libraries"][config["allocator"]]
@@ -232,7 +234,8 @@ def measure(config, directory):
         if config["warmup_secs"]:
             result["warmup"] = wrk_run(config, port, config["warmup_secs"], directory, "warmup", process.pid)
         print(f"{config['allocator']} / {scenario}: {config['duration_secs']} s", flush=True)
-        result["run"] = wrk_run(config, port, config["duration_secs"], directory, "load", process.pid)
+        with watch(process.pid):
+            result["run"] = wrk_run(config, port, config["duration_secs"], directory, "load", process.pid)
         http_check(port, scenario)  # still serving correct responses after the load
         result["status"] = "complete"
     except BaseException as error:

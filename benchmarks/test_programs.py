@@ -1,13 +1,17 @@
 """The program comparison must report real changes, and only those."""
 from concurrent.futures import ProcessPoolExecutor
 import os
+from pathlib import Path
 import random
+import subprocess
 import sys
+import tempfile
 import unittest
 
 import bench
 import heapview
 import programs
+from common import build_c
 
 
 class Verdicts(unittest.TestCase):
@@ -42,8 +46,51 @@ class Verdicts(unittest.TestCase):
 
     def test_missing_counts_have_no_verdict(self):
         self.assertEqual(self.rounds([0] * 3, [0] * 3, [0] * 3), {})
+        self.assertEqual(self.rounds([0] * 9, [5] * 9, [5] * 9), {})  # counted in some of the runs only
         self.assertIsNone(bench.median_ratio({"baseline": [0, 0], "candidate": [0, 0]}))
         self.assertEqual(bench.median_ratio({"baseline": [1, 2, 4], "candidate": [2, 2, 2]}), 1)
+
+
+    def test_misses_are_shown_for_the_same_number_of_instructions(self):
+        fewer = {"baseline": 2_000_000, "candidate": 1_000_000, "change": -.5, "real": True}
+        same = {"baseline": 3000, "candidate": 3000, "change": 0, "real": False}
+        results = {"instructions": fewer, "cache_misses": same, "tlb_misses": {}}
+        self.assertEqual([programs.cell(metric, results) for metric in results], ["-50.0% *", "1.50 -> 1.50  ", "-  "])
+        self.assertEqual(programs.cell("cache_misses", {"instructions": {}, "cache_misses": same}), "-  ")
+
+
+THREADS, STEPS = 3, 500_000
+# Each step reads another cache line, on another small page, in an order that no prefetcher follows.
+MISSES = """#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+enum { LINES = 1 << 22 };
+static volatile char* memory;
+static long steps;
+static void* walk(void* start) {
+  char byte;
+  if (read(0, &byte, 1) < 0) abort();
+  size_t line = (size_t)start;
+  for (long i = 0; i < steps; i++) {
+    line = (line * 1664525 + 1013904223) % LINES;
+    memory[line * 64];
+  }
+  return 0;
+}
+int main(int argc, char** argv) {
+  pthread_t threads[THREADS];
+  steps = atol(argv[1]);
+  void* pages = mmap(0, LINES * 64L, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (argc != 2 || pages == MAP_FAILED) abort();
+  madvise(pages, LINES * 64L, MADV_NOHUGEPAGE);
+  memory = memset(pages, 1, LINES * 64L);
+  for (size_t i = 0; i < THREADS; i++) pthread_create(&threads[i], 0, walk, (void*)(i * 1000));
+  if (write(1, "", 1) != 1) abort();
+  for (int i = 0; i < THREADS; i++) pthread_join(threads[i], 0);
+}
+"""
 
 
 def failure(measure, status: int) -> str:
@@ -58,9 +105,18 @@ class Launcher(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.measure = programs.launcher()
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        source = Path(directory.name) / "misses.c"
+        source.write_text(MISSES)
+        cls.program = str(build_c(source, source.with_suffix(""), f"-DTHREADS={THREADS}", "-pthread"))
 
     def usage(self, *command, library="-", **environment):
         return programs.measured(self.measure, library, list(command), {**os.environ, **environment})[0]
+
+    def misses(self, steps, *launcher):
+        return programs.measured(self.measure, "-", [*launcher, self.program, str(steps)], dict(os.environ),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)[0]
 
     def test_peak_memory_is_the_programs_own(self):
         ballast = bytearray(os.urandom(1 << 20)) * 200  # this process is far larger than `true`
@@ -75,6 +131,40 @@ class Launcher(unittest.TestCase):
         for metric in ("cpu_ms", "instructions"):
             if one[metric]:
                 self.assertGreater(nested[metric], one[metric] / 2)
+
+    def test_misses_are_counted_from_the_start_and_in_a_running_process(self):
+        some, more = self.misses(0), self.misses(STEPS)
+        running = {}
+        with subprocess.Popen([self.program, str(STEPS)], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+            process.stdout.read(1)  # all threads exist, and the memory is written
+            with programs.counted(self.measure, running, process.pid):
+                process.stdin.write(b"go!")
+                process.stdin.close()
+                process.wait()
+        for metric in programs.MISSES:
+            if not some[metric]:
+                self.skipTest(f"{metric} cannot be counted here")
+            for found in (more[metric] - some[metric], running[metric]):
+                self.assertTrue(.8 < found / (THREADS * STEPS) < 2.5, (metric, some, more, running))
+
+    def test_a_count_is_whole_or_missing(self):
+        # Two launchers at once need more counters than most processors have.
+        with tempfile.NamedTemporaryFile("r") as inner:
+            outer = self.misses(STEPS, str(self.measure), inner.name, "-")
+            counts = dict(zip(outer, map(int, inner.read().split()[:4])))
+        for metric in programs.MISSES:
+            for found in (counts[metric], outer[metric]):
+                self.assertTrue(found == 0 or found > .8 * THREADS * STEPS, (metric, counts, outer))
+        # The misses must not cost the other two their counters.
+        if alone := self.misses(STEPS)["instructions"]:
+            self.assertAlmostEqual(counts["instructions"] / alone, 1, delta=.01)
+
+    def test_a_process_that_is_gone_is_an_error(self):
+        with subprocess.Popen(["true"]) as process:
+            process.wait()
+        with self.assertRaisesRegex(ValueError, "measure exited 125"):
+            with programs.counted(self.measure, {}, process.pid):
+                pass
 
     def test_failures_are_not_measurements(self):
         with self.assertRaisesRegex(ValueError, "failed with status"):

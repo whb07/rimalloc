@@ -202,6 +202,7 @@ pub(crate) fn warning_message(args: fmt::Arguments<'_>) {
 
 #[inline(never)]
 pub(crate) fn error_message(err: DiagnosticError, args: fmt::Arguments<'_>) {
+    pal::probe::error(err as usize);
     if ERROR_THROTTLE.should_show() {
         write_thread_prefixed("rimalloc: error: ", args);
     }

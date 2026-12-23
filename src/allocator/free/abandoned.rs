@@ -225,6 +225,12 @@ impl OwnedAbandonedPage {
             return Err(self);
         }
 
+        crate::pal::probe::page_reclaim(
+            page_ptr.start().as_ptr().addr(),
+            block_size.get(),
+            usize::from(page_ptr.used().get()),
+            1,
+        );
         // SAFETY: the unique claimed page, its backing/MemId and abandoned publication, and
         // `owner` remain live through this terminal epoch. Unabandon first removes matching
         // arena/list/stats accounting; reclaim then consumes the claim and publishes the Active

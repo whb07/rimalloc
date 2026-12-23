@@ -244,6 +244,10 @@ impl Subproc {
                 {
                     self.set_arena_meta(arena_idx, (*arena).numa_node, (*arena).memid.is_pinned());
                     self.stats().arena_count.increase(1);
+                    crate::pal::probe::arena_new(
+                        arena.addr(),
+                        size_of_slices((*arena).slice_count),
+                    );
                     true
                 } else {
                     false

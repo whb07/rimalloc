@@ -216,6 +216,12 @@ impl OwnedAbandonedPage<Unpublished> {
             unsafe { heap_ptr.push_os_abandoned(page_ptr.ptr()) };
         }
         current_theap.stats().pages_abandoned.increase(1);
+        crate::pal::probe::page_abandon(
+            page_ptr.start().as_ptr().addr(),
+            page_ptr.block_size().get(),
+            usize::from(page_ptr.used().get()),
+            usize::from(page_ptr.reserved().get()),
+        );
         // SAFETY: the page is now counted, and mapped or listed where that
         // applies (a full arena page is neither).
         unsafe { self.assume_published() }.release_claim(current_theap)

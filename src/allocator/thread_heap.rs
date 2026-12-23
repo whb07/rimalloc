@@ -1266,6 +1266,13 @@ impl ThreadHeapPtr {
                     page_ptr.as_held().set_in_full(false);
                     page_ptr.as_held().set_theap(None);
                     self.as_ref().stats().pages_abandoned.increase(1);
+                    let page = page_ptr.as_held();
+                    crate::pal::probe::page_abandon(
+                        page.start().as_ptr().addr(),
+                        page.block_size().get(),
+                        usize::from(page.used().get()),
+                        usize::from(page.reserved().get()),
+                    );
                     if !page_ptr.as_live().memid().is_arena() {
                         heap_ptr.as_ref().push_os_abandoned(page_ptr);
                     }

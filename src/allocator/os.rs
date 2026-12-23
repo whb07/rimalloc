@@ -593,20 +593,21 @@ pub(crate) unsafe fn purge(p: *mut u8, size: usize) -> PurgeEffect {
     let stats = subproc_stats();
     stats.purge_calls.increase(1);
     stats.purged.increase(size);
+    pal::probe::purge_begin(p.addr(), size);
 
-    if options::purge_decommits() && !is_preloading() {
-        // SAFETY: the caller exclusively controls the live reserved range.
-        return if unsafe { decommit_effective(p, size) } {
-            PurgeEffect::Decommitted
-        } else {
-            PurgeEffect::StillCommitted
-        };
+    // SAFETY (both blocks): the caller exclusively controls the live reserved range.
+    let decommitted = if options::purge_decommits() && !is_preloading() {
+        unsafe { decommit_effective(p, size) }
+    } else {
+        unsafe { reset(p, size) };
+        false
+    };
+    pal::probe::purge_end(p.addr(), size);
+    if decommitted {
+        PurgeEffect::Decommitted
+    } else {
+        PurgeEffect::StillCommitted
     }
-
-    // SAFETY: the caller exclusively controls the live reserved range for
-    // this OS reset operation.
-    unsafe { reset(p, size) };
-    PurgeEffect::StillCommitted
 }
 
 /// Apply or remove primitive protection on the contained whole-page range.

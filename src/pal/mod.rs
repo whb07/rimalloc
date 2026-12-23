@@ -108,6 +108,7 @@ mod fmt_linux;
 mod fmt_windows;
 
 mod arch;
+pub(crate) mod probe;
 
 /// The native `x86_64` SysV zero kernel, for the Linux `calloc` assembly fast
 /// path in `src/raw/libc_unix.rs` (`rimalloc_c_malloc_fast` implies it).

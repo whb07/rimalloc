@@ -1031,6 +1031,12 @@ impl<'t> HeapToken<'t> {
             alloc_debug_assert!(page_ptr.is_abandoned());
             alloc_debug_assert!(arena_pages.has_page(page_ptr.live()));
             owned_page.collect_free_lists(false);
+            crate::pal::probe::page_reclaim(
+                page_ptr.start().as_ptr().addr(),
+                block_size.get(),
+                usize::from(page_ptr.used().get()),
+                0,
+            );
             alloc_debug_assert!(
                 arena
                     .slices_free()
@@ -1336,6 +1342,7 @@ impl HeapToken<'_> {
         let stats = self.stats();
         stats.pages.increase(1);
         stats.page_bins[fresh.stats_bin()].increase(1);
+        crate::pal::probe::page_new(fresh.start().as_ptr().addr(), block_size_raw, alloc_size);
 
         alloc_debug_assert!(ptr_is_aligned(fresh.slice_start(), PAGE_ALIGN));
         alloc_debug_assert!(
@@ -1614,6 +1621,10 @@ impl AllFreePage<'_, Abandoned> {
             None
         };
 
+        crate::pal::probe::page_free(
+            page_ptr.start().as_ptr().addr(),
+            page_ptr.block_size().get(),
+        );
         let stats_bin = page_ptr.stats_bin();
         if let Some(current_theap) = current_theap {
             let stats = current_theap.stats();
@@ -1813,6 +1824,7 @@ impl Subproc {
         // that is being published now, or its publisher sees `THP_ARMED`.
         core::sync::atomic::fence(Ordering::SeqCst);
         let count = self.arena_count(Ordering::Acquire);
+        crate::pal::probe::huge_pages_begin(count);
         // SAFETY: registered arenas stay live, and each arena's header starts its mapping.
         unsafe {
             for arena in ArenaRingIter::for_subproc(self, count, 0) {
@@ -1826,6 +1838,7 @@ impl Subproc {
         for arena in ArenaRingIter::for_subproc(self, count, 0) {
             arena.collapse_dense_regions(&mut budget);
         }
+        crate::pal::probe::huge_pages_end(count);
     }
 
     /// Ask for huge pages on a mapping whose arenas were just published, if they were

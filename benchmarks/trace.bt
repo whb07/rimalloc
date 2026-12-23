@@ -1,0 +1,77 @@
+#!/usr/bin/env bpftrace
+/*
+ * Follow what rimalloc does inside running programs, through the probes in src/pal/probe.rs.
+ *
+ *     sudo bpftrace benchmarks/trace.bt FILE           every program that uses FILE, until Ctrl-C
+ *     sudo bpftrace -p PID benchmarks/trace.bt FILE    one program that is running already
+ *
+ * FILE is the absolute path of librimalloc.so, or of a program that has rimalloc linked in. Nothing
+ * needs to be restarted. Rare events are printed as they happen, with the time since tracing began.
+ * The rest is counted and shown at the end.
+ *
+ * A stack ends at the first function without a frame pointer, which in a normal build is the one
+ * with the probe. To see who called, build rimalloc with RUSTFLAGS="-C force-frame-pointers=yes".
+ *
+ * To see all probes and their arguments: sudo bpftrace -lv 'usdt:FILE:rimalloc:*'
+ */
+
+BEGIN { printf("Tracing rimalloc. Ctrl-C ends it.\n"); }
+
+usdt:$1:rimalloc:* { @events[comm, probe] = count(); }
+
+usdt:$1:rimalloc:arena_new
+{
+	printf("%6d ms  %s (%d): new arena of %d MB at %p\n", elapsed / 1000000, comm, tid, arg1 >> 20, arg0);
+}
+
+usdt:$1:rimalloc:error
+{
+	printf("%6d ms  %s (%d): error %d (0 corruption, 1 wrong argument, 2 too large, 3 no memory, 4 worked around)%s\n",
+	    elapsed / 1000000, comm, tid, arg0, ustack(12));
+}
+
+/* The program waits while its memory is converted to huge pages. */
+usdt:$1:rimalloc:huge_pages_begin { @huge[tid] = nsecs; }
+usdt:$1:rimalloc:huge_pages_end /@huge[tid]/
+{
+	printf("%6d ms  %s (%d): switched to huge pages, the thread waited %d us:%s\n",
+	    elapsed / 1000000, comm, tid, (nsecs - @huge[tid]) / 1000, ustack(12));
+	delete(@huge[tid]);
+}
+
+usdt:$1:rimalloc:purge_begin { @purge[tid] = nsecs; }
+usdt:$1:rimalloc:purge_end /@purge[tid]/
+{
+	@purge_us[comm] = hist((nsecs - @purge[tid]) / 1000);
+	@purged_bytes[comm] = sum(arg1);
+	delete(@purge[tid]);
+}
+
+/* What the kernel does for these two. */
+tracepoint:syscalls:sys_enter_madvise /@huge[tid] || @purge[tid]/
+{
+	@madvise[tid] = nsecs;
+	$advice = args->behavior;
+	@advice[tid] = $advice == 4 ? "DONTNEED" : ($advice == 8 ? "FREE" :
+	    ($advice == 14 ? "HUGEPAGE" : ($advice == 25 ? "COLLAPSE" : "other")));
+}
+tracepoint:syscalls:sys_exit_madvise /@madvise[tid]/
+{
+	@madvise_us[comm, @advice[tid]] = hist((nsecs - @madvise[tid]) / 1000);
+	delete(@madvise[tid]);
+	delete(@advice[tid]);
+}
+
+usdt:$1:rimalloc:page_new { @new_pages[comm, arg1] = count(); }
+usdt:$1:rimalloc:page_abandon { @abandoned_pages_percent_used[comm] = lhist(arg2 * 100 / arg3, 0, 100, 25); }
+usdt:$1:rimalloc:page_reclaim { @reclaimed_pages[comm, arg3 ? "when freeing" : "when allocating"] = count(); }
+
+END
+{
+	clear(@huge);
+	clear(@purge);
+	clear(@madvise);
+	clear(@advice);
+	print(@new_pages, 20);
+	clear(@new_pages);
+}

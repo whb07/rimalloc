@@ -20,6 +20,7 @@ pub(crate) enum AllocSizeError {
 
 /// Severity/category for internal allocator diagnostic error messages.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// In the order that `pal::probe::error` documents.
 pub(crate) enum DiagnosticError {
     /// Memory corruption, double-free, or broken invariant (aborts in debug/secure).
     Corruption,

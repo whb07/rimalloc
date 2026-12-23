@@ -78,6 +78,21 @@ to 2.6 times the CPU time. For a service, set `HEAPVIEW_SLOW=1` as well.
 allocator looks for pages, why it does not reuse abandoned ones and how often threads get in each
 other's way, with the options that change it. Compare speed with ordinary builds only.
 
+### Tracing events
+
+To see what happens and when, also in a service that is running already or has rimalloc linked in:
+
+```sh
+sudo bpftrace benchmarks/trace.bt /path/to/librimalloc.so            # or to the program
+sudo bpftrace -p 1234 benchmarks/trace.bt /path/to/librimalloc.so    # only this process
+```
+
+This prints new arenas, errors and the switch to huge pages as they happen, and at the end how
+many pages were created, abandoned and taken over, and how long returning memory took. Ordinary
+builds for x86-64 and ARM have the probes it uses (`src/pal/probe.rs`): a `nop` each, on rare
+events only. `perf`, SystemTap and gdb (`break -probe-stap rimalloc:error`, no root needed) can
+use them as well.
+
 ## Comparing two builds (Linux)
 
 ```sh

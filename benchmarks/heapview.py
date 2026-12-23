@@ -41,6 +41,7 @@ import argparse
 from collections import Counter, defaultdict
 import contextlib
 import ctypes
+import functools
 import itertools
 import json
 from operator import itemgetter
@@ -222,6 +223,12 @@ class CoreMemory:
         if not same:
             raise ViewError(f"{path} has changed since the core dump was made")
 
+    def unverifiable(self, address: int) -> str | None:
+        """The file that was mapped at this address, if the dump does not have its start. Some kernels leave that out, and
+        then a change of the file goes unnoticed."""
+        path = next((path for start, end, _, path in self.mapped if start <= address < end), None)
+        return path if path and not self.saved_start(path) else None
+
     def mappings(self) -> list[tuple[int, int, int, str]]:
         return self.mapped
 
@@ -259,6 +266,7 @@ class Layout:
     """Where the allocator's structures and their fields are, from its own table."""
 
     def __init__(self, memory, address: int):
+        self.address = address
         structs, count, self.subproc, self.thp_armed, options, values, option_count, self.diagnostics, names = struct.unpack(
             "<9Q", memory.read(address + len(MAGIC), 72))
         if max(count, option_count) > 1000:
@@ -328,6 +336,13 @@ class Reader:
         self.page_struct = struct.Struct("".join(parts) + f"{layout.sizes['Page'] - position}x")
         self.page_fields = order
         self.skipped = 0
+
+    @functools.cached_property
+    def thread_number(self) -> int:
+        """Where a thread's number is, counted from its thread pointer."""
+        libraries = {path for *_, path in self.memory.mappings() if re.match(r"lib(c|pthread)[-.]", Path(path).name)}
+        # Without a glibc that can be read, for example in a statically linked program: where it has been on x86-64 for many years.
+        return next((at for at in map(thread_number_at, sorted(libraries)) if at is not None), 720)
 
     def word(self, address: int) -> int:
         return struct.unpack("<Q", self.memory.read(address, 8))[0]
@@ -543,14 +558,27 @@ def summarize(state: dict, layout: Layout) -> dict:
             "retired": sum(page["retire_expire"] > 0 for page in state["pages"].values())}
 
 
-def thread_names(memory, state: dict) -> dict[int, str]:
-    """A label for every thread heap. The thread's number is in its descriptor, whose layout is
-    only known for glibc on x86-64, so it must be the number of a thread of the process."""
+@functools.lru_cache
+def thread_number_at(path: str) -> int | None:
+    """Where a thread's number is, counted from its thread pointer, if this file is a glibc: that has constants for debuggers
+    which say where the number is in a thread's descriptor, and how long that is."""
+    names = "_thread_db_pthread_tid", "_thread_db_sizeof_pthread"
+    try:
+        machine, found = callers.read_constants(path, names)
+        (_, _, number), (size,) = struct.unpack("<3I", found[names[0]]), struct.unpack("<I", found[names[1]])
+    except (OSError, KeyError, struct.error):
+        return None
+    return number if machine == 62 else number - size  # the descriptor starts at the thread pointer on x86-64, and ends there on others
+
+
+def thread_names(reader: Reader, state: dict) -> dict[int, str]:
+    """A label for every thread heap. rimalloc knows a thread by its thread pointer, and what is near that depends on the C
+    library. What looks like the thread's number is only trusted if the process has a thread with that number."""
     names = {}
     for address, thread in state["threads"].items():
         try:
-            tid, = struct.unpack("<i", memory.read(thread["id"] + 720, 4))
-            name = memory.thread_name(tid)
+            tid, = struct.unpack("<i", reader.memory.read(thread["id"] + reader.thread_number, 4))
+            name = reader.memory.thread_name(tid)
         except OSError:
             name = None
         names[address] = ((f"{name} ({tid})" if name else f"thread {thread['sequence']}")
@@ -582,7 +610,7 @@ def explain(reader: Reader, address: int, state: dict | None = None) -> list[str
         status = "unknown, because the page's free lists are damaged"
     else:
         status = "in use"
-    owner = thread_names(reader.memory, state).get(page["owner"])
+    owner = thread_names(reader, state).get(page["owner"])
     lines = [f"{address:#x}: {status}",
              f"  block  {block:#x}, {size} bytes, number {index} in its page"
              + (f"; the address is {offset} bytes into it" if offset else ""),
@@ -644,7 +672,7 @@ def print_check(reader: Reader, pause=None) -> int:
 def observe(reader: Reader) -> dict:
     """All that a sample needs from the program's memory."""
     state = reader.snapshot()
-    return {**state, "names": thread_names(reader.memory, state), **(reader.recorder.read() if reader.recorder else {})}
+    return {**state, "names": thread_names(reader, state), **(reader.recorder.read() if reader.recorder else {})}
 
 
 def describe(state: dict, layout: Layout) -> dict:
@@ -1148,6 +1176,8 @@ def run(args: argparse.Namespace) -> int:
             reader = open_reader(memory)
             if reader is None:
                 raise ViewError(NOT_FOUND)
+            if args.core and (path := memory.unverifiable(reader.layout.address)):
+                print(f"note: this core dump cannot show whether {path} has changed since. If it has, do not trust what follows", file=sys.stderr)
             if args.explain is not None:
                 print("\n".join(explain(reader, args.explain)))
                 return 0

@@ -37,6 +37,8 @@ PLUMBING = re.compile(r"^(operator new|__rust_|__rdl_|__rg_|alloc::|<alloc::|<?s
 STANDARD = re.compile(r"^<?(?:[^<>]* as )?(?:std|core|alloc|hashbrown|__gnu_cxx)::")
 # The C library's functions that call `main` or a thread's function.
 STARTING = re.compile(r"^(__libc_start_|start_thread\b)")
+# The same if it is stripped: it does not name those that call `main` or a thread's function, only what comes before them.
+STRIPPED = re.compile(r"^(lib(c|pthread)[-.][^+ ]*\+0x|clone \(libc)")
 
 
 def build() -> Path:
@@ -118,21 +120,48 @@ def file_address(path: str, offset: int) -> int | None:
     return None
 
 
+def symbol_tables(file, header: bytes):
+    """The symbol tables of the 64-bit ELF file with this header: all symbols, and the exported ones. Each comes as the text that has
+    the names, and an iterator over the symbols: position of the name, type, visibility, section or 0, address, and size."""
+    start, (size, count) = struct.unpack_from("<Q", header, 40)[0], struct.unpack_from("<HH", header, 58)
+    file.seek(start)
+    sections = list(struct.iter_unpack("<IIQQQQIIQQ", file.read(size * count)))
+    for _, kind, _, _, position, length, link, _, _, _ in sections:
+        if kind in (2, 11):
+            tables = []
+            for at, amount in (sections[link][4:6], (position, length)):
+                file.seek(at)
+                tables.append(file.read(amount))
+            yield tables[0], struct.iter_unpack("<IBBHQQ", tables[1])
+
+
+def read_constants(path: str, names: tuple[str, ...]) -> tuple[int, dict[str, bytes]]:
+    """The machine that an ELF file is for, as a number, and those of these constants that the file has."""
+    with open(path, "rb") as file:
+        header = file.read(64)
+        if header[:6] != b"\x7fELF\x02\x01":
+            return 0, {}
+        places = {name: (address, size) for text, symbols in symbol_tables(file, header) for at, _, _, section, address, size in symbols
+                  if section for name in names if text.startswith(name.encode() + b"\0", at)}
+        found = {}
+        for kind, position, start, stored in program_headers(file, header):
+            for name, (address, size) in places.items():
+                if kind == 1 and start <= address < start + stored:
+                    file.seek(position + address - start)
+                    found[name] = file.read(size)
+    return struct.unpack_from("<H", header, 18)[0], found
+
+
 def in_functions(path: str, places: list[int]) -> set[int]:
     """Those of `places` that are inside a function that the file names. A stripped library names only
     what it exports, and `addr2line` gives everything else the name of whatever comes before it."""
     found, places = set(), sorted(places)
     with open(path, "rb") as file:
-        header = file.read(64)
-        start, (size, count) = struct.unpack_from("<Q", header, 40)[0], struct.unpack_from("<HH", header, 58)
-        file.seek(start)
-        for _, kind, _, _, position, length, _, _, _, _ in struct.iter_unpack("<IIQQQQIIQQ", file.read(size * count)):
-            if kind in (2, 11):  # the symbols, and the exported ones
-                file.seek(position)
-                for _, info, _, section, begin, size in struct.iter_unpack("<IBBHQQ", file.read(length)):
-                    if section and size and info & 15 in (2, 10):  # a function that is defined here
-                        first = bisect.bisect_left(places, begin)
-                        found.update(places[first:bisect.bisect_left(places, begin + size, first)])
+        for _, symbols in symbol_tables(file, file.read(64)):
+            for _, info, _, section, begin, size in symbols:
+                if section and size and info & 15 in (2, 10):  # a function that is defined here
+                    first = bisect.bisect_left(places, begin)
+                    found.update(places[first:bisect.bisect_left(places, begin + size, first)])
     return found
 
 
@@ -187,7 +216,8 @@ def interesting(frames: list[str]) -> list[str]:
     """A call stack from the function that wanted memory out to `main`, or to the thread's function."""
     first = next((index for index, name in enumerate(frames) if not PLUMBING.match(name)), 0)
     last = next((index for index, name in enumerate(frames) if index > first and STARTING.match(name)), len(frames))
-    return frames[first:last]
+    program = next((end for end in range(last, first, -1) if not STRIPPED.match(frames[end - 1])), last)
+    return frames[first:program]
 
 
 def condense(frames) -> list[str]:

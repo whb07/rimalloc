@@ -251,10 +251,11 @@ def started(*command, library: Path, **environment):
             process.kill()
 
 
-def dump_core(program: Path, core: Path, **environment) -> str:
-    """Write a core dump of a program that stops itself when it has an argument, and return what it printed."""
+def dump_core(program: Path, core: Path, parts: int = 0x33, **environment) -> str:
+    """Write a core dump of a program that stops itself when it has an argument, and return what it printed. `parts` is as in
+    /proc/PID/coredump_filter: most kernels start with 0x33, and some with 0x23, without the starts of libraries."""
     settings = [part for name, value in environment.items() for part in ("-ex", f"set environment {name} {value}")]
-    output = subprocess.run(["gdb", "-nx", "-batch", "-ex", "set startup-with-shell off", *settings, "-ex", "run stop",
+    output = subprocess.run(["sh", "-c", f'echo {parts} > /proc/self/coredump_filter && exec "$@"', "sh", "gdb", "-nx", "-batch", "-ex", "set startup-with-shell off", *settings, "-ex", "run stop",
                              "-ex", f"gcore {core}", "-ex", "kill", str(program)],
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60).stdout
     assert core.is_file(), output
@@ -638,6 +639,16 @@ class KnownProgram(unittest.TestCase):
             library.write_bytes(original[:64] + b"other build" + original[75:])
             with self.assertRaisesRegex(heapview.ViewError, "has changed"):
                 memory.check_unchanged(str(library))
+
+    @unittest.skipUnless(shutil.which("gdb"), "needs gdb to write a core dump")
+    def test_a_core_dump_that_cannot_show_a_change_says_so(self):
+        for parts, expected in ((0x33, ""), (0x23, "note: this core dump cannot show whether .*/librenamed.so has changed")):
+            with self.subTest(parts=parts):
+                core, said = Path(self.directory.name) / f"core-{parts}", io.StringIO()
+                dump_core(self.program, core, parts, LD_PRELOAD=self.libraries["stripped and renamed"])
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(said):
+                    self.assertEqual(heapview.main(["--core", str(core)]), 0)
+                self.assertRegex(said.getvalue(), f"^{expected}.*\n$" if expected else "^$")
 
 
 class Steps(unittest.TestCase):

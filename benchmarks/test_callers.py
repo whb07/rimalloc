@@ -337,6 +337,12 @@ class Text(unittest.TestCase):
         self.assertEqual(callers.interesting(["__rust_alloc", "alloc::raw_vec::finish_grow", "app::load"]), ["app::load"])
         self.assertEqual(callers.interesting(["operator new(unsigned long)"]), ["operator new(unsigned long)"])
 
+    def test_call_stacks_end_at_the_program_with_a_stripped_c_library(self):
+        for start in (["libc.so.6+0x2221b", "__libc_start_main (libc.so.6)", "_start (p)"], ["libc.so.6+0x85ef7", "libc.so.6+0xede0b"],
+                      ["libpthread-2.31.so+0x7ea6", "clone (libc-2.31.so)"]):
+            self.assertEqual(callers.interesting(["libc.so.6+0x7ff", "work (p)", *start]), ["libc.so.6+0x7ff", "work (p)"])
+        self.assertEqual(callers.interesting(["libc.so.6+0x7ff", "libc.so.6+0x85ef7"]), ["libc.so.6+0x7ff", "libc.so.6+0x85ef7"])
+
     def test_a_program_is_not_lost_among_library_functions(self):
         self.assertEqual(callers.condense(["<u8 as alloc::vec::spec::S>::from_elem", "alloc::vec::from_elem", "r::fill at r.rs:3", "r::run",
                                            "std::rt::lang_start", "main"]),

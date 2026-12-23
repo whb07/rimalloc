@@ -76,7 +76,7 @@ unsafe impl rimalloc_core::Pal for HostPal {
     #[inline(always)]
     unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
         // SAFETY: forwarded from this function's contract.
-        unsafe { posix::copy(dst, src, n) };
+        unsafe { super::copy(dst, src, n) };
     }
 }
 

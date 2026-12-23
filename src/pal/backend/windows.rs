@@ -82,6 +82,12 @@ unsafe impl rimalloc_core::Pal for HostPal {
     type Threads = Os;
     type Services = Os;
     const SIMD_ZERO: bool = true;
+
+    #[inline(always)]
+    unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { super::copy(dst, src, n) };
+    }
 }
 
 /// Indexed by `group * 64 + number`. `GetCurrentProcessorNumberEx` runs in

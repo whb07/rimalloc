@@ -81,6 +81,31 @@ mod fmt_linux;
 #[path = "backend/windows.rs"]
 mod fmt_windows;
 
+/// Copies `n` bytes with `faststrings` where it has a native SIMD backend, and
+/// with the compiler's `memcpy` elsewhere and under Miri and the sanitizers,
+/// which cannot see into its assembly. On other architectures `faststrings`
+/// has only a portable fallback that copies byte by byte.
+///
+/// # Safety
+/// As for `rimalloc_core::Pal::copy`.
+#[inline(always)]
+unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
+    if cfg!(all(
+        not(miri),
+        not(rimalloc_sanitizer_runtime),
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    )) {
+        // SAFETY: forwarded from this function's contract.
+        let _ = unsafe { faststrings::memcpy(dst, src, n) };
+    } else {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+    }
+}
+
 #[cfg(any(test, rimalloc_errno_get))]
 pub(crate) use backend::get_errno;
 #[cfg(any(test, rimalloc_errno))]

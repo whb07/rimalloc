@@ -184,9 +184,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "faststrings"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1d72fbeb7e50f784b6fb54b523d66a31f9160121e1075e02a77817bafaed4fa"
+checksum = "e0ea1da2912e0e3f4652bbb4d775d7f476a970a6d0496e2da66ab3f4985de94e"
 
 [[package]]
 name = "find-msvc-tools"

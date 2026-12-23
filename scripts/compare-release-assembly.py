@@ -59,7 +59,8 @@ def functions(library: str) -> dict[str, list[str]]:
         if current is None or not ADDRESS.match(line):
             continue
         ins = ADDRESS.sub("", line)
-        ins = re.sub(r"\b0x[0-9a-f]+ <[^>]*>", "ADDR <sym>", ins)
+        # GNU objdump prints these addresses without the `0x` of LLVM's.
+        ins = re.sub(r"\b(0x)?[0-9a-f]+ <[^>]*>", "ADDR <sym>", ins)
         ins = re.sub(r"<[^>]*>", "<sym>", ins)
         ins = RUST_HASH.sub("", ins)
         ins = re.sub(r"\b0x[0-9a-f]{4,}\b", "ADDR", ins)

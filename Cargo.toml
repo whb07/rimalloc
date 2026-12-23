@@ -27,6 +27,7 @@ include = [
   "/examples/**",
   "/benches/**",
   "/benchmarks/**",
+  "!**/__pycache__/**",
   "/build.rs",
 ]
 
@@ -152,7 +153,7 @@ lto = "fat"
 codegen-units = 1
 
 [dependencies]
-faststrings = { git = "https://github.com/whb07/faststrings.git", branch = "master" }
+faststrings = { version = "0.1", git = "https://github.com/whb07/faststrings.git", branch = "master" }
 
 [dev-dependencies]
 criterion = "0.5"

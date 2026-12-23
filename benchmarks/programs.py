@@ -8,14 +8,14 @@ import os
 from pathlib import Path
 import random
 import re
-import shlex
 import shutil
 import statistics
 import subprocess
+import tempfile
 
 import nginx
 import webserver
-from common import write_json
+from common import build_c, replacing, write_json
 
 HERE = Path(__file__).resolve().parent
 CACHE = HERE.parent / "target/bench-programs"
@@ -66,27 +66,25 @@ def prepare_inputs() -> Path:
                  "tags": [f"tag{generator.randrange(500)}" for _ in range(4)],
                  "address": {"street": f"{generator.randrange(999)} Main", "zip": generator.randrange(99999)}}
                 for i in range(count)]
-        (inputs / name).write_text(json.dumps(rows))
-    (inputs / "input.cpp").write_text(CPLUSPLUS)
+        with replacing(inputs / name) as file:
+            file.write_text(json.dumps(rows))
+    with replacing(inputs / "input.cpp") as file:
+        file.write_text(CPLUSPLUS)
     return inputs
 
 
 def launcher() -> Path:
     """Build `measure.c`."""
-    CACHE.mkdir(parents=True, exist_ok=True)
-    subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-O2", str(HERE / "measure.c"), "-o", str(CACHE / "measure")],
-                   check=True)
-    return CACHE / "measure"
+    return build_c(HERE / "measure.c", CACHE / "measure")
 
 
 def measured(measure: Path, library: str, command: list[str], environment: dict[str, str], **options):
     """Run a command to completion; returns its resource use and the finished process."""
-    output = CACHE / "measure.txt"
-    output.unlink(missing_ok=True)
-    process = subprocess.run([str(measure), str(output), library, *command], env=environment, **options)
-    if process.returncode:
-        raise ValueError(f"measure exited {process.returncode} for {command[0]}")
-    cycles, instructions, user, system, peak, minor, major, status = map(int, output.read_text().split())
+    with tempfile.NamedTemporaryFile("r") as output:
+        process = subprocess.run([str(measure), output.name, library, *command], env=environment, **options)
+        if process.returncode:
+            raise ValueError(f"measure exited {process.returncode} for {command[0]}")
+        cycles, instructions, user, system, peak, minor, major, status = map(int, output.read().split())
     if status:
         raise ValueError(f"{command[0]} failed with status {status} and {library}")
     return {"cycles": cycles, "instructions": instructions, "cpu_ms": (user + system) / 1e3,

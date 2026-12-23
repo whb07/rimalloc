@@ -1,6 +1,5 @@
 """Check the probes in src/pal/probe.rs with gdb, which needs no root, against what a program knows it did."""
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -9,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-import bench
+import heapview
 import test_heapview as known
 
 PROGRAM = r"""
@@ -89,7 +88,7 @@ class Probes(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         root = Path(directory.name)
-        library = bench.build(bench.default_jobs(), harness=False)["rust_library"]
+        library = heapview.build_library()
         cls.notes = notes(library)
         program = known.compile_c(root, "program", PROGRAM)
         (root / "record.py").write_text(f"NAMES, OUTPUT = {list(cls.notes)!r}, {str(root / 'events')!r}\n{RECORD}")
@@ -103,12 +102,12 @@ class Probes(unittest.TestCase):
         return [arguments for event, _, arguments in self.events if event == name]
 
     def test_every_declared_probe_is_in_the_library(self):
-        source = (bench.ROOT / "src/pal/probe.rs").read_text()
+        source = (heapview.ROOT / "src/pal/probe.rs").read_text()
         declared = re.findall(r"^    (\w+)\(([\w, ]+)\);$", source, re.MULTILINE)
         self.assertEqual(self.notes, {name: len(arguments.split(",")) for name, arguments in declared})
 
     def test_the_script_uses_probes_that_exist(self):
-        script = (bench.ROOT / "benchmarks/trace.bt").read_text()
+        script = (heapview.ROOT / "benchmarks/trace.bt").read_text()
         used = {}
         for heads, body in re.findall(r"^usdt:\$1:rimalloc:(\w+)[^{]*(\{.*?\})$", script, re.MULTILINE | re.DOTALL):
             used[heads] = max([int(n) + 1 for n in re.findall(r"\barg(\d)", body)], default=0)

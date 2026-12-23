@@ -86,14 +86,14 @@ def lines(counters: dict[str, int]) -> list[str]:
     """What the counters say, without the parts where nothing happened."""
     result = []
     for title, whole, rows, options in PARTS:
-        count = counters.get(whole, 0) if whole else 0
+        count = counters.get(whole, 0)
         rows = [(text, counters.get(name, 0), unit) for text, name, *unit in rows]
         happened = [row for row in rows if row[1]]
         if not count and not happened:
             continue
         rows = happened or rows  # that nothing went wrong is also worth knowing
         result += ["", f"{title}{f': {count:,} times' if whole else ''}"]
-        width = max((len(f"{number:,}") for _, number, _ in rows), default=0)
+        width = max(len(f"{number:,}") for _, number, _ in rows)
         for text, number, unit in rows:
             share = "" if not count else f"{number / count:.3g} {unit[0]}" if unit else f"{100 * number / count:.1f}%"
             result.append(f"  {number:>{width},}  {share:>6}  {text}" if not unit else f"  {number:>{width},}  {text}, {share}")

@@ -1,10 +1,12 @@
 """The program comparison must report real changes, and only those."""
+from concurrent.futures import ProcessPoolExecutor
 import os
 import random
 import sys
 import unittest
 
 import bench
+import heapview
 import programs
 
 
@@ -44,6 +46,13 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(bench.median_ratio({"baseline": [1, 2, 4], "candidate": [2, 2, 2]}), 1)
 
 
+def failure(measure, status: int) -> str:
+    try:
+        return str(programs.measured(measure, "-", ["sh", "-c", f"exit {status}"], dict(os.environ)))
+    except (OSError, ValueError) as error:
+        return str(error)
+
+
 @unittest.skipUnless(sys.platform == "linux", "uses perf_event_open and LD_PRELOAD")
 class Launcher(unittest.TestCase):
     @classmethod
@@ -73,6 +82,12 @@ class Launcher(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "failed with status"):
             self.usage("/nonexistent/program")
 
+    def test_measurements_at_the_same_time_do_not_mix(self):
+        statuses = range(1, 100)
+        with ProcessPoolExecutor(8) as pool:
+            found = list(pool.map(failure, [self.measure] * len(statuses), statuses))
+        self.assertEqual(found, [f"sh failed with status {status << 8} and -" for status in statuses])
+
 
 class Inputs(unittest.TestCase):
     def test_inputs_are_reproducible(self):
@@ -92,7 +107,7 @@ class Inputs(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "uses LD_PRELOAD")
     def test_settings_without_effect_are_rejected(self):
-        library = bench.build(bench.default_jobs(), harness=False)["rust_library"]
+        library = heapview.build_library()
         programs.check_settings(library, {"RIMALLOC_ALLOW_THP": "0", "PYTHONMALLOC": "malloc"})
         with self.assertRaisesRegex(ValueError, "no option RIMALLOC_ALOW_THP; it has .*RIMALLOC_ALLOW_THP"):
             programs.check_settings(library, {"RIMALLOC_ALOW_THP": "0"})

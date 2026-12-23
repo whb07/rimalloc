@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <malloc.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -43,11 +44,11 @@ enum {
 enum kind { ALLOCATE, REALLOCATE, FREE, KINDS };
 enum system { MMAP, MUNMAP, MADVISE, MPROTECT, SYSTEMS };
 
-/* One call stack that allocates blocks of one size. */
+/* One call stack that allocates blocks of one size. Caller 0 has the blocks of any size whose call
+   stacks were too many to keep, and counts their sizes instead of the bytes asked for. */
 struct caller {
   uint64_t block_size;
-  uint64_t live, live_requested;   /* recorded blocks that are not freed, and the bytes asked for */
-  uint64_t total, total_requested; /* the same, with the freed ones */
+  uint64_t live, live_requested; /* recorded blocks that are not freed, and the bytes asked for */
   uint64_t hash;
   uint64_t depth;
   uintptr_t frames[DEPTH];
@@ -76,26 +77,33 @@ struct slow {
 };
 
 static struct {
-  char magic[16];
+  char magic[16]; /* change the digits when the reader must change with this table */
+  /* These stay the same from the start on. They keep `shard`, which every call reads, on another
+     cache line than what changes. */
+  struct shard* shard; /* null: calls are not timed */
   uint64_t interval;
-  uint64_t caller_size, caller_count;
   struct caller* callers;
-  uint64_t block_size, block_slots, block_count;
-  struct block* blocks;
-  uint64_t dropped; /* recorded too many blocks: these are missing */
-  uint64_t kinds, times, shard_size, shards; /* the shards used so far */
-  struct shard* shard;                       /* null: calls are not timed */
-  uint64_t slow_size, slow_count[2];
   struct slow* slow[2]; /* the slowest calls; second, those that the scheduler interrupted */
   uint64_t clock_cost;  /* ns that every time includes */
-} table = {.magic = "rimalloc-call-02", .caller_size = sizeof(struct caller), .block_size = sizeof(struct block),
-           .kinds = KINDS, .times = TIMES, .shard_size = sizeof(struct shard), .slow_size = sizeof(struct slow)};
+  uint64_t caller_size, block_size, shard_size, slow_size;
+  uint64_t kinds, times, steps, shard_slots, slow_slots;
+  /* These change. */
+  uint64_t caller_count, block_slots, block_count;
+  struct block* blocks;
+  uint64_t dropped; /* recorded too many blocks: these are missing */
+  uint64_t slow_count[2];
+  uint64_t shards; /* used so far; more than `shard_slots` if threads share them */
+} table = {.magic = "rimalloc-call-03", .caller_size = sizeof(struct caller), .block_size = sizeof(struct block),
+           .shard_size = sizeof(struct shard), .slow_size = sizeof(struct slow), .kinds = KINDS, .times = TIMES,
+           .steps = STEPS, .shard_slots = SHARDS, .slow_slots = SLOWEST};
+_Static_assert(offsetof(__typeof__(table), caller_count) - offsetof(__typeof__(table), shard) >= 64, "on one cache line");
 
 /* How many recorded blocks have an address with this hash. Nearly every `free` finds a 0 here
    and needs no lock. */
 static _Atomic uint16_t* filter;
 static uint32_t* caller_index; /* a hash table of positions in `table.callers`; 0 is free */
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+/* On a cache line of its own: every call reads the variables around it. */
+static struct { pthread_mutex_t mutex; } __attribute__((aligned(64))) lock = {PTHREAD_MUTEX_INITIALIZER};
 static _Atomic bool ready;
 
 #define LOCAL static __thread __attribute__((tls_model("initial-exec")))
@@ -244,17 +252,16 @@ static void add_block(struct block block) { /* `lock` is held */
 static __attribute__((noinline)) void record(void* address, size_t requested, size_t block_size, void* from) {
   uintptr_t frames[DEPTH + SKIP];
   int saved = errno, depth = walk_stack(frames, from);
-  pthread_mutex_lock(&lock);
+  pthread_mutex_lock(&lock.mutex);
   if (table.block_count >= table.block_slots / 4 * 3 && table.block_slots < MAX_BLOCKS) grow_blocks();
   if (table.block_count < table.block_slots / 4 * 3) {
     struct block block = {(uintptr_t)address, requested, find_caller(block_size, frames, depth)};
-    table.callers[block.caller].total++;
-    table.callers[block.caller].total_requested += requested;
+    if (!block.caller) block.requested = block_size;
     add_block(block);
   } else {
     table.dropped++;
   }
-  pthread_mutex_unlock(&lock);
+  pthread_mutex_unlock(&lock.mutex);
   errno = saved;
 }
 
@@ -262,7 +269,7 @@ static __attribute__((noinline)) void record(void* address, size_t requested, si
    before the free: right after it, another thread can get and record the same address. */
 static __attribute__((noinline)) struct block take_block(uintptr_t address) {
   struct block found = {0};
-  pthread_mutex_lock(&lock);
+  pthread_mutex_lock(&lock.mutex);
   uint64_t slot = find_slot(address), slots = table.block_slots;
   if (table.blocks[slot].address) {
     found = table.blocks[slot];
@@ -279,7 +286,7 @@ static __attribute__((noinline)) struct block take_block(uintptr_t address) {
     atomic_fetch_sub_explicit(&filter[mix(address) % FILTER], 1, memory_order_relaxed);
     count_live(found, false);
   }
-  pthread_mutex_unlock(&lock);
+  pthread_mutex_unlock(&lock.mutex);
   return found;
 }
 
@@ -350,15 +357,15 @@ static __attribute__((noinline)) void keep_slow(uint64_t began, uint64_t duratio
   long faults = usage.faults, waits = usage.waits, interruptions = usage.interruptions;
   take_usage(began + duration);
   int list = usage.interruptions != interruptions, saved = errno;
-  pthread_mutex_lock(&lock);
+  pthread_mutex_lock(&lock.mutex);
   uint64_t place = slow_place(list, duration);
-  pthread_mutex_unlock(&lock);
+  pthread_mutex_unlock(&lock.mutex);
   if (place == SLOWEST) return;
   int depth = walk_stack(frames, from);
-  pthread_mutex_lock(&lock);
+  pthread_mutex_lock(&lock.mutex);
   place = slow_place(list, duration); /* other threads kept theirs meanwhile */
   if (place == SLOWEST) {
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&lock.mutex);
     errno = saved;
     return;
   }
@@ -376,7 +383,7 @@ static __attribute__((noinline)) void keep_slow(uint64_t began, uint64_t duratio
   slow->depth = (uint64_t)depth;
   memcpy(slow->frames, frames, (size_t)depth * sizeof *frames);
   __atomic_store_n(&slow->duration, duration, __ATOMIC_SEQ_CST);
-  pthread_mutex_unlock(&lock);
+  pthread_mutex_unlock(&lock.mutex);
   errno = saved;
 }
 
@@ -431,8 +438,6 @@ SYSTEM(MUNMAP, int, munmap, (void* at, size_t size), (at, size))
 SYSTEM(MADVISE, int, madvise, (void* at, size_t size, int advice), (at, size, advice))
 SYSTEM(MPROTECT, int, mprotect, (void* at, size_t size, int access), (at, size, access))
 
-EXPORT size_t malloc_usable_size(void* address) { return NEXT(malloc_usable_size)(address); }
-
 EXPORT void* malloc(size_t size) { ALLOCATE_WITH(NEXT(malloc)(size), size); }
 
 EXPORT void* calloc(size_t count, size_t size) { ALLOCATE_WITH(NEXT(calloc)(count, size), count * size); }
@@ -447,9 +452,9 @@ EXPORT void* calloc(size_t count, size_t size) { ALLOCATE_WITH(NEXT(calloc)(coun
   if (moved) {                                   \
     ALLOCATED(moved, wanted);                    \
   } else if (before.address && wanted) {         \
-    pthread_mutex_lock(&lock);                   \
+    pthread_mutex_lock(&lock.mutex);                   \
     add_block(before);                           \
-    pthread_mutex_unlock(&lock);                 \
+    pthread_mutex_unlock(&lock.mutex);                 \
   }                                              \
   return moved
 
@@ -470,6 +475,10 @@ EXPORT int posix_memalign(void** result, size_t alignment, size_t size) {
 EXPORT void* aligned_alloc(size_t alignment, size_t size) { ALLOCATE_WITH(NEXT(aligned_alloc)(alignment, size), size); }
 
 EXPORT void* memalign(size_t alignment, size_t size) { ALLOCATE_WITH(NEXT(memalign)(alignment, size), size); }
+
+EXPORT void* valloc(size_t size) { ALLOCATE_WITH(NEXT(valloc)(size), size); }
+
+EXPORT void* pvalloc(size_t size) { ALLOCATE_WITH(NEXT(pvalloc)(size), size); }
 
 /* The size of a slow free is not known: looking it up would load what the free then needs. */
 #define FREE_WITH(call)                          \
@@ -501,8 +510,8 @@ EXPORT void free(void* address) { FREE_WITH(NEXT(free)(address)); }
 NEW_AND_DELETE(_Znw, _ZdlPv)
 NEW_AND_DELETE(_Zna, _ZdaPv)
 
-static void before_fork(void) { pthread_mutex_lock(&lock); }
-static void after_fork(void) { pthread_mutex_unlock(&lock); }
+static void before_fork(void) { pthread_mutex_lock(&lock.mutex); }
+static void after_fork(void) { pthread_mutex_unlock(&lock.mutex); }
 /* A child has its parent's blocks, but has made no calls yet. */
 static void after_fork_in_child(void) {
   if (table.shard) {

@@ -9,12 +9,12 @@ import sys
 import tempfile
 import unittest
 
-import bench
 import callers
 import heapview
 import test_heapview as known
 
 PROGRAM = r"""
+#include <malloc.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +29,7 @@ FUNCTION static void* keep(void* block) { memset(block, 'k', 8); return kept[cou
 FUNCTION static void small(void) { for (int i = 0; i < 30000; i++) keep(malloc(100)); }
 FUNCTION static void* large(void) { return keep(calloc(1, 300000)); }
 FUNCTION static void aligned(void) { void* block; for (int i = 0; i < 50; i++) keep(posix_memalign(&block, 256, 3000) ? NULL : block); }
+FUNCTION static void paged(void) { keep(valloc(8192)); keep(pvalloc(8192)); }
 FUNCTION static void* first(void) { return malloc(1000); }
 FUNCTION static void* grown(void* block) { return keep(realloc(block, 50000)); }
 FUNCTION static void freed(void) { for (int i = 0; i < 20000; i++) free(malloc(200 + i % 5000)); }
@@ -51,6 +52,7 @@ int main(int argc, char** argv) {
   small();
   void* big = large();
   aligned();
+  paged();
   failed(big);
   grown(first());
   freed();
@@ -60,6 +62,35 @@ int main(int argc, char** argv) {
   printf("%p\n", big);
   fflush(stdout);
   if (argc > 1) abort();
+  getchar();
+  return 0;
+}
+"""
+# Allocates from more different call stacks than the recorder keeps.
+MANY = r"""
+#include <stdio.h>
+#include <stdlib.h>
+
+#define FUNCTION __attribute__((noinline))
+static void* kept[70000];
+static int count;
+FUNCTION static void left(int depth);
+FUNCTION static void right(int depth);
+
+FUNCTION static void go(int depth) {
+  if (count == 70000) return;
+  if (!depth) { kept[count++] = malloc(100); return; }
+  left(depth - 1);
+  right(depth - 1);
+}
+
+static void left(int depth) { go(depth); }
+static void right(int depth) { go(depth); }
+
+int main(void) {
+  go(17);
+  puts("ready");
+  fflush(stdout);
   getchar();
   return 0;
 }
@@ -103,7 +134,7 @@ void* mmap(void* at, size_t size, int access, int flags, int file, off_t offset)
   return next(at, size, access, flags, file, offset);
 }
 """
-HELD = {"small": (30000, 100), "large": (1, 300000), "aligned": (50, 3000), "grown": (1, 50000)}
+HELD = {"small": (30000, 100), "large": (1, 300000), "aligned": (50, 3000), "paged": (2, 8192), "grown": (1, 50000)}
 
 
 @unittest.skipUnless(sys.platform == "linux", "uses LD_PRELOAD and /proc")
@@ -115,7 +146,8 @@ class Recorded(unittest.TestCase):
         cls.directory = Path(directory.name)
         cls.program = known.compile_c(cls.directory, "program", PROGRAM)
         cls.calls = known.compile_c(cls.directory, "calls", CALLS)
-        cls.library = f"{callers.build()}:{bench.build(bench.default_jobs(), harness=False)['rust_library']}"
+        cls.many = known.compile_c(cls.directory, "many", MANY)
+        cls.library = f"{callers.build()}:{heapview.build_library()}"
 
     def look(self, interval: int) -> tuple[dict[str, dict], list[str], str]:
         """What each function holds, an explanation of the large block, and its address."""
@@ -145,6 +177,20 @@ class Recorded(unittest.TestCase):
         self.assertEqual(explained[0], f"{address}: in use")
         self.assertEqual([line.split()[0] for line in explained[explained.index("  allocated by") + 1:]], ["large", "main"])
 
+    def test_memory_beyond_the_recorders_limit_is_not_lost(self):
+        with known.started(self.many, library=self.library, HEAPVIEW_INTERVAL="1") as (process, _):
+            sample = heapview.Viewer(process.pid, True).sample()
+        callers.resolve([sample])
+        stacks, written = callers.by_stack(sample), io.StringIO()
+        rest = stacks[()]
+        self.assertTrue(70000 - (1 << 16) <= rest["blocks"] < 5000, rest)
+        self.assertAlmostEqual(rest["bytes"], rest["blocks"] * 112, delta=20000)  # and the C library's
+        self.assertAlmostEqual(sum(stack["bytes"] for stack in stacks.values()), sample["total"]["in_use"], delta=20000)
+        with contextlib.redirect_stdout(written):
+            callers.print_callers("By caller", sample)
+        self.assertRegex(written.getvalue(), r"\n  7\.\d MB together; the pages have 7\.\d MB in use\n\n  0\.5 MB, \d+ blocks of 11\d bytes on average\n"
+                                             r"    \(call stacks beyond the recorder's limit\)")
+
     def test_estimates_are_close(self):
         expected = 30000 * 112
         estimates, stated = [], []
@@ -163,10 +209,7 @@ class Recorded(unittest.TestCase):
     @unittest.skipUnless(shutil.which("gdb"), "needs gdb to write a core dump")
     def test_core_dumps_have_the_callers(self):
         core = self.directory / "core"
-        output = subprocess.run(
-            ["gdb", "-nx", "-batch", "-ex", "set startup-with-shell off", "-ex", f"set environment LD_PRELOAD {self.library}",
-             "-ex", "set environment HEAPVIEW_INTERVAL 1", "-ex", "set environment HEAPVIEW_SLOW 1", "-ex", "run stop", "-ex", f"gcore {core}", "-ex", "kill", str(self.program)],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60).stdout
+        output = known.dump_core(self.program, core, LD_PRELOAD=self.library, HEAPVIEW_INTERVAL=1, HEAPVIEW_SLOW=1)
         address = next(line for line in output.splitlines() if line.startswith("0x") and " " not in line)
         with contextlib.closing(heapview.CoreMemory(core)) as memory:
             explained = heapview.explain(heapview.open_reader(memory), int(address, 16))
@@ -174,7 +217,7 @@ class Recorded(unittest.TestCase):
         self.assertTrue(explained[explained.index("  allocated by") + 1].startswith("    large"), explained)
         text = self.view("--core", str(core))
         self.assertIn("Time in the allocator, by call", text)
-        self.assertRegex(text, r"By caller, in use\n\n  3\.2 MB, 30000 blocks of 112 bytes\n    small")
+        self.assertRegex(text, r"By caller, in use\n  3\.[78] MB together; the pages have 3\.[78] MB in use\n\n  3\.2 MB, 30000 blocks of 112 bytes\n    small")
 
     def view(self, *arguments) -> str:
         """What the viewer prints."""
@@ -218,14 +261,12 @@ class Recorded(unittest.TestCase):
 
     def times(self, *arguments) -> dict:
         """The times of the calls that CALLS made, or its child."""
-        source, slow_mmap = self.directory / "mmap.c", self.directory / "mmap.so"
-        source.write_text(SLOW_MMAP)
-        subprocess.run(["cc", "-O1", "-shared", "-fPIC", source, "-o", slow_mmap, "-ldl"], check=True)
+        slow_mmap = known.compile_c(self.directory, "mmap.so", SLOW_MMAP, "-shared", "-fPIC")
         with known.started(self.calls, *arguments, library=f"{self.library}:{slow_mmap}", HEAPVIEW_INTERVAL="0",
                            HEAPVIEW_SLOW="1") as (_, line):
             sample = heapview.Viewer(int(line), True).sample()
-        self.assertEqual(sample["callers"]["callers"], [])  # an interval of 0 records none
         callers.resolve([sample])
+        self.assertEqual(sample["callers"]["callers"], [])  # an interval of 0 records none
         written = io.StringIO()
         with contextlib.redirect_stdout(written):
             callers.print_slow(sample, True)
@@ -243,6 +284,8 @@ class Recorded(unittest.TestCase):
             self.assertLess(row["p50"], 5000)
             self.assertGreater(row["ns"], row["count"])
         self.assertTrue(0 < slow["clock_cost"] < 5000)
+        longest = max(call["ns"] for call in slow["slowest"] + slow["interrupted"] if call["kind"] == "allocate")
+        self.assertTrue(longest <= slow["calls"]["allocate"]["p100"] < longest * 17 / 16 + 1, (longest, slow["calls"]))  # counted to 1/16
         # The wait in the kernel is voluntary, so the scheduler is not to blame.
         worst = slow["slowest"][0]
         self.assertEqual((worst["kind"], worst["requested"]), ("allocate", 3 << 30))
@@ -257,27 +300,22 @@ class Recorded(unittest.TestCase):
         self.assertNotIn("reallocate", slow["calls"])
         self.assertFalse([call for call in slow["slowest"] if call["requested"] == 3 << 30])
 
-    @unittest.skipUnless(shutil.which("taskset"), "needs taskset")
     def test_interruptions_are_not_blamed_on_the_allocator(self):
-        processor = str(max(os.sched_getaffinity(0)))
-        with subprocess.Popen(["taskset", "-c", processor, sys.executable, "-c", "while True: pass"]) as other:
-            try:
-                slow = self.times_on(processor)
-            finally:
-                other.kill()
+        allowed = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, {max(allowed)})  # both programs inherit this
+        try:
+            with subprocess.Popen([sys.executable, "-c", "while True: pass"]) as other:
+                try:
+                    slow = self.times("3000000")
+                finally:
+                    other.kill()
+        finally:
+            os.sched_setaffinity(0, allowed)
         # The other program gets the processor for some milliseconds each time, often during a call.
         self.assertGreater(slow["interrupted"][0]["ns"], 1e6)
         ours = [call for call in slow["slowest"] if call["requested"] != 3 << 30]
         self.assertLess(ours[0]["ns"], slow["interrupted"][0]["ns"])
         self.assertIn("the scheduler ran something else", slow["text"])
-
-    def times_on(self, processor: str) -> dict:
-        allowed = os.sched_getaffinity(0)
-        os.sched_setaffinity(0, {int(processor)})  # the program inherits this
-        try:
-            return self.times("3000000")
-        finally:
-            os.sched_setaffinity(0, allowed)
 
     def test_a_forked_child_can_allocate(self):
         """A child must not inherit the recorder's lock from a thread that it does not have."""
@@ -307,30 +345,29 @@ class Text(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("strip"), "needs ELF files and strip")
     def test_stripped_libraries_do_not_give_wrong_names(self):
         with tempfile.TemporaryDirectory() as directory:
-            library = Path(directory) / "library.so"
-            (Path(directory) / "a.c").write_text("int exported(int x) { return x * 3; }\n"
-                                                 "static __attribute__((noinline, used)) int hidden(int x) { return x / 7; }\n")
-            subprocess.run(["cc", "-O1", "-shared", "-fPIC", Path(directory) / "a.c", "-o", library], check=True)
+            library = known.compile_c(Path(directory), "library.so", "int exported(int x) { return x * 3; }\n"
+                                      "static __attribute__((noinline, used)) int hidden(int x) { return x / 7; }\n", "-shared", "-fPIC")
             places = {line.split()[2]: int(line.split()[0], 16) for line in subprocess.run(
                 ["nm", library], capture_output=True, text=True, check=True).stdout.splitlines() if line.endswith(("exported", "hidden"))}
             offset = next(offset for offset in range(0, 1 << 16) if callers.file_address(str(library), offset) == places["exported"])
             mapping = [(0x10000, 0x20000, offset, str(library))]
             inside = {name: 0x10000 + place - places["exported"] + 2 for name, place in places.items()}
-            self.assertEqual(callers.name_addresses(set(inside.values()), mapping),
-                             {address: [f"{name} (library.so)"] for name, address in inside.items()})
+            self.assertEqual(callers.name_addresses([(set(inside.values()), mapping)]),
+                             [{address: [f"{name} (library.so)"] for name, address in inside.items()}])
             subprocess.run(["strip", "-s", library], check=True)
-            named = callers.name_addresses(set(inside.values()), mapping)
+            named, = callers.name_addresses([(set(inside.values()), mapping)])
             self.assertEqual(named[inside["exported"]], ["exported (library.so)"])
             self.assertRegex(named[inside["hidden"]][0], r"^library\.so\+0x")
 
     def test_percentiles(self):
         counts = [0] * 640
         counts[0], counts[16 + 4], counts[32] = 90, 9, 1  # up to 16 ns, 40 and 41 ns, 64 to 67 ns
-        self.assertEqual([callers.percentile(counts, share) for share in (50, 90, 91, 99, 99.9, 100)], [16, 16, 41, 41, 67, 67])
+        self.assertEqual([callers.percentile(counts, share, 16) for share in (50, 90, 91, 99, 99.9, 100)], [16, 16, 41, 41, 67, 67])
 
     def test_addresses_without_names_say_where_they_are(self):
-        self.assertEqual(callers.name_addresses({0x5010}, [(0x5000, 0x6000, 0x2000, "/nonexistent/lib.so")]), {0x5010: ["lib.so+0x200f"]})
-        self.assertEqual(callers.name_addresses({0x5010}, []), {0x5010: ["0x5010"]})
+        # Programs can have different files at the same address.
+        groups = [({0x5010}, mappings) for mappings in ([(0x5000, 0x6000, 0x2000, "/nonexistent/lib.so")], [(0x5000, 0x6000, 0, "/nonexistent/b.so")], [])]
+        self.assertEqual(callers.name_addresses(groups), [{0x5010: ["lib.so+0x200f"]}, {0x5010: ["b.so+0xf"]}, {0x5010: ["0x5010"]}])
 
 
 if __name__ == "__main__":

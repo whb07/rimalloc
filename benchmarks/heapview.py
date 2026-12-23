@@ -14,8 +14,9 @@
 
 Works on ordinary release builds: the library carries a table of its structure layouts
 (`src/allocator/inspect.rs`) and this reads the structures through /proc/PID/mem. The program
-is not slowed down, except for the moments it is stopped: with --freeze and --explain, and
-by --check to look again at pages that seem damaged.
+is not slowed down, except that its mmap calls may have to wait for a sample, about 10 ms for every
+GB that is not in huge pages. It is only stopped with --freeze and --explain, and by --check to
+look again at pages that seem damaged.
 
 The details are shown for the sample with most memory in use. Memory that is freed often stays
 resident for a while, so the most resident memory can be at another time, and is shown apart.
@@ -27,7 +28,7 @@ the one among those with --program's text in their command.
 
 Three amounts are shown for the memory in allocator pages:
   handed out   the pages' whole block area
-  touched      the blocks the page has made available so far; the rest was never written
+  touched      the blocks the page has made available so far; it has not written the rest
   in use       the blocks the program holds, and those another thread freed that the owning
                thread has not taken back yet
 
@@ -35,27 +36,32 @@ Reading a program that this did not start needs the same rights as a debugger: u
 """
 from __future__ import annotations
 
+import _thread
 import argparse
 from collections import Counter, defaultdict
 import contextlib
 import ctypes
 import itertools
 import json
+from operator import itemgetter
 import os
 from pathlib import Path
+import queue
+import re
 import signal
 import struct
 import subprocess
 import sys
 import time
+import traceback
 
 import callers
+from common import MIB, megabytes, table
 import decisions
 import retention
 
 ROOT = Path(__file__).resolve().parent.parent
 MAGIC = b"rimalloc-view-03"
-MIB = 1 << 20
 MAX_SAMPLES = 2000
 MAX_ROWS = 12
 MAX_PROGRAMS = 20
@@ -67,6 +73,7 @@ EVENTS = {"new pages": "pages", "abandoned": "pages_abandoned",
 FREE_LISTS = {"free": "free", "local_free": "free",
               "xthread_free": "freed by another thread; the page's owner has not taken it back yet"}
 STOPPED = {"T", "t", "Z", "X"}  # by a signal or a debugger, or exited
+SEIZE, INTERRUPT = 0x4206, 0x4207  # requests to `ptrace`
 WORD = (1 << 64) - 1
 
 NOT_FOUND = ("no rimalloc with a layout table was found: the program may use another allocator or "
@@ -78,17 +85,23 @@ class ViewError(Exception):
 
 
 class LiveMemory:
-    """The memory of a running process."""
+    """The memory of a running process. If it was closed, `read` opens it again."""
 
     def __init__(self, pid: int):
         self.pid = pid
+        self.file: int | None = None
+        self.open()
+
+    def open(self) -> None:
         try:
-            self.file = os.open(f"/proc/{pid}/mem", os.O_RDONLY)
+            self.file = os.open(f"/proc/{self.pid}/mem", os.O_RDONLY)
         except PermissionError:
-            raise ViewError(f"not allowed to read process {pid}: run this with sudo, "
+            raise ViewError(f"not allowed to read process {self.pid}: run this with sudo, "
                             "or let it start the program") from None
 
     def read(self, address: int, size: int) -> bytes:
+        if self.file is None:
+            self.open()
         data = os.pread(self.file, size, address) if address < 1 << 63 else b""
         if len(data) != size:
             raise OSError(f"short read at {address:#x}")
@@ -106,9 +119,12 @@ class LiveMemory:
         return [mapping[:4] for mapping in self.mapped_files()]
 
     def regions(self) -> list[tuple[str, int, int]]:
-        """Private file-backed mappings, where the table can be: path, start and end."""
-        return [(path, start, end) for start, end, _, path, permissions in self.mapped_files()
-                if permissions[0] == "r" and permissions[2:] == "-p"]
+        """Private mappings of programs and libraries, where the table can be: path, start and end.
+        Other files are left alone, because reading them would load them into the process's memory."""
+        mappings = list(self.mapped_files())
+        programs = {path for *_, path, permissions in mappings if "x" in permissions}
+        return [(path, start, end) for start, end, _, path, permissions in mappings
+                if path in programs and permissions[0] == "r" and permissions[2:] == "-p"]
 
     @staticmethod
     def clock() -> float | None:
@@ -122,7 +138,9 @@ class LiveMemory:
             return None
 
     def close(self) -> None:
-        os.close(self.file)
+        if self.file is not None:
+            os.close(self.file)
+            self.file = None
 
 
 class CoreMemory:
@@ -133,13 +151,11 @@ class CoreMemory:
         self.file = open(path, "rb")
         header = self.file.read(64)
         if header[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", header, 16)[0] != 4:
-            raise ViewError(f"{path} is not a 64-bit core dump")
+            raise ViewError(f"{path} is " + ("compressed: `coredumpctl dump -o FILE` writes a core dump that can be read"
+                                             if path.suffix in (".zst", ".lz4", ".xz") else "not a 64-bit core dump"))
         self.segments, self.mapped, self.threads = [], [], set()
         self.program = ""
-        offset, (size, count) = struct.unpack_from("<Q", header, 32)[0], struct.unpack_from("<HH", header, 54)
-        for index in range(count):
-            self.file.seek(offset + index * size)
-            kind, _, position, address, _, stored, _, _ = struct.unpack("<IIQQQQQQ", self.file.read(56))
+        for kind, position, address, stored in callers.program_headers(self.file, header):
             if kind == 1:
                 self.segments.append((address, stored, position))
             elif kind == 4:
@@ -191,10 +207,13 @@ class CoreMemory:
                     return file.read(min(size, end - address))
         return b""
 
-    def check_unchanged(self, path: str) -> None:
-        """The start of a library, with its build ID, is in the dump."""
+    def saved_start(self, path: str) -> bytes:
+        """The start of a mapped file, if it is in the dump: that of a program or library is, with its build ID."""
         start = next((begin for begin, _, offset, name in self.mapped if name == path and offset == 0), None)
-        saved = self.stored(start, 4096) if start is not None else b""
+        return self.stored(start, 4096) if start is not None else b""
+
+    def check_unchanged(self, path: str) -> None:
+        saved = self.saved_start(path)
         try:
             with open(path, "rb") as file:
                 same = file.read(len(saved)) == saved
@@ -217,15 +236,13 @@ class CoreMemory:
                 others.append((path, start, end))
         return saved + others
 
-    @staticmethod
-    def is_program(path: str) -> bool:
-        try:
-            if not Path(path).is_file():
-                return False
-            with open(path, "rb") as file:
-                return file.read(4) == b"\x7fELF"
-        except OSError:
-            return False
+    def is_program(self, path: str) -> bool:
+        """Whether this is a program or library, also if it is gone since."""
+        start = self.saved_start(path)
+        if not start and os.path.isfile(path):
+            with contextlib.suppress(OSError), open(path, "rb") as file:
+                start = file.read(4)
+        return start.startswith(b"\x7fELF")
 
     @staticmethod
     def clock() -> float | None:
@@ -244,6 +261,8 @@ class Layout:
     def __init__(self, memory, address: int):
         structs, count, self.subproc, self.thp_armed, options, values, option_count, self.diagnostics, names = struct.unpack(
             "<9Q", memory.read(address + len(MAGIC), 72))
+        if max(count, option_count) > 1000:
+            raise ValueError("not the table")
         self.offsets: dict[str, dict[str, int]] = {}
         self.sizes: dict[str, int] = {}
         for record in [structs + 32 * index for index in range(count)] + [names] * bool(names):
@@ -261,18 +280,32 @@ class Layout:
     @classmethod
     def find(cls, memory) -> Layout | None:
         """The layout of the rimalloc in `memory`, or None if there is none (yet)."""
-        for _, start, end in sorted(memory.regions(), key=lambda region: "rimalloc" not in region[0]):
-            try:
-                data = memory.read(start, end - start)
-            except (OSError, ViewError):
-                continue
-            position = data.find(MAGIC)
-            while position >= 0:
+        files: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        missing = None
+        for path, start, end in memory.regions():
+            files[path].append((end - start, start))
+        for path in sorted(files, key=lambda path: "rimalloc" not in path):
+            found = False
+            for size, start in sorted(files[path]):  # the table is in a small part of a large program
                 try:
-                    return cls(memory, start + position)
-                except (OSError, OverflowError, ValueError, KeyError, struct.error):
-                    # Another copy of the text, or a library that is still being loaded.
-                    position = data.find(MAGIC, position + 1)
+                    data = memory.read(start, size)
+                except OSError:
+                    continue
+                except ViewError as error:
+                    missing = missing or error
+                    continue
+                position = data.find(MAGIC)
+                while position >= 0:
+                    found = True
+                    try:
+                        return cls(memory, start + position)
+                    except (OSError, OverflowError, ValueError, KeyError, struct.error):
+                        # Another copy of the text, or a library that is still being loaded.
+                        position = data.find(MAGIC, position + 1)
+            if found:
+                return None  # searching the other files would only take the time to look here again
+        if missing:
+            raise ViewError(f"no rimalloc was found, but {missing}")
         return None
 
 
@@ -491,15 +524,16 @@ def summarize(state: dict, layout: Layout) -> dict:
     limits = [(layout.constants[f"{kind}_max"], kind) for kind in ("small", "medium", "large")]
     names = ("pages", *AMOUNTS)
     kinds, sizes, owners, fill = (defaultdict(lambda: dict.fromkeys(names, 0)) for _ in range(4))
-    for page in state["pages"].values():
-        size = page["block_size"]
-        full = ("empty" if not page["used"] else "full" if page["used"] == page["reserved"]
-                else "half full or more" if 2 * page["used"] >= page["reserved"] else "less than half full")
-        for row in (sizes[size], owners[page["owner"] if page["owner"] in state["threads"] else 0], fill[full]):
-            row["pages"] += 1
-            row["handed_out"] += page["reserved"] * size
-            row["touched"] += page["capacity"] * size
-            row["in_use"] += page["used"] * size
+    # There can be thousands of pages, but most are like many others.
+    alike = Counter(map(itemgetter("block_size", "used", "capacity", "reserved", "owner"), state["pages"].values()))
+    for (size, used, capacity, reserved, owner), pages in alike.items():
+        full = ("empty" if not used else "full" if used == reserved
+                else "half full or more" if 2 * used >= reserved else "less than half full")
+        for row in (sizes[size], owners[owner if owner in state["threads"] else 0], fill[full]):
+            row["pages"] += pages
+            row["handed_out"] += pages * reserved * size
+            row["touched"] += pages * capacity * size
+            row["in_use"] += pages * used * size
     for size, row in sizes.items():
         kind = kinds[next((kind for limit, kind in limits if size <= limit), "one block")]
         for name in names:
@@ -524,9 +558,9 @@ def thread_names(memory, state: dict) -> dict[int, str]:
     return names
 
 
-def explain(reader: Reader, address: int) -> list[str]:
-    """What `address` is: its block, whether that is free, its page and its owner."""
-    state = reader.snapshot()
+def explain(reader: Reader, address: int, state: dict | None = None) -> list[str]:
+    """What `address` is, now or in this snapshot: its block, whether that is free, its page and its owner."""
+    state = state or reader.snapshot()
     page = next((page for page in state["pages"].values()
                  if page["start"] <= address < page["start"] + page["reserved"] * page["block_size"]), None)
     if page is None:
@@ -558,8 +592,9 @@ def explain(reader: Reader, address: int) -> list[str]:
     if index < page["capacity"]:
         data = reader.memory.read(block, min(size, 64))
         lines += [f"  +{at:<4}  {data[at:at + 16].hex(' ', 8)}" for at in range(0, len(data), 16)]
-    if reader.recorder and (stack := reader.recorder.of_block(block, size)):
-        names = callers.name_addresses(set(stack), reader.memory.mappings())
+    # The recorder forgets a block when it is freed.
+    if reader.recorder and block not in free and (stack := reader.recorder.of_block(block, size)):
+        names, = callers.name_addresses([(set(stack), reader.memory.mappings())])
         lines += ["  allocated by", *(f"    {name}" for name in callers.condense(callers.interesting([name for at in stack for name in names[at]])))]
     return lines
 
@@ -567,8 +602,10 @@ def explain(reader: Reader, address: int) -> list[str]:
 def check(reader: Reader, pause=None) -> tuple[int, dict[int, list[tuple[int, str]]]]:
     """Check the free lists of all pages; returns how many there are, and the damaged ones.
 
-    A running program changes its lists while they are read, so what looks wrong is looked at
-    again, twice, in a program stopped by `pause`. A sound program is never stopped."""
+    A running program changes its lists while they are read, so what looks wrong is looked at again
+    in a program stopped by `pause`. A thread that is stopped inside malloc or free leaves a page's
+    counts wrong, and on a busy machine it can take a while until it runs again. So only what looks
+    wrong every time, after longer and longer waits, is damaged."""
     def damaged(pages: dict, among) -> dict:
         found = {address: reader.free_blocks(pages[address])[1] for address in among if address in pages}
         return {address: damage for address, damage in found.items() if damage}
@@ -581,9 +618,9 @@ def check(reader: Reader, pause=None) -> tuple[int, dict[int, list[tuple[int, st
             if pause is None or attempt == 20:
                 raise
     count, suspects = len(pages), damaged(pages, pages)
-    for _ in range(2 if pause else 0):
+    for wait in (.01, .02, .05, .1, .2, .5) if pause else ():
         if suspects:
-            time.sleep(.01)
+            time.sleep(wait)
             with pause():
                 suspects = damaged(reader.snapshot()["pages"], suspects)
     return count, suspects
@@ -592,21 +629,27 @@ def check(reader: Reader, pause=None) -> tuple[int, dict[int, list[tuple[int, st
 def print_check(reader: Reader, pause=None) -> int:
     count, suspects = check(reader, pause)
     print(f"{count} pages checked, {len(suspects) or 'none'} with damaged free lists")
-    with pause() if pause and suspects else contextlib.nullcontext():
-        pages = reader.snapshot()["pages"] if suspects else {}
+    if not suspects:
+        return 0
+    with pause() if pause else contextlib.nullcontext():
+        state = reader.snapshot()
         for address, damage in list(suspects.items())[:MAX_ROWS]:
-            if address in pages:
-                print("\n" + "\n".join(explain(reader, next((where for where, _ in damage if where), pages[address]["start"]))))
+            if page := state["pages"].get(address):
+                print("\n" + "\n".join(explain(reader, next((where for where, _ in damage if where), page["start"]), state)))
     if len(suspects) > MAX_ROWS:
         print(f"\nand {len(suspects) - MAX_ROWS} more")
-    return 1 if suspects else 0
+    return 1
 
 
-def describe(reader: Reader, state: dict) -> dict:
-    """A snapshot with its totals, without the lists of pages and threads."""
-    return {"callers": reader.recorder.live() if reader.recorder else None,
-            "slow": reader.recorder.slow() if reader.recorder else None, "names": thread_names(reader.memory, state), **{key: state[key] for key in (
-        "arenas", "counters", "decisions", "huge_pages_on", "options", "skipped")}, **summarize(state, reader.layout)}
+def observe(reader: Reader) -> dict:
+    """All that a sample needs from the program's memory."""
+    state = reader.snapshot()
+    return {**state, "names": thread_names(reader.memory, state), **(reader.recorder.read() if reader.recorder else {})}
+
+
+def describe(state: dict, layout: Layout) -> dict:
+    """What was observed, with totals in place of the lists of pages and threads."""
+    return {**{key: value for key, value in state.items() if key not in ("pages", "threads")}, **summarize(state, layout)}
 
 
 def open_reader(memory) -> Reader | None:
@@ -614,31 +657,78 @@ def open_reader(memory) -> Reader | None:
     return Reader(memory, layout, callers.Recorder.find(memory)) if layout else None
 
 
+def thread_state(task: Path) -> str | None:
+    """The state of the thread with this directory in /proc, as a letter, or None if it just exited."""
+    try:
+        return (task / "stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
 def thread_states(pid: int) -> set[str]:
     """The states of a process's threads, as letters."""
-    states = set()
-    for task in Path(f"/proc/{pid}/task").iterdir():
-        with contextlib.suppress(FileNotFoundError, ProcessLookupError):  # this thread just exited
-            states.add((task / "stat").read_text().rsplit(")", 1)[1].split()[0])
-    return states
+    return {state for task in Path(f"/proc/{pid}/task").iterdir() if (state := thread_state(task))}
+
+
+def hold(pid: int, held: queue.SimpleQueue, go_on: queue.SimpleQueue) -> None:
+    """Stop a process, put this thread's number and None or an error in `held`, and wait for `go_on`.
+
+    This stops it as a debugger does. After a SIGSTOP, the shell that started the program would take
+    the terminal away from it, as for Ctrl-Z. It runs in a thread of its own and has nothing to undo:
+    when that thread ends, for whatever reason, the kernel lets the process go on, with the signals
+    that it got meanwhile."""
+    seized, problem, deadline = set(), None, time.monotonic() + 1
+    try:
+        ptrace = ctypes.CDLL(None, use_errno=True).ptrace
+        while time.monotonic() < deadline:
+            # A thread in an uninterruptible wait (D) will stop before it runs the program's code again.
+            stopped = thread_states(pid) <= STOPPED | {"D"}
+            # Look for new threads after that, because one that was still running can have started them.
+            new = [task for task in Path(f"/proc/{pid}/task").iterdir() if task not in seized]
+            if stopped and not new:
+                break
+            for task in new:
+                if ptrace(SEIZE, int(task.name), None, None) and thread_state(task) not in (None, "Z", "X"):
+                    raise ViewError(f"cannot stop process {pid}: {why_not_stopped(task, ctypes.get_errno())}")
+                ptrace(INTERRUPT, int(task.name), None, None)
+                seized.add(task)
+            time.sleep(.0001)
+    except Exception as error:
+        problem = error
+    held.put((_thread.get_native_id(), problem))
+    go_on.get()
+
+
+def why_not_stopped(task: Path, error: int) -> str:
+    with contextlib.suppress(OSError):
+        tracer = re.search(r"^TracerPid:\s*([1-9]\d*)", (task / "status").read_text(), re.MULTILINE)
+        if tracer:
+            return f"process {tracer[1]} is debugging it"
+    return os.strerror(error)
 
 
 @contextlib.contextmanager
 def frozen(pid: int, wanted: bool = True):
-    """Stop a process for as long as it is being read, unless it is stopped already. It must go
-    on afterwards whatever happens here, so nothing may come between the stop and the `try`."""
+    """Stop a process for as long as it is being read, unless it is stopped already. Ctrl-C waits until it goes on."""
     if not wanted or thread_states(pid) <= STOPPED:
         yield
         return
+    held, go_on = queue.SimpleQueue(), queue.SimpleQueue()
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
-        os.kill(pid, signal.SIGSTOP)
-        deadline = time.monotonic() + 1
-        while thread_states(pid) - STOPPED and time.monotonic() < deadline:
-            time.sleep(.0002)
-        yield
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        _thread.start_new_thread(hold, (pid, held, go_on))
+        holder, problem = held.get()
+        try:
+            if problem:
+                raise problem
+            yield
+        finally:
+            go_on.put(None)
+            while os.path.exists(f"/proc/self/task/{holder}"):
+                time.sleep(.0001)
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGCONT)
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 class Viewer:
@@ -653,34 +743,33 @@ class Viewer:
     def sample(self) -> dict | None:
         """The state now, or None while there is nothing (consistent) to read."""
         try:
-            with frozen(self.pid, self.freeze):
+            # Closed between samples: there can be more programs than files that a process may have open.
+            with contextlib.closing(self.memory), frozen(self.pid, self.freeze):
                 began = time.monotonic()
                 self.reader = self.reader or open_reader(self.memory)
                 if self.reader is None:
                     return None
-                state = self.reader.snapshot()
+                state = observe(self.reader)
                 if not state["counters"]["heaps.current"]:
                     return None  # not initialized yet
                 kernel = retention.sample(self.pid, "heapview")
-                described = describe(self.reader, state)
-            return {"pid": self.pid, "clock": began, "seconds": began - self.start, "read_seconds": time.monotonic() - began,
-                    "kernel": kernel, **described}
+                ended = time.monotonic()
+            return {"pid": self.pid, "clock": began, "seconds": began - self.start, "read_seconds": ended - began,
+                    "kernel": kernel, **describe(state, self.reader.layout)}
         except (OSError, struct.error, ValueError):
             # It changed underneath the reader, replaced its program, or exited.
             self.reader = None
-            self.memory.close()
-            self.memory = LiveMemory(self.pid)
             return None
 
 
-def family(pid: int) -> list[tuple[int, int]]:
-    """A process and its descendants, each with its parent, parents first."""
-    found = [(pid, 0)]
-    for parent, _ in found:
+def family(pid: int) -> list[int]:
+    """A process and its descendants, parents first."""
+    found = [pid]
+    for parent in found:
         with contextlib.suppress(OSError):
             for task in Path(f"/proc/{parent}/task").iterdir():
                 with contextlib.suppress(OSError):  # this thread just exited
-                    found += [(int(child), parent) for child in (task / "children").read_text().split()]
+                    found += map(int, (task / "children").read_text().split())
     return found
 
 
@@ -702,11 +791,10 @@ def resident(sample: dict) -> int:
 class Program:
     """One program run by one process: a process that starts another program (`exec`) becomes a new one."""
 
-    def __init__(self, pid: int, parent: int, freeze: bool, interval: float, start: float):
-        self.pid, self.freeze, self.interval, self.start = pid, freeze, interval, start
-        self.command = command_line(pid)
-        # Until it starts its own program, a new process is a copy of its parent.
-        self.copy = bool(parent) and self.command == command_line(parent)
+    def __init__(self, identity: tuple, freeze: bool, interval: float, start: float):
+        self.pid, *_, self.copy = identity
+        self.freeze, self.interval, self.start = freeze, interval, start
+        self.command = command_line(self.pid)
         self.viewer: Viewer | None = None
         self.samples: list[dict] = []
         self.peak: dict = {}  # the samples with most memory in use, and with most resident
@@ -715,10 +803,15 @@ class Program:
 
     @staticmethod
     def identity(pid: int) -> tuple | None:
-        """What stays the same for as long as the process runs this program; None if it has ended."""
+        """What stays the same for as long as the process runs this program; None if it has ended or is still being loaded."""
         try:
-            started = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-            return pid, started, os.readlink(f"/proc/{pid}/exe")
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            # Where the arguments are tells apart two programs that run the same file. The environment
+            # follows them, and until the kernel has put that there, the program has no command line.
+            flags, started, arguments, environment_end = int(fields[6]), fields[19], fields[45], fields[48]
+            # Until it starts its own program, a new process is a copy of its parent.
+            copy = bool(flags & 0x40)  # PF_FORKNOEXEC
+            return (pid, started, arguments, os.readlink(f"/proc/{pid}/exe"), copy) if environment_end != "0" else None
         except OSError:
             return None
 
@@ -744,9 +837,8 @@ class Program:
         self.largest = max(self.largest or sample, sample, key=resident)
         # Call stacks and times take much space. The last times include all earlier ones.
         for old in previous:
-            if old is not sample:
-                old.pop("slow", None)
-            if all(old is not kept for kept in (self.samples[0], self.peak, sample)):
+            old.pop("slow", None)
+            if old is not self.samples[0] and old is not self.peak:
                 old.pop("callers", None)
         if len(self.samples) > MAX_SAMPLES:
             self.samples = [s for i, s in enumerate(self.samples) if i % 2 == 0 or any(s is kept for kept in (self.peak, self.largest, sample))]
@@ -763,12 +855,15 @@ def watch(root: int, alive, freeze: bool, interval: float, seconds: float | None
             began = time.monotonic()
             processes = family(os.getpid())[1:] if own_children else family(root)
             pause = max(interval / 4, 9 * (time.monotonic() - began))
-            for pid, parent in processes:
+            for pid in processes:
                 identity = Program.identity(pid)
                 if identity is None:
                     continue
                 if identity not in programs:
-                    programs[identity] = Program(pid, parent, freeze, interval, start)
+                    program = Program(identity, freeze, interval, start)
+                    if Program.identity(pid) != identity:
+                        continue  # it was just starting another program, so the command can be that one's
+                    programs[identity] = program
                 try:
                     programs[identity].look()
                 except (FileNotFoundError, ProcessLookupError):
@@ -779,26 +874,13 @@ def watch(root: int, alive, freeze: bool, interval: float, seconds: float | None
             time.sleep(pause)
     except KeyboardInterrupt:
         print("interrupted: this is what was seen until now", file=sys.stderr)
+        # Ctrl-C usually ends the program as well, and then its real peak is known.
+        deadline = time.monotonic() + .5
+        while own_children and alive() and time.monotonic() < deadline:
+            time.sleep(.005)
     # Leave out copies of a parent that then started their own program.
     last = {identity[:2]: program for identity, program in programs.items()}
     return [program for identity, program in programs.items() if not program.copy or program is last[identity[:2]]]
-
-
-def megabytes(value: float) -> str:
-    return f"{value / MIB:.1f}"
-
-
-def table(title: str, columns: list[str], rows: list[list], note: str = "") -> None:
-    if not rows:
-        return
-    rows = [[str(cell) for cell in row] for row in rows]
-    widths = [max(len(row[i]) for row in [columns, *rows]) for i in range(len(columns))]
-    print(f"\n{title}")
-    for row in [columns, *rows]:
-        print("  " + "  ".join(cell.ljust(width) if i == 0 else cell.rjust(width)
-                               for i, (cell, width) in enumerate(zip(row, widths))))
-    if note:
-        print(f"  {note}")
 
 
 def print_state(sample: dict) -> None:
@@ -883,7 +965,7 @@ def print_resident(sample: dict) -> None:
           f"in pages, and up to {megabytes(idle)} MB free memory in the arenas, {megabytes(waiting)} MB of it waiting for a purge.")
 
 
-def print_timeline(samples: list[dict]) -> None:
+def print_timeline(samples: list[dict], missed_peak: int = 0) -> None:
     peak, largest = max(samples, key=in_use), max(samples, key=resident)
     chosen = sorted({i * len(samples) // MAX_ROWS for i in range(MAX_ROWS)}
                     | {len(samples) - 1, samples.index(peak), samples.index(largest)})
@@ -910,6 +992,9 @@ def print_timeline(samples: list[dict]) -> None:
     print_growth(samples[0], samples[-1])
     if largest is not peak:
         print_resident(largest)
+    if missed_peak:
+        print(f"\nThe real peak was missed: the kernel counted up to {megabytes(missed_peak)} MB resident in one process, between two "
+              "samples or after the last. A shorter --interval-ms may catch it.")
     print(f"\n--- At the peak, with most memory in use, {peak['seconds'] * 1e3:.0f} ms ---")
     print_state(peak)
 
@@ -931,17 +1016,20 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                         help="say what this address is; stops a running program for a moment")
     parser.add_argument("--check", action="store_true",
                         help="look for damaged free lists, from writes to freed blocks and double frees; exits with 1 if there are "
-                             "any. Takes about a second for every million free blocks")
-    parser.add_argument("--seconds", type=float, help="how long to sample (default: until exit; with --pid, once)")
+                             "any, and with 2 if it cannot look. Takes about a second for every million free blocks")
+    parser.add_argument("--seconds", type=float,
+                        help="how long to sample (default: until exit; with --pid, once). A program that this started then runs on "
+                             "until it ends or Ctrl-C")
     parser.add_argument("--interval-ms", type=float, default=20, help="time between samples; longer if reading is slow")
     parser.add_argument("--freeze", action="store_true", help="stop the program during each sample, for exact numbers")
     parser.add_argument("--callers", type=int, nargs="?", const=callers.INTERVAL, metavar="BYTES",
                         help="record the call stack of one allocation for every so many bytes (default %(const)s; 1 records "
                              "every block). Needs a program that calls malloc or C++ new: in a Rust program that links rimalloc "
-                             "in, leave out #[global_allocator] for this. Makes the program slower")
+                             "in, leave out #[global_allocator] for this. Makes the program slower, most of all one whose threads "
+                             "do little but allocate blocks larger than this")
     parser.add_argument("--slow", action="store_true",
                         help="time every call, show how long they take, and what the slowest ones waited for and who made them. "
-                             "Needs what --callers needs; the program takes 1.1 to 2.6 times the CPU time. Page faults and waits up to "
+                             "Needs what --callers needs; most programs take 1.1 to 3 times the CPU time. Page faults and waits up to "
                              "10 µs before a call can be counted with it")
     parser.add_argument("--decisions", action="store_true",
                         help="run the program with a build that counts what the allocator decides: how long it looks for pages, "
@@ -966,15 +1054,19 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
-def build_with(feature: str) -> Path:
-    """Build the working tree's library with one more feature."""
+def build_library(feature: str = "") -> Path:
+    """Build the working tree's library, with one more feature if wanted."""
     import bench
-    target = ROOT / f"target/heapview-{feature}"
+    target = ROOT / f"target/heapview-{feature or 'library'}"
     target.mkdir(parents=True, exist_ok=True)
-    output = bench.execute(["cargo", "rustc", "-p", "rimalloc-capi", "--locked", "--release", "--features", f"interpose,{feature}",
-                            "--target-dir", str(target), "--message-format=json-render-diagnostics", "--crate-type", "cdylib"],
-                           target / "build.log")
-    return bench.cargo_artifact(output, "rimalloc", shared=True)
+    features = ",".join(filter(None, ("interpose", feature)))
+    try:
+        output = bench.execute(["cargo", "rustc", "-p", "rimalloc-capi", "--locked", "--release", "--features", features,
+                                "--target-dir", str(target), "--message-format=json-render-diagnostics", "--crate-type", "cdylib"],
+                               target / "build.log")
+        return bench.cargo_artifact(output, "rimalloc", shared=True)
+    except bench.BenchError as error:
+        raise ViewError(str(error)) from None
 
 
 def preload(args: argparse.Namespace) -> dict[str, str]:
@@ -985,30 +1077,68 @@ def preload(args: argparse.Namespace) -> dict[str, str]:
         environment["HEAPVIEW_INTERVAL"] = str(args.callers or 0)
         if args.slow:
             environment["HEAPVIEW_SLOW"] = "1"
-    if args.decisions:
-        args.library = build_with("bench-diagnostics")
     if args.library != "none":
-        if args.library is None:
-            import bench
-            args.library = bench.build(bench.default_jobs(), harness=False)["rust_library"]
-        libraries.append(str(Path(args.library).resolve(strict=True)))
+        library = args.library or build_library("bench-diagnostics" if args.decisions else "")
+        libraries.append(str(Path(library).resolve(strict=True)))
     if libraries:
-        environment["LD_PRELOAD"] = ":".join(libraries)
+        # Before those that the user preloads: another allocator among them must not take the place of this one.
+        environment["LD_PRELOAD"] = ":".join(filter(None, (*libraries, os.environ.get("LD_PRELOAD"))))
     return environment
 
 
-def run_command(args: argparse.Namespace) -> tuple[list[Program], int]:
-    """Run a program and sample it and its children until it ends."""
+def run_command(args: argparse.Namespace) -> int:
+    """Run a program and show what was seen of it and its children; returns its exit status."""
     # A child whose own parent exits becomes a child of this process, and can still be read.
     ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
-    process = subprocess.Popen(args.command, env=preload(args))
+    process, peak = subprocess.Popen(args.command, env=preload(args)), 0
+    # A process starts with the peak of the one that started it, so a peak up to this one's says nothing. In KB, as `ru_maxrss`.
+    inherited = int(re.search(r"^VmHWM:\s*(\d+)", Path("/proc/self/status").read_text(), re.MULTILINE)[1])
+
+    def runs(options: int = os.WNOHANG) -> bool:
+        nonlocal peak
+        if process.returncode is None:
+            try:
+                ended, status, used = os.wait4(process.pid, options)
+            except ChildProcessError:  # its status is lost if whoever started this ignores SIGCHLD
+                process.returncode = 0
+                return False
+            if ended:
+                process.returncode = os.waitstatus_to_exitcode(status)
+                peak = used.ru_maxrss * 1024 if used.ru_maxrss > inherited else 0
+        return process.returncode is None
+
+    def end(number: int, _) -> None:
+        """End at once, with the program. An exception could get lost, and there is nothing else to do."""
+        process.kill()
+        os._exit(128 + number)
+    for ending in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(ending) == signal.SIG_DFL:
+            signal.signal(ending, end)
+    shown, began = None, time.monotonic()
     try:
-        programs = watch(process.pid, lambda: process.poll() is None, args.freeze, args.interval_ms / 1e3, args.seconds, True)
-        return programs, process.wait()
+        programs = watch(process.pid, runs, args.freeze, args.interval_ms / 1e3, args.seconds, True)
+        if runs():
+            # It goes on after --seconds or Ctrl-C, maybe for long. What was seen must not wait for that, or get lost.
+            interrupted = args.seconds is None or time.monotonic() < began + args.seconds
+            shown = attempt(report, args, programs)
+            sys.stdout.flush()
+            if runs():
+                print("note: the program still runs; this waits until it ends, or for Ctrl-C", file=sys.stderr)
+                try:
+                    runs(0)
+                except KeyboardInterrupt:
+                    if interrupted:
+                        raise
+                    runs(0)  # the first Ctrl-C reaches the program as well, which can need a while to end properly
     except BaseException:
         process.kill()
         process.wait()
         raise
+    code = process.returncode
+    code = 128 - code if code < 0 else code  # ended by a signal: as shells report it
+    if code:
+        print(f"note: the program exited with status {code}", file=sys.stderr)
+    return (report(args, programs, peak) if shown is None else shown) or code
 
 
 def run(args: argparse.Namespace) -> int:
@@ -1023,61 +1153,66 @@ def run(args: argparse.Namespace) -> int:
                 return 0
             if args.check:
                 return print_check(reader, None if args.core else lambda: frozen(args.pid))
-            samples = [describe(reader, reader.snapshot())]
+            samples = [describe(observe(reader), reader.layout)]
         return show(args, samples)
     if args.pid and args.seconds is None:
         viewer = Viewer(args.pid, args.freeze)
         return show(args, list(itertools.islice(filter(None, (viewer.sample() for _ in range(20))), 1)))
-    code = 0
     if args.pid:
-        programs = watch(args.pid, lambda: Program.identity(args.pid), args.freeze, args.interval_ms / 1e3, args.seconds)
-    else:
-        programs, code = run_command(args)
-        code = 128 - code if code < 0 else code  # ended by a signal: as shells report it
-        if code:
-            print(f"note: the program exited with status {code}", file=sys.stderr)
+        LiveMemory(args.pid).close()  # says so if it is not there or not allowed
+        return report(args, watch(args.pid, lambda: os.path.exists(f"/proc/{args.pid}/exe"), args.freeze, args.interval_ms / 1e3, args.seconds))
+    return run_command(args)
+
+
+def report(args: argparse.Namespace, programs: list[Program], peak: int = 0) -> int:
+    """Show one program in detail and list the others. `peak`: the most memory that the kernel counted in one of them."""
     seen = [program for program in programs if program.samples and (args.program or "") in program.command]
     if not seen:
         raise ViewError(f"no program with {args.program!r} in its command was read" if args.program else NOT_FOUND)
     shown = max(seen, key=lambda program: (bool(args.pid) and not args.program and program.pid == args.pid,
                                            in_use(program.peak)))
-    everything = [{"program": program.command, **sample} for program in programs for sample in program.samples] if args.json else []
+    callers.resolve([sample for program in (programs if args.json else [shown]) for sample in program.samples])
+    everything = [{"program": program.command, **sample} for program in programs for sample in program.samples] if args.json else None
     if len(programs) > 1:
         print_programs(programs, shown)
         print(f"\n=== {shown.command} ===")
-    return show(args, shown.samples, everything) or code
+    most = max(resident(program.largest) for program in programs if program.samples)
+    return show(args, shown.samples, everything, peak if peak > 1.05 * most else 0)
 
 
-def show(args: argparse.Namespace, samples: list[dict], everything: list[dict] | None = None) -> int:
+def show(args: argparse.Namespace, samples: list[dict], everything: list[dict] | None = None, missed_peak: int = 0) -> int:
     if not samples:
         raise ViewError(NOT_FOUND)
     callers.resolve(samples)
     if args.json:
-        callers.resolve(everything or [])
         args.json.write_text(json.dumps(everything or samples) + "\n")
     if args.callers and not any(sample["callers"]["callers"] for sample in samples if sample.get("callers")):
         print("\nNo allocation of this program was recorded: it is too small for this --callers interval, or it does not "
               "call malloc or C++ new")
     if args.slow and not (samples[-1].get("slow") or {}).get("calls"):
         print("\nNo call was timed: this program does not call malloc or C++ new")
-    print_state(samples[0]) if args.core or args.pid and args.seconds is None else print_timeline(samples)
+    print_state(samples[0]) if args.core or args.pid and args.seconds is None else print_timeline(samples, missed_peak)
     print_behaviour(samples[-1], bool(args.command))
     return 0
 
 
+def attempt(action, *arguments) -> int:
+    """Do this, or say why it is impossible. The exit status for that is not the one for damaged free lists."""
+    try:
+        return action(*arguments)
+    except (ViewError, OSError, subprocess.SubprocessError) as error:
+        print(f"error: {error}", file=sys.stderr)
+    except Exception:
+        traceback.print_exc()
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
-        return run(parse_args(argv))
-    except (ViewError, OSError) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
+        return attempt(run, parse_args(argv))
     except KeyboardInterrupt:
         return 130
 
 
 if __name__ == "__main__":
-    # End through the `finally` that lets a stopped program go on.
-    for ending in (signal.SIGTERM, signal.SIGHUP):
-        if signal.getsignal(ending) == signal.SIG_DFL:
-            signal.signal(ending, lambda number, _: sys.exit(128 + number))
     raise SystemExit(main())

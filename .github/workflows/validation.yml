@@ -78,6 +78,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends valgrind
           python3 scripts/check-asan-tracking.py
           python3 scripts/check-valgrind-tracking.py
+      # The heap viewer reads the allocator's structures from outside: a change of those can break it unnoticed.
+      - name: Heap viewer and benchmark tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb
+          python3 -m unittest discover -s benchmarks -p 'test_*.py'
       - name: Package smoke
         run: scripts/check-package.sh
 

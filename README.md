@@ -48,7 +48,8 @@ the rest follows `RIMALLOC_PURGE_DELAY` (milliseconds, default 1000).
 `benchmarks/heapview.py` shows how much memory a running program was handed, has touched
 and has in use, by page kind, block size, thread and arena, over time and at its peak,
 which block sizes grew, and which options are not at their defaults. It reads ordinary
-release builds from outside, so the program runs at full speed. Child processes are included.
+release builds from outside, so the program runs at full speed. Only its `mmap` calls may have to
+wait for a look, about 10 ms for every GB that is not in huge pages. Child processes are included.
 
 ```sh
 benchmarks/heapview.py -- git log --stat                 # preloads a build of this tree
@@ -61,18 +62,22 @@ benchmarks/heapview.py --core FILE --explain 0x7f5e10a4c040   # which block is t
 benchmarks/heapview.py --core FILE --check               # writes to freed blocks, double frees
 ```
 
+The exit status of `--check` is 1 if it finds damage, and 2 if it cannot look.
+
 `--callers` preloads a small library that records the call stacks of a sample of the
-allocations, one for every 64 KiB; the program then takes 5 to 25% more CPU time. `--callers 1`
-records every block, which can take 30 times as long, and `--explain` then names the caller of
-any block. The library sees calls of `malloc` and C++ `new`, so leave out `#[global_allocator]`
-in a Rust program for this. To look at a service while it runs, or at its core dump, start it
-with `LD_PRELOAD=target/heapview/librimalloc-callers.so:librimalloc.so` (built by the first
-`--callers`) and use `--pid` or `--core`.
+allocations, one for every 64 KiB; most programs then take 5 to 25% more CPU time. If many
+threads do little but allocate, it can be six times as much, and 50 times with blocks over 64 KiB,
+because most of those are recorded: `--callers 1000000` records less. `--callers 1` records every
+block, which can take 30 times as long, and `--explain` then names the caller of any block. The
+library sees calls of `malloc` and C++ `new`, so leave out `#[global_allocator]` in a Rust program
+for this. To look at a service while it runs, or at its core dump, start it with
+`LD_PRELOAD=target/heapview/librimalloc-callers.so:librimalloc.so` (built by the first `--callers`)
+and use `--pid` or `--core`.
 
 `--slow` uses the same library to time every call: the median and the slowest 1%, 0.1% and
 0.01%, and for the slowest calls who made them and whether the time went into system calls, page
-faults or waiting. Calls that the scheduler interrupted are listed apart. The program takes 1.1
-to 2.6 times the CPU time. For a service, set `HEAPVIEW_SLOW=1` as well.
+faults or waiting. Calls that the scheduler interrupted are listed apart. Most programs take 1.1
+to 3 times the CPU time. For a service, set `HEAPVIEW_SLOW=1` as well.
 
 `--decisions` runs a build with the feature `bench-diagnostics`, which counts how long the
 allocator looks for pages, why it does not reuse abandoned ones and how often threads get in each
@@ -89,9 +94,9 @@ sudo bpftrace -p 1234 benchmarks/trace.bt /path/to/librimalloc.so    # only this
 
 This prints new arenas, errors and the switch to huge pages as they happen, and at the end how
 many pages were created, abandoned and taken over, and how long returning memory took. Ordinary
-builds for x86-64 and ARM have the probes it uses (`src/pal/probe.rs`): a `nop` each, on rare
-events only. `perf`, SystemTap and gdb (`break -probe-stap rimalloc:error`, no root needed) can
-use them as well.
+builds for x86-64 and 64-bit ARM have the probes it uses (`src/pal/probe.rs`): a `nop` each, on
+rare events only. `perf`, SystemTap and gdb (`break -probe-stap rimalloc:error`, no root needed)
+can use them as well.
 
 ## Comparing two builds (Linux)
 

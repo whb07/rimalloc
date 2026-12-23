@@ -327,7 +327,7 @@ mod c_fast_aliases {
     not(miri),
     any(all(test, not(rimalloc_c_malloc_fast)), rimalloc_export_libc_aliases)
 ))]
-mod unix_alloc {
+pub(super) mod unix_alloc {
     use core::ffi::c_void;
 
     #[cfg(not(rimalloc_no_bootstrap))]
@@ -339,7 +339,7 @@ mod unix_alloc {
     #[cfg(not(rimalloc_no_bootstrap))]
     #[cold]
     #[inline(never)]
-    pub(super) fn bootstrap_alloc_cold(
+    pub(in crate::raw) fn bootstrap_alloc_cold(
         state: rimalloc_core::__raw::init::InterposedAlloc,
         alloc: impl FnOnce() -> *mut c_void,
     ) -> Option<*mut c_void> {
@@ -377,7 +377,7 @@ mod unix_alloc {
     // path itself. Left to `#[inline]`, the extra caller in `realloc` keeps this
     // out of line and every export becomes a jump to it.
     #[inline(always)]
-    pub(super) unsafe fn unix_malloc(size: usize) -> *mut c_void {
+    pub(in crate::raw) unsafe fn unix_malloc(size: usize) -> *mut c_void {
         #[cfg(not(rimalloc_no_bootstrap))]
         {
             use rimalloc_core::__raw::init::{InterposedAlloc, interposed_alloc};
@@ -439,23 +439,14 @@ mod unix_alloc {
 
     /// `free` while some bootstrap block is live. A tail call, as for
     /// [`unix_malloc_bootstrap`].
-    ///
-    /// The page map is asked first: a block it knows is the allocator's, and
-    /// bootstrap blocks are mappings of their own. A process that keeps a
-    /// bootstrap block for good then pays a page-map lookup per `free`, not a
-    /// scan of the bootstrap table.
     #[cfg(not(rimalloc_no_bootstrap))]
     #[cold]
     #[inline(never)]
     unsafe fn unix_free_bootstrap(p: *mut c_void) {
         unsafe {
-            if rimalloc_core::__raw::page_map::lookup_registered::<crate::pal::ActivePal, _>(p)
-                .is_none()
-                && bootstrap::free(p)
-            {
-                return;
+            if !bootstrap::free_if_bootstrap(p) {
+                rimalloc_core::__raw::free::free::<crate::pal::ActivePal>(p);
             }
-            rimalloc_core::__raw::free::free::<crate::pal::ActivePal>(p);
         }
     }
 

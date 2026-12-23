@@ -94,12 +94,17 @@ structure State where
   /-- `stats.committed`, in slices. -/
   stat : Int
 
+/-- `os::charged_on_first_use`: are committed slices charged when first used,
+not when the arena is reserved? Only an arena that starts zeroed keeps the
+dirty bits that tell a first use from a reuse. (Rust also asks whether the
+arena starts committed; in one that does not, a committed slice is dirty.) -/
+def Cfg.firstUse (c : Cfg) : Bool := c.overcommit && !c.pinned && c.initZero
+
 /-- The arena right after `reserve_os_arena` and `init_arena`: every slice
 free; committed and accessible when reserved committed (pinned memory always
 is); dirty unless the OS zeroed it. The accounting: `os::alloc_aligned`
-charges a committed arena; with overcommit, `reserve_os_arena` takes that
-charge back up front (unless the memory came back pinned), and it is charged
-again slice by slice on first use. -/
+charges a committed arena; `reserve_os_arena` takes that charge back up front
+for one that is charged on first use (`Cfg.firstUse`). -/
 def State.init (c : Cfg) : State :=
   let cm := c.eager || c.pinned
   { owner := fun _ => none
@@ -109,14 +114,12 @@ def State.init (c : Cfg) : State :=
     acc := fun _ => cm
     zero := fun _ => c.initZero
     pc := fun _ => .idle
-    stat := if cm && !(c.overcommit && !c.pinned) then c.slices else 0 }
+    stat := if cm && !c.firstUse then c.slices else 0 }
 
-/-- `first_use_of_committed`: does claiming slice `i` charge it? Only with
-overcommit, not pinned, and for a committed slice that is new to use: never
-dirty in a zeroed arena, or any committed slice in an arena that was not
-zeroed (whose slices are all dirty, so the code cannot tell). -/
+/-- `first_use_of_committed`: does claiming slice `i` charge it? Only where
+slices are charged on first use, and for a committed slice never used. -/
 def chargesFirstUse (c : Cfg) (s : State) (i : Nat) : Bool :=
-  c.overcommit && !c.pinned && s.committed i && (!c.initZero || !s.dirty i)
+  c.firstUse && s.committed i && !s.dirty i
 
 /-- What `schedule_purge` does with a released slice. -/
 inductive Sched

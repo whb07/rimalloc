@@ -3,12 +3,7 @@
 
 #![cfg(all(unix, not(miri)))]
 
-use core::ptr::NonNull;
-
-use rimalloc_core::{
-    Allocator, CommitOutcome, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError,
-    PageAccess,
-};
+use rimalloc_core::{Allocator, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError};
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
@@ -37,28 +32,7 @@ unsafe impl Memory for OvercommitMemory {
         })
     }
 
-    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
-        // SAFETY: forwarded.
-        unsafe { embedder::PosixMemory::free(addr, size) }
-    }
-
-    unsafe fn commit(_start: NonNull<u8>, _size: usize) -> Result<CommitOutcome, OsError> {
-        Ok(CommitOutcome { is_zero: false })
-    }
-
-    unsafe fn decommit(_start: NonNull<u8>, _size: usize) -> Result<DecommitOutcome, OsError> {
-        Ok(DecommitOutcome {
-            needs_recommit: false,
-        })
-    }
-
-    unsafe fn reset(_start: NonNull<u8>, _size: usize) -> Result<(), OsError> {
-        Ok(())
-    }
-
-    unsafe fn protect(_: NonNull<u8>, _: usize, _: PageAccess) -> Result<(), OsError> {
-        Err(OsError::ENOSYS)
-    }
+    embedder::forward_memory!(embedder::PosixMemory: free, commit, decommit, reset, protect);
 }
 
 static ALLOC: Allocator<embedder::PosixPal<OvercommitMemory>> = Allocator::new();

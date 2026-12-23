@@ -222,23 +222,15 @@ impl ThreadHeapLocal<'_> {
             stats.malloc_requested.increase(req_size);
         }
 
+        let tag_end = size_of::<Block>().min(bsize);
         let result_ptr = if zeroed == Zeroed::No {
-            if TRACK_ENABLED && PADDING_ENABLED {
-                let write_end = if page.needs_debug_fill() {
-                    bsize
-                } else {
-                    size_of::<Block>().min(bsize)
-                };
-                if write_end > req_size {
-                    // SAFETY: temporarily unpoison intra-block slack for `BlockTag` / debug fill.
-                    unsafe {
-                        tracking::mem_undefined(
-                            block.cast::<u8>().add(req_size),
-                            write_end - req_size,
-                        );
-                    }
-                }
-            }
+            let write_end = if page.needs_debug_fill() {
+                bsize
+            } else {
+                tag_end
+            };
+            // SAFETY: the owned block, opened for `BlockTag` and the debug fill.
+            unsafe { tracking::unpoison_slack(block.cast(), req_size, write_end) };
             // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
             // writable, so its allocation tag may be initialized.
             unsafe { BlockTag::write_aligned_to(block_ptr) };
@@ -250,22 +242,8 @@ impl ThreadHeapLocal<'_> {
                     ptr::write_bytes(block.cast::<u8>(), DEBUG_UNINIT_BYTE, bsize);
                 }
             }
-            if TRACK_ENABLED && PADDING_ENABLED {
-                let write_end = if page.needs_debug_fill() {
-                    bsize
-                } else {
-                    size_of::<Block>().min(bsize)
-                };
-                if write_end > req_size {
-                    // SAFETY: restore NOACCESS poison on intra-block slack.
-                    unsafe {
-                        tracking::mem_noaccess(
-                            block.cast::<u8>().add(req_size),
-                            write_end - req_size,
-                        );
-                    }
-                }
-            }
+            // SAFETY: as above.
+            unsafe { tracking::poison_slack(block.cast(), req_size, write_end) };
             block_ptr.as_non_null().cast::<u8>()
         } else if !page.free_is_zero() {
             // SAFETY: the popped block is aligned and exclusively writable for its
@@ -274,32 +252,19 @@ impl ThreadHeapLocal<'_> {
             // pointer lets release entry points tail-call `memzero_fast` without
             // saving `block` in a callee-saved register or building a stack frame.
             unsafe {
-                if TRACK_ENABLED && PADDING_ENABLED && bsize > req_size {
-                    tracking::mem_undefined(block.cast::<u8>().add(req_size), bsize - req_size);
-                }
+                tracking::unpoison_slack(block.cast(), req_size, bsize);
                 let zeroed_ptr = crate::pal::memzero_fast::<P>(block.cast::<u8>(), bsize);
-                if TRACK_ENABLED && PADDING_ENABLED && bsize > req_size {
-                    tracking::mem_noaccess(zeroed_ptr.add(req_size), bsize - req_size);
-                }
+                tracking::poison_slack(zeroed_ptr, req_size, bsize);
                 ptr::NonNull::new_unchecked(zeroed_ptr)
             }
         } else {
-            let tag_end = size_of::<Block>().min(bsize);
-            if TRACK_ENABLED && PADDING_ENABLED && tag_end > req_size {
-                // SAFETY: temporarily unpoison bytes `[req_size..tag_end]` for `BlockTag`.
-                unsafe {
-                    tracking::mem_undefined(block.cast::<u8>().add(req_size), tag_end - req_size);
-                }
-            }
+            // SAFETY: the owned block, opened for `BlockTag`.
+            unsafe { tracking::unpoison_slack(block.cast(), req_size, tag_end) };
             // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
             // writable, so its allocation tag may be initialized.
             unsafe { BlockTag::write_aligned_to(block_ptr) };
-            if TRACK_ENABLED && PADDING_ENABLED && tag_end > req_size {
-                // SAFETY: restore NOACCESS poison on intra-block slack.
-                unsafe {
-                    tracking::mem_noaccess(block.cast::<u8>().add(req_size), tag_end - req_size);
-                }
-            }
+            // SAFETY: as above.
+            unsafe { tracking::poison_slack(block.cast(), req_size, tag_end) };
             // SAFETY: the zero-state metadata proves the exclusively owned usable
             // block range is initialized.
             unsafe { tracking::mem_defined(block, track_size) };

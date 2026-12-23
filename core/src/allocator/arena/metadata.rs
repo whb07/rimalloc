@@ -365,16 +365,14 @@ impl Subproc {
             committed_meta = commit_size;
         } else if !memid.is_pinned() && secure_guard_size > 0 {
             // SAFETY: the committed unpinned backing covers all metadata slices;
-            // decommit the trailing guard page of the metadata prefix. On
-            // overcommit OSes, `reserve_os_arena` pre-adjusted out the initial
-            // commit charge of zeroed memory, so avoid subtracting
-            // `secure_guard_size` here.
+            // decommit the trailing guard page of the metadata prefix. An arena
+            // charged on first use has not been charged for it.
             let guard_addr = unsafe {
                 arena
                     .cast::<u8>()
                     .add(size_of_slices(info_slices) - secure_guard_size)
             };
-            if os::has_overcommit::<P>() && memid.initially_zero() {
+            if os::charged_on_first_use::<P>(memid) {
                 unsafe { os::decommit_unaccounted::<P>(guard_addr, secure_guard_size) };
             } else if unsafe { os::decommit_effective::<P>(guard_addr, secure_guard_size) } {
                 decommitted_guard = secure_guard_size;

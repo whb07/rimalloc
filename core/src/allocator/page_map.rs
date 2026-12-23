@@ -1,6 +1,6 @@
 //! Page map management.
 
-use core::ops::ControlFlow;
+use core::ops::{ControlFlow, RangeInclusive};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
@@ -78,7 +78,8 @@ impl PageMapLocation {
     fn from_ptr<P: Pal, T>(ptr: *const T) -> Option<Self> {
         let addr = ptr.addr();
         if P::Memory::ADDRESS_BASE {
-            Self::from_based_addr(addr, os::address_base::<P>(), os::address_span::<P>())
+            let (base, span) = os::address_range::<P>();
+            Self::from_based_addr(addr, base, span)
         } else {
             Self::from_offset(addr)
         }
@@ -348,14 +349,15 @@ fn commit_status(idx: PageMapIndex) -> PageMapCommitStatus {
 unsafe fn ensure_committed<P: Pal>(idx: PageMapIndex) -> bool {
     let commit = commit_status(idx);
     if !commit.is_committed() {
-        let _guard = PAGE_MAP_META.lock::<P>();
+        let meta = PAGE_MAP_META.lock::<P>();
         let commit = commit_status(idx);
         if !commit.is_committed() {
             let base = PAGE_MAP.load(Ordering::Acquire);
             // SAFETY: the map is live and the chunk, below its count, is not
             // committed; the lock keeps other committers out.
-            let Some(mask) = (unsafe { commit_chunk::<P>(base, commit) }) else {
-                drop(_guard);
+            let reads_zero = meta.memid.initially_zero();
+            let Some(mask) = (unsafe { commit_chunk::<P>(base, commit, reads_zero) }) else {
+                drop(meta);
                 report_commit_failure::<P>();
                 return false;
             };
@@ -372,7 +374,13 @@ unsafe fn ensure_committed<P: Pal>(idx: PageMapIndex) -> bool {
 /// # Safety
 /// `base` must be the reserved top level, the chunk must be uncommitted and
 /// lie in it, and nothing may read the chunk before its bits are published.
-unsafe fn commit_chunk<P: Pal>(base: *mut TopSlot, chunk: PageMapCommitStatus) -> Option<usize> {
+/// `reads_zero` must be what the platform said of the reserved range
+/// ([`pal::OsAlloc::is_zero`]).
+unsafe fn commit_chunk<P: Pal>(
+    base: *mut TopSlot,
+    chunk: PageMapCommitStatus,
+    reads_zero: bool,
+) -> Option<usize> {
     // Both are powers of two. An OS page larger than a chunk is committed once:
     // `Memory::commit` need not preserve what a page already holds.
     let chunks = (os::page_size::<P>() / PAGE_MAP_COMMIT_CHUNK_BYTES).max(1);
@@ -385,7 +393,7 @@ unsafe fn commit_chunk<P: Pal>(base: *mut TopSlot, chunk: PageMapCommitStatus) -
     unsafe {
         let start = base.cast::<u8>().add(first.byte_offset());
         let zeroed = os::commit::<P>(start, size).ok()?;
-        if !zeroed.0 {
+        if !(reads_zero || zeroed.0) {
             pal::memset_fast::<P>(start, 0, size);
         }
     }
@@ -404,19 +412,22 @@ fn address_bits<P: Pal>() -> usize {
     vbits.max(PAGE_MAP_SUB_SHIFT + ARENA_SLICE_SHIFT)
 }
 
+/// The number of top-level entries for `vbits` address bits.
+const fn top_level_count(vbits: usize) -> usize {
+    1usize << (vbits - PAGE_MAP_SUB_SHIFT - ARENA_SLICE_SHIFT)
+}
+
 /// The size of the page map's top level for `vbits` address bits.
 fn top_level_size<P: Pal>(vbits: usize) -> usize {
-    let count = 1usize << (vbits - PAGE_MAP_SUB_SHIFT - ARENA_SLICE_SHIFT);
-    align_up(count * core::mem::size_of::<Submap>(), os::page_size::<P>())
+    align_up(
+        top_level_count(vbits) * core::mem::size_of::<Submap>(),
+        os::page_size::<P>(),
+    )
 }
 
 /// An upper bound on the memory the page map requests from the platform to
 /// cover a range of `len` bytes: the map itself while it does not exist, and
 /// a submap for each top-level entry the range can touch.
-///
-/// # Safety
-///
-/// The platform's memory configuration must be initialized.
 pub fn reserve_bound<P: Pal>(len: usize) -> usize {
     let os_page_size = os::page_size::<P>();
     // Each request is rounded as the platform layer rounds it, and may start
@@ -449,7 +460,7 @@ pub unsafe fn init<P: Pal>() -> bool {
     }
 
     let vbits = address_bits::<P>();
-    let count = 1usize << (vbits - PAGE_MAP_SUB_SHIFT - ARENA_SLICE_SHIFT);
+    let count = top_level_count(vbits);
     alloc_debug_assert!(count <= PAGE_MAP_MAX_COUNT);
 
     let page_map_size = top_level_size::<P>(vbits);
@@ -510,7 +521,7 @@ pub unsafe fn init<P: Pal>() -> bool {
             committed: false,
         };
         // SAFETY: the reserved map is not published yet.
-        let Some(mask) = (unsafe { commit_chunk::<P>(base, first) }) else {
+        let Some(mask) = (unsafe { commit_chunk::<P>(base, first, memid.initially_zero()) }) else {
             subproc_stats().committed.decrease(submap_size);
             unsafe {
                 os::free_with_commit::<P>(base.cast::<u8>(), reserve_size, false, memid, None);
@@ -535,24 +546,25 @@ pub unsafe fn init<P: Pal>() -> bool {
     true
 }
 
-/// Whether `start..start + len` fits within the page map's addressable slots
-/// (without allocating or initializing the page map).
-pub(crate) fn can_cover_range<P: Pal>(start: *const u8, len: usize) -> bool {
-    if len == 0 {
-        return true;
-    }
-    let (Some(first), Some(last)) = (
-        PageMapLocation::from_ptr::<P, _>(start),
-        PageMapLocation::from_ptr::<P, _>(start.wrapping_byte_add(len - 1)),
-    ) else {
-        return false;
-    };
+/// The top-level entries that cover the nonempty `start..start + len`, or
+/// `None` if the page map, created yet or not, does not reach all of it.
+fn covering_entries<P: Pal>(start: *const u8, len: usize) -> Option<RangeInclusive<usize>> {
+    let first = PageMapLocation::from_ptr::<P, _>(start)?.index().get();
+    let last = PageMapLocation::from_ptr::<P, _>(start.wrapping_byte_add(len - 1))?
+        .index()
+        .get();
     let count = if PAGE_MAP_COMMIT.load(Ordering::Acquire) != 0 {
         PAGE_MAP_COUNT.load(Ordering::Acquire)
     } else {
-        1usize << (address_bits::<P>() - PAGE_MAP_SUB_SHIFT - ARENA_SLICE_SHIFT)
+        top_level_count(address_bits::<P>())
     };
-    first.index().get() <= last.index().get() && last.index().get() < count
+    (first <= last && last < count).then_some(first..=last)
+}
+
+/// Whether `start..start + len` fits within the page map's addressable slots
+/// (without allocating or initializing the page map).
+pub(crate) fn can_cover_range<P: Pal>(start: *const u8, len: usize) -> bool {
+    len == 0 || covering_entries::<P>(start, len).is_some()
 }
 
 /// Publishes every submap covering `start..start + len`, so that registering a
@@ -568,22 +580,17 @@ pub unsafe fn ensure_range<P: Pal>(start: *const u8, len: usize) -> bool {
     if len == 0 {
         return true;
     }
-    if !can_cover_range::<P>(start, len) {
+    let Some(entries) = covering_entries::<P>(start, len) else {
         return false;
-    }
+    };
     if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { init::<P>() } {
         return false;
     }
-    let (Some(first), Some(last)) = (
-        PageMapLocation::from_ptr::<P, _>(start),
-        PageMapLocation::from_ptr::<P, _>(start.wrapping_byte_add(len - 1)),
-    ) else {
+    // The map is sized by an option, which may have changed since `entries`.
+    if *entries.end() >= PAGE_MAP_COUNT.load(Ordering::Acquire) {
         return false;
-    };
-    for idx in first.index().get()..=last.index().get() {
-        if idx >= PAGE_MAP_COUNT.load(Ordering::Acquire) {
-            return false;
-        }
+    }
+    for idx in entries {
         let Some(idx) = PageMapIndex::new(idx) else {
             return false;
         };

@@ -245,12 +245,31 @@ fn valid_mem_config<P: Pal>() -> MemConfig {
         P::Services::write_stderr(b"\n");
         P::Services::abort();
     }
-    cfg
+    if P::Memory::OS_ALLOC_AVAILABLE {
+        cfg
+    } else {
+        // Memory carved from a donated region has no large pages to align to, and
+        // `page_map::reserve_bound` counts on requests staying as they are.
+        cfg.with_large_page_size(0)
+    }
 }
 
 #[inline]
 pub fn has_overcommit<P: Pal>() -> bool {
     mem_config::<P>().has_overcommit()
+}
+
+/// Whether slices of an arena backed by `memid` are charged to
+/// `stats.committed` when first used, not when the arena is reserved: the
+/// platform overcommits, so committed memory costs nothing until it is touched.
+/// Only an arena that starts zeroed keeps the dirty bits that tell a first use
+/// from a reuse, and pinned memory is resident from the start.
+#[inline]
+pub(crate) fn charged_on_first_use<P: Pal>(memid: MemId) -> bool {
+    has_overcommit::<P>()
+        && memid.initially_committed()
+        && memid.initially_zero()
+        && !memid.is_pinned()
 }
 
 #[inline]
@@ -263,14 +282,11 @@ pub(crate) fn arena_min_size<P: Pal>() -> usize {
     mem_config::<P>().min_arena_size()
 }
 
+/// The lowest address the page map covers, and how many bytes from there.
 #[inline]
-pub(crate) fn address_base<P: Pal>() -> usize {
-    mem_config::<P>().address_base()
-}
-
-#[inline]
-pub(crate) fn address_span<P: Pal>() -> usize {
-    mem_config::<P>().address_span()
+pub(crate) fn address_range<P: Pal>() -> (usize, usize) {
+    let config = mem_config::<P>();
+    (config.address_base(), config.address_span())
 }
 
 #[inline]
@@ -842,10 +858,7 @@ unsafe fn alloc_raw<P: Pal>(
         }
 
         let large_page_size = cfg.large_page_size();
-        // Memory carved from a donated region has no large pages to align to, and
-        // `page_map::reserve_bound` counts on requests staying as they are.
-        if P::Memory::OS_ALLOC_AVAILABLE
-            && large_page_size > 0
+        if large_page_size > 0
             && size >= 8 * large_page_size
             && try_alignment.is_power_of_two()
             && try_alignment < large_page_size
@@ -853,48 +866,44 @@ unsafe fn alloc_raw<P: Pal>(
             try_alignment = large_page_size;
         }
 
-        let size_nz = NonZeroUsize::new(size)?;
-        let try_alignment_nz = NonZeroUsize::new(try_alignment)?;
-        let hint = if P::Memory::SUPPORTS_ALIGNED_HINT && try_alignment > 1 {
-            aligned_hint::<P>(try_alignment, size)
-        } else {
-            None
-        };
-
-        let large_page_eligible = commit
-            && allow_large
-            && large_page_size != 0
-            && size.is_multiple_of(large_page_size)
-            && try_alignment.is_multiple_of(large_page_size);
-        let req = OsAllocRequest {
-            size: size_nz,
-            try_alignment: try_alignment_nz,
-            commit: if commit {
-                CommitMode::Commit
-            } else {
-                CommitMode::ReserveOnly
-            },
-            hint,
-            overcommit: cfg.has_overcommit(),
-            large_pages: LargePageRequest {
-                explicit_hugetlb: large_page_eligible
-                    && options::effective_allow_large_os_pages::<P>(),
-                transparent_huge_pages: large_page_eligible
-                    && options::thp_policy::<P>().is_enabled(),
-            },
-            os_tag: options::os_tag::<P>(),
-            numa_node: numa_node.node().filter(|_| options::arena_numa_bind::<P>()),
-        };
         let result = if !P::Memory::OS_ALLOC_AVAILABLE {
             crate::allocator::region::carve_alloc::<P>(size, try_alignment)
-                .map(|(ptr, is_zero)| crate::pal::OsAlloc {
+                .map(|(ptr, is_zero)| pal::OsAlloc {
                     ptr,
                     is_large: false,
                     is_zero,
                 })
-                .ok_or(crate::pal::OsError::ENOMEM)
+                .ok_or(pal::OsError::ENOMEM)
         } else {
-            P::Memory::alloc(req)
+            let hint = if P::Memory::SUPPORTS_ALIGNED_HINT && try_alignment > 1 {
+                aligned_hint::<P>(try_alignment, size)
+            } else {
+                None
+            };
+            let large_page_eligible = commit
+                && allow_large
+                && large_page_size != 0
+                && size.is_multiple_of(large_page_size)
+                && try_alignment.is_multiple_of(large_page_size);
+            P::Memory::alloc(OsAllocRequest {
+                size: NonZeroUsize::new(size)?,
+                try_alignment: NonZeroUsize::new(try_alignment)?,
+                commit: if commit {
+                    CommitMode::Commit
+                } else {
+                    CommitMode::ReserveOnly
+                },
+                hint,
+                overcommit: cfg.has_overcommit(),
+                large_pages: LargePageRequest {
+                    explicit_hugetlb: large_page_eligible
+                        && options::effective_allow_large_os_pages::<P>(),
+                    transparent_huge_pages: large_page_eligible
+                        && options::thp_policy::<P>().is_enabled(),
+                },
+                os_tag: options::os_tag::<P>(),
+                numa_node: numa_node.node().filter(|_| options::arena_numa_bind::<P>()),
+            })
         };
         if let Err(err) = result {
             warning_message::<P>(format_args!(
@@ -1227,14 +1236,8 @@ pub unsafe fn alloc_aligned_at_offset<P: Pal>(
         // Returning the unused prefix is an optimization: a platform that
         // cannot decommit, or refuses to here, keeps it committed and the
         // allocation stands.
-        if cfg.can_decommit()
-            // SAFETY: OS memory callers preserve memid, page-size, and alignment contracts.
-            && let Err(err) = unsafe { P::Memory::decommit(dstart, dsize) }
-        {
-            warning_message::<P>(format_args!(
-                "unable to decommit OS memory (error: {err}, address: {dstart:p}, size: 0x{dsize:x} bytes)\n",
-            ));
-        }
+        // SAFETY: the prefix is part of this unpublished allocation.
+        unsafe { decommit_unaccounted::<P>(dstart.as_ptr(), dsize) };
         // Deduct the leading `extra` prefix from `stats.committed` either way,
         // so `OsFreeBackingRange` (`UsableSubrange`), which charges only
         // `p..p + size`, balances to exact zero when that is later freed.

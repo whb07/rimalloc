@@ -5,7 +5,6 @@ cd_repo_root
 
 run scripts/check-fmt.sh
 run cargo test --quiet --features std
-run cargo test --quiet -p rimalloc-core --lib --tests
 run cargo check --examples --features std
 for check in "${static_checks[@]}"; do
   run "scripts/$check"

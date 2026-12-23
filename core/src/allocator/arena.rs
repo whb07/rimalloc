@@ -390,8 +390,8 @@ impl ArenaRef {
         // Where the OS overcommits, an eagerly committed arena's memory is not counted as committed
         // when it is reserved: a committed slice is counted the first time it is handed out, here.
         // (A slice that is not committed is counted when it is committed, below.) This has to be
-        // read before the dirty bits are set. An arena that did not start out zeroed keeps no dirty
-        // bits, so every use of its committed slices counts as the first.
+        // read before the dirty bits are set. Other arenas were counted in full when reserved; see
+        // `os::charged_on_first_use`.
         let slices_committed = self.slices_committed();
         let slices_dirty = self.slices_dirty();
         let arena_memid = self.memid();
@@ -405,13 +405,7 @@ impl ArenaRef {
             0
         };
         let mut first_use_of_committed = 0usize;
-        // Without dirty bits a first use cannot be told from a reuse, so an arena
-        // that did not start zeroed was charged in full when it was reserved.
-        if already_committed > 0
-            && initially_zero
-            && os::has_overcommit::<P>()
-            && !arena_memid.is_pinned()
-        {
+        if already_committed > 0 && os::charged_on_first_use::<P>(arena_memid) {
             if already_committed == slice_count {
                 first_use_of_committed = slice_count - already_dirty;
             } else {

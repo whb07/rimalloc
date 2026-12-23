@@ -100,6 +100,30 @@ pub(crate) unsafe fn mem_noaccess<T>(p: *const T, size: usize) {
     }
 }
 
+/// Under tracking with padding, a block's bytes past the requested size stay
+/// inaccessible. Opens `req_size..end` of `block` for the allocator's own
+/// writes; [`poison_slack`] closes it again.
+///
+/// # Safety
+///
+/// `block..block + end` must be memory of an exclusively owned block.
+#[inline(always)]
+pub(crate) unsafe fn unpoison_slack(block: *mut u8, req_size: usize, end: usize) {
+    if TRACK_ENABLED && PADDING_ENABLED && end > req_size {
+        unsafe { mem_undefined(block.add(req_size), end - req_size) };
+    }
+}
+
+/// # Safety
+///
+/// As for [`unpoison_slack`].
+#[inline(always)]
+pub(crate) unsafe fn poison_slack(block: *mut u8, req_size: usize, end: usize) {
+    if TRACK_ENABLED && PADDING_ENABLED && end > req_size {
+        unsafe { mem_noaccess(block.add(req_size), end - req_size) };
+    }
+}
+
 /// # Safety
 ///
 /// `p` may be null. A non-null pointer must refer to a live allocation whose

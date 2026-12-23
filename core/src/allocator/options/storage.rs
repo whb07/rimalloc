@@ -207,23 +207,12 @@ impl OptionSpec {
     }
 
     #[inline(always)]
-    pub(super) const fn default_for<P: Pal>(self) -> i64 {
+    pub(super) fn default_for<P: Pal>(self) -> i64 {
+        let bytes = |size: usize| i64::try_from(size).unwrap_or(i64::MAX);
         match self.option {
-            OptionId::ArenaReserve => {
-                let v = P::Memory::ARENA_RESERVE_BYTES_BY_DEFAULT;
-                if v > i64::MAX as usize {
-                    i64::MAX
-                } else {
-                    v as i64
-                }
-            }
+            OptionId::ArenaReserve => bytes(P::Memory::ARENA_RESERVE_BYTES_BY_DEFAULT),
             OptionId::ArenaMaxObjectSize => {
-                let v = P::Memory::ARENA_MAX_OBJECT_SIZE_BYTES_BY_DEFAULT;
-                if v > i64::MAX as usize {
-                    i64::MAX
-                } else {
-                    v as i64
-                }
+                bytes(P::Memory::ARENA_MAX_OBJECT_SIZE_BYTES_BY_DEFAULT)
             }
             OptionId::PageMapCommit => P::Memory::PAGEMAP_COMMIT_BY_DEFAULT as i64,
             OptionId::AllowThp => P::Memory::ALLOW_THP_BY_DEFAULT as i64,

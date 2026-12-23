@@ -130,12 +130,11 @@ def violation (c : Cfg) (s : State) : Option String := Id.run do
       for i in [st : st + n] do
         if !s.dirty i then return some s!"released slice {i} is not dirty"
     | _ => pure ()
-  -- The accounting, where the code means it to balance.
-  if c.overcommit && !c.pinned then
-    if c.initZero then
-      let want := cnt c.slices fun i => s.acc i && s.dirty i
-      if s.stat != want then
-        return some s!"stats.committed is {s.stat}, but {want} committed slices are in use"
+  -- The accounting.
+  if c.firstUse then
+    let want := cnt c.slices fun i => s.acc i && s.dirty i
+    if s.stat != want then
+      return some s!"stats.committed is {s.stat}, but {want} committed slices are in use"
   else
     let want := cnt c.slices fun i => s.acc i
     if s.stat != want then
@@ -144,19 +143,11 @@ def violation (c : Cfg) (s : State) : Option String := Id.run do
 
 abbrev StepFn := Cfg → State → Act → Option State
 
-/-- Whether the code means `stats.committed` to balance in this
-configuration. An overcommitting arena that was not zeroed charges its
-committed slices again on every claim (as mimalloc does), so there it drifts. -/
-def balanced (c : Cfg) : Bool := !(c.overcommit && !c.pinned && !c.initZero)
-
-/-- The commit model as a system to explore. Where the accounting drifts, no
-guard and no checked invariant reads `stat`, so it is set to 0 to keep the
-instance finite. -/
+/-- The commit model as a system to explore. -/
 def sys (c : Cfg) (stepFn : StepFn) (init : State) : Sys State Act Snap where
   init := init
   acts := actions c
-  next s a := (stepFn c s a).map fun s' =>
-    (if balanced c then s' else { s' with stat := 0 }, false)
+  next s a := (stepFn c s a).map fun s' => (s', false)
   key := (snap c ·)
   unkey := unsnap c
   bad := violation c

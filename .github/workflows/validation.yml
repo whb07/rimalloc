@@ -189,10 +189,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
-      - name: Composed PAL integration tests (debug and release)
-        run: |
-          cargo test -p rimalloc-core --tests
-          cargo test -p rimalloc-core --release --tests
+      # The debug run is in the Linux job's `check-features.sh`.
+      - name: Composed PAL integration tests (release)
+        run: cargo test -p rimalloc-core --release --tests
       - name: rimalloc-core rustdoc and intra-doc links
         env:
           RUSTDOCFLAGS: -D warnings

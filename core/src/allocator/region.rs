@@ -52,7 +52,7 @@ impl CarveState {
             return None;
         }
         let cursor = self.cursor.load(Ordering::Relaxed);
-        let page = os::page_size::<P>().max(1);
+        let page = os::page_size::<P>();
         let start = cursor.addr().checked_next_multiple_of(align.max(page))?;
         let end = start.checked_add(size)?;
         if end > self.end.load(Ordering::Relaxed) {
@@ -127,19 +127,12 @@ pub(crate) unsafe fn add_region<P: Pal>(start: NonNull<u8>, len: usize, is_zero:
     // SAFETY: idempotent process initialization.
     unsafe { init::process_init::<P>() };
 
-    let base = os::address_base::<P>();
-    if P::Memory::ADDRESS_BASE && !base.is_multiple_of(ARENA_SLICE_SIZE) {
-        return false;
-    }
-    let span = os::address_span::<P>();
+    let (base, span) = os::address_range::<P>();
     let Some((begin, end)) = region_bounds(start.addr().get(), len, base, span) else {
         return false;
     };
 
     let min_arena = os::arena_min_size::<P>();
-    if min_arena < 2 * ARENA_SLICE_SIZE {
-        return false;
-    }
     let fixed_region = !P::Memory::OS_ALLOC_AVAILABLE;
     let _guard = REGION_LOCK.lock::<P>();
     let arena_end = end & !(ARENA_SLICE_ALIGN - 1);

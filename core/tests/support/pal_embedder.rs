@@ -233,6 +233,67 @@ unsafe impl Memory for PosixMemory {
     }
 }
 
+/// Writes the [`Memory`] functions a test platform does not alter, each
+/// forwarding to the platform `$inner`:
+/// `forward_memory!(PosixMemory: free, commit, decommit, reset, protect);`
+#[allow(unused_macros)]
+macro_rules! forward_memory {
+    ($inner:ty: $($function:ident),+) => {
+        $($crate::embedder::forward_memory!(@$function $inner);)+
+    };
+    (@alloc $inner:ty) => {
+        unsafe fn alloc(
+            req: rimalloc_core::OsAllocRequest,
+        ) -> Result<rimalloc_core::OsAlloc, rimalloc_core::OsError> {
+            // SAFETY: forwarded, as is every function below.
+            unsafe { <$inner as rimalloc_core::Memory>::alloc(req) }
+        }
+    };
+    (@free $inner:ty) => {
+        unsafe fn free(
+            addr: core::ptr::NonNull<u8>,
+            size: usize,
+        ) -> Result<(), rimalloc_core::OsError> {
+            unsafe { <$inner as rimalloc_core::Memory>::free(addr, size) }
+        }
+    };
+    (@commit $inner:ty) => {
+        unsafe fn commit(
+            start: core::ptr::NonNull<u8>,
+            size: usize,
+        ) -> Result<rimalloc_core::CommitOutcome, rimalloc_core::OsError> {
+            unsafe { <$inner as rimalloc_core::Memory>::commit(start, size) }
+        }
+    };
+    (@decommit $inner:ty) => {
+        unsafe fn decommit(
+            start: core::ptr::NonNull<u8>,
+            size: usize,
+        ) -> Result<rimalloc_core::DecommitOutcome, rimalloc_core::OsError> {
+            unsafe { <$inner as rimalloc_core::Memory>::decommit(start, size) }
+        }
+    };
+    (@reset $inner:ty) => {
+        unsafe fn reset(
+            start: core::ptr::NonNull<u8>,
+            size: usize,
+        ) -> Result<(), rimalloc_core::OsError> {
+            unsafe { <$inner as rimalloc_core::Memory>::reset(start, size) }
+        }
+    };
+    (@protect $inner:ty) => {
+        unsafe fn protect(
+            start: core::ptr::NonNull<u8>,
+            size: usize,
+            access: rimalloc_core::PageAccess,
+        ) -> Result<(), rimalloc_core::OsError> {
+            unsafe { <$inner as rimalloc_core::Memory>::protect(start, size, access) }
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use forward_memory;
+
 /// POSIX `write(2)` + `abort()` services (clockless, no env).
 pub struct PosixServices;
 

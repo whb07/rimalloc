@@ -3,11 +3,20 @@
 
 from __future__ import annotations
 
+import importlib.util
 import pathlib
 import re
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+_spec = importlib.util.spec_from_file_location(
+    "layer_boundaries", ROOT / "scripts" / "check-layer-boundaries.py"
+)
+assert _spec is not None and _spec.loader is not None
+_layers = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_layers)
+is_test_file = _layers.is_test_file
 
 DIRECT_MEMID_RE = re.compile(r"\bmemid\s*\.\s*(mem|arena|os|tag|id)\b")
 BLOCK_NEXT_RE = re.compile(r"\(\s*\*\s*(?:block|free|next)\s*\)\.next\b")
@@ -44,16 +53,6 @@ CHAR_LITERAL_RE = re.compile(r"'(?:\\.|[^'\\\r\n])'")
 
 def source_files() -> list[pathlib.Path]:
     return sorted([*(ROOT / "src").rglob("*.rs"), *(ROOT / "core/src").rglob("*.rs")])
-
-
-def is_test_source(path: pathlib.Path) -> bool:
-    return (
-        path.name == "tests.rs"
-        or path.name.endswith("_tests.rs")
-        or path.name == "concurrency_models.rs"
-        or path.name == "test_pal.rs"
-        or "host_tests" in path.parts
-    )
 
 
 def line_number(text: str, offset: int) -> int:
@@ -274,7 +273,7 @@ def main() -> int:
     violations: list[str] = []
 
     for path in source_files():
-        if is_test_source(path):
+        if is_test_file(path.relative_to(ROOT).as_posix()):
             continue
         rel = path.relative_to(ROOT).as_posix()
         text = mask_top_level_test_items(path.read_text())

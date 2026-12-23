@@ -18,7 +18,7 @@ use crate::allocator::options;
 use crate::allocator::region;
 use crate::allocator::stats;
 use crate::allocator::thread_heap;
-use crate::pal::Pal;
+use crate::pal::{self, Pal};
 
 /// Error returned when an allocation or reservation fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -238,7 +238,7 @@ unsafe fn alloc_copy_dealloc<P: Pal>(
     let new_slice = allocate_in::<P>(heap_ptr, new_layout, zero)?;
     // SAFETY: old and new allocations do not overlap and are valid for `copy_len` bytes.
     unsafe {
-        ptr::copy_nonoverlapping(ptr.as_ptr(), new_slice.as_ptr().cast::<u8>(), copy_len);
+        pal::memcpy_fast::<P>(new_slice.as_ptr().cast(), ptr.as_ptr(), copy_len);
         dealloc_raw::<P>(ptr.as_ptr(), old_layout);
     }
     Ok(new_slice)

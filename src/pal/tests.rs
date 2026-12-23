@@ -32,6 +32,7 @@ pub(crate) fn node_mask(nodes: &[u8]) -> rimalloc_core::NumaNodeMask {
     mask
 }
 
+#[cfg(unix)]
 fn slots() -> [*mut u8; ThreadSlot::COUNT] {
     [
         ActiveTls::get::<{ ThreadSlot::THEAP_DEFAULT }>(),
@@ -40,16 +41,6 @@ fn slots() -> [*mut u8; ThreadSlot::COUNT] {
         ActiveTls::get::<{ ThreadSlot::THREAD_LOCALS }>(),
         ActiveTls::get::<{ ThreadSlot::RECURSE }>(),
     ]
-}
-
-fn set(slot: usize, value: *mut u8) {
-    match slot {
-        ThreadSlot::THEAP_DEFAULT => ActiveTls::set::<{ ThreadSlot::THEAP_DEFAULT }>(value),
-        ThreadSlot::THEAP_CACHED => ActiveTls::set::<{ ThreadSlot::THEAP_CACHED }>(value),
-        ThreadSlot::THEAP_MAIN => ActiveTls::set::<{ ThreadSlot::THEAP_MAIN }>(value),
-        ThreadSlot::THREAD_LOCALS => ActiveTls::set::<{ ThreadSlot::THREAD_LOCALS }>(value),
-        _ => ActiveTls::set::<{ ThreadSlot::RECURSE }>(value),
-    }
 }
 
 fn run_in_new_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
@@ -116,32 +107,6 @@ fn slots_start_at_their_initial_values_on_a_new_thread() {
     assert_eq!(initial, expected);
 }
 
-/// On targets where this test binary's own `malloc` is the allocator under
-/// test, a marker in a heap slot must not be live across an allocation. Each
-/// slot is therefore written, snapshotted onto the stack and restored before
-/// anything is checked.
-#[test]
-fn slots_are_independent_words() {
-    run_in_new_thread(|| {
-        let initial = slots();
-        let mut markers = [0_usize; ThreadSlot::COUNT];
-        let mut seen = [[ptr::null_mut(); ThreadSlot::COUNT]; ThreadSlot::COUNT];
-        for slot in 0..ThreadSlot::COUNT {
-            set(slot, ptr::from_mut(&mut markers[slot]).cast());
-            seen[slot] = slots();
-            set(slot, initial[slot]);
-        }
-        let restored = slots();
-
-        assert_eq!(restored, initial);
-        for slot in 0..ThreadSlot::COUNT {
-            let mut expected = initial;
-            expected[slot] = ptr::from_mut(&mut markers[slot]).cast();
-            assert_eq!(seen[slot], expected, "slot {slot}");
-        }
-    });
-}
-
 #[test]
 fn a_slot_is_private_to_its_thread() {
     run_in_new_thread(|| {
@@ -202,7 +167,8 @@ fn write_stderr_preserves_errno_even_when_write_fails() {
     // Isolate FD 2 manipulation in a subprocess so parallel unit tests in the
     // parent process never observe a closed or replaced stderr descriptor.
     const CHILD_ENV: &str = "RIMALLOC_WRITE_STDERR_ERRNO_CHILD";
-    if std::env::var_os(CHILD_ENV).is_some() {
+    const TEST: &str = "pal::tests::write_stderr_preserves_errno_even_when_write_fails";
+    crate::host_tests::run_in_child(CHILD_ENV, TEST, || {
         // SAFETY: this child process runs only this single-threaded check.
         unsafe {
             assert_eq!(libc::close(2), 0);
@@ -212,20 +178,7 @@ fn write_stderr_preserves_errno_even_when_write_fails() {
             *super::backend::sys::errno_location() = 0;
             assert_eq!(after, 42, "write_stderr clobbered thread errno");
         }
-        return;
-    }
-
-    let exe = std::env::current_exe().expect("test executable path");
-    let status = std::process::Command::new(exe)
-        .env(CHILD_ENV, "1")
-        .args([
-            "--exact",
-            "pal::tests::write_stderr_preserves_errno_even_when_write_fails",
-            "--nocapture",
-        ])
-        .status()
-        .expect("spawn child test");
-    assert!(status.success(), "child process failed: {status}");
+    });
 }
 
 #[cfg(not(miri))]

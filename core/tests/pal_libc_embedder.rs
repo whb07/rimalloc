@@ -17,10 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use rimalloc_core::{
-    Allocator, CAllocError, CommitOutcome, Config, DecommitOutcome, Heap, MemConfig, Memory,
-    OsAlloc, OsAllocRequest, OsError, PageAccess, Services,
-};
+use rimalloc_core::{Allocator, CAllocError, Config, Heap, MemConfig, Memory, OsError, Services};
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
@@ -72,11 +69,6 @@ unsafe impl Memory for CountingLibcMemory {
         embedder::PosixMemory::mem_config()
     }
 
-    unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
-        // SAFETY: forwarded to `PosixMemory`.
-        unsafe { embedder::PosixMemory::alloc(req) }
-    }
-
     unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
         OS_FREE_CALLS.fetch_add(1, Ordering::Relaxed);
         OS_FREE_BYTES.fetch_add(size, Ordering::Relaxed);
@@ -84,25 +76,7 @@ unsafe impl Memory for CountingLibcMemory {
         unsafe { embedder::PosixMemory::free(addr, size) }
     }
 
-    unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
-        // SAFETY: forwarded to `PosixMemory`.
-        unsafe { embedder::PosixMemory::commit(start, size) }
-    }
-
-    unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
-        // SAFETY: forwarded to `PosixMemory`.
-        unsafe { embedder::PosixMemory::decommit(start, size) }
-    }
-
-    unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsError> {
-        // SAFETY: forwarded to `PosixMemory`.
-        unsafe { embedder::PosixMemory::reset(start, size) }
-    }
-
-    unsafe fn protect(start: NonNull<u8>, size: usize, access: PageAccess) -> Result<(), OsError> {
-        // SAFETY: forwarded to `PosixMemory`.
-        unsafe { embedder::PosixMemory::protect(start, size, access) }
-    }
+    embedder::forward_memory!(embedder::PosixMemory: alloc, commit, decommit, reset, protect);
 }
 
 type LibcPal = embedder::PosixPal<CountingLibcMemory, LibcServices>;
@@ -142,7 +116,7 @@ fn c_shaped_api_alignment_zero_size_shrink_realloc_and_errors() {
         );
         let preserved = size.min(size % 16);
         let bytes = unsafe { core::slice::from_raw_parts(shrunk.as_ptr(), preserved) };
-        assert!(bytes.iter().all(|&b| b == 0xAB));
+        assert!(embedder::bytes_all_eq(bytes, 0xAB));
 
         let r0 = unsafe { ALLOC.realloc_raw(Some(shrunk), 0) }.expect("realloc_raw(p, 0)");
         assert_eq!(r0.addr().get() % 16, 0);
@@ -151,7 +125,7 @@ fn c_shaped_api_alignment_zero_size_shrink_realloc_and_errors() {
         let z = ALLOC.zalloc_raw(size).expect("zalloc_raw");
         assert_eq!(z.addr().get() % 16, 0, "zalloc_raw({size}) not 16B aligned");
         let zbytes = unsafe { core::slice::from_raw_parts(z.as_ptr(), size.max(16)) };
-        assert!(zbytes.iter().all(|&b| b == 0));
+        assert!(embedder::bytes_all_eq(zbytes, 0));
         unsafe { ALLOC.free_raw(Some(z)) };
     }
 
@@ -268,7 +242,7 @@ fn public_fork_hooks_quiesce_allocator_across_real_fork() {
             ALLOC.fork_child();
             // Child frees parent's block and allocates fresh blocks cleanly.
             let bytes = core::slice::from_raw_parts(parent_block.as_ptr(), 256);
-            if !bytes.iter().all(|&b| b == 0xCC) {
+            if !embedder::bytes_all_eq(bytes, 0xCC) {
                 libc::_exit(2);
             }
             ALLOC.free_raw(Some(parent_block));

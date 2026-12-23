@@ -140,7 +140,9 @@ fn darwin_decommit_marks_pages_reusable_and_reuse_clears_it() {
 #[test]
 fn thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key() {
     const CHILD_ENV: &str = "RIMALLOC_APPLE_LAZY_KEY_CHILD";
-    if std::env::var_os(CHILD_ENV).is_some() {
+    const TEST: &str =
+        "pal::tests::apple::thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key";
+    crate::host_tests::run_in_child(CHILD_ENV, TEST, || {
         assert!(
             !<P as Pal>::Tls::slot_exists::<{ ThreadSlot::THEAP_MAIN }>(),
             "THEAP_MAIN lazy key should start uncreated"
@@ -156,18 +158,5 @@ fn thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key() {
             !<P as Pal>::Tls::slot_exists::<{ ThreadSlot::THEAP_MAIN }>(),
             "worker thread exit must not allocate THEAP_MAIN lazy pthread key"
         );
-        return;
-    }
-
-    let exe = std::env::current_exe().expect("test executable path");
-    let status = std::process::Command::new(exe)
-        .env(CHILD_ENV, "1")
-        .args([
-            "--exact",
-            "pal::tests::apple::thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key",
-            "--nocapture",
-        ])
-        .status()
-        .expect("spawn child test");
-    assert!(status.success(), "child process failed: {status}");
+    });
 }

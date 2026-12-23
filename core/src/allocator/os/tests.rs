@@ -533,6 +533,7 @@ fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
 #[cfg(all(unix, not(miri)))]
 #[test]
 fn invalid_mem_config_aborts_at_first_use_naming_the_rule() {
+    use crate::allocator::init::tests::child_command;
     use crate::pal::contract::{
         CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, PageAccess,
     };
@@ -577,28 +578,15 @@ fn invalid_mem_config_aborts_at_first_use_naming_the_rule() {
             unsafe { Inner::protect(start, size, access) }
         }
     }
-    struct ZeroPagePal;
-    // SAFETY: the test platform with one part replaced; used alone in a child
-    // process, which it is expected to abort.
-    unsafe impl Pal for ZeroPagePal {
-        type Tls = <P as Pal>::Tls;
-        type Memory = ZeroPageMemory;
-        type Lock = <P as Pal>::Lock;
-        type Threads = <P as Pal>::Threads;
-        type Services = <P as Pal>::Services;
-    }
 
     const CHILD_ENV: &str = "RIMALLOC_TEST_INVALID_MEM_CONFIG_CHILD";
     if std::env::var_os(CHILD_ENV).is_some() {
-        crate::Allocator::<ZeroPagePal>::new().init();
+        crate::Allocator::<crate::test_pal::TestPalWith<ZeroPageMemory>>::new().init();
         return;
     }
-    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .env(CHILD_ENV, "1")
-        .args([
-            "--exact",
-            "allocator::os::tests::invalid_mem_config_aborts_at_first_use_naming_the_rule",
-        ])
+    const TEST: &str =
+        "allocator::os::tests::invalid_mem_config_aborts_at_first_use_naming_the_rule";
+    let output = child_command(CHILD_ENV, "1", TEST)
         .output()
         .expect("spawn child");
     assert_eq!(
@@ -622,11 +610,11 @@ fn invalid_mem_config_aborts_at_first_use_naming_the_rule() {
 #[cfg(all(unix, not(miri)))]
 #[test]
 fn platform_decommit_refusal_and_donated_memory_are_tolerated() {
+    use crate::allocator::init::tests::child_command;
     use crate::pal::contract::{
         CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, PageAccess,
     };
     use crate::pal::{Memory, OsError};
-    use core::marker::PhantomData;
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -688,16 +676,7 @@ fn platform_decommit_refusal_and_donated_memory_are_tolerated() {
             Err(OsError::ENOSYS)
         }
     }
-    struct RefusingPal<const OS_ALLOC: bool>(PhantomData<()>);
-    // SAFETY: the test platform with its memory part replaced; used alone in
-    // a child process.
-    unsafe impl<const OS_ALLOC: bool> Pal for RefusingPal<OS_ALLOC> {
-        type Tls = <P as Pal>::Tls;
-        type Memory = RefusingMemory<OS_ALLOC>;
-        type Lock = <P as Pal>::Lock;
-        type Threads = <P as Pal>::Threads;
-        type Services = <P as Pal>::Services;
-    }
+    type RefusingPal<const OS_ALLOC: bool> = crate::test_pal::TestPalWith<RefusingMemory<OS_ALLOC>>;
 
     const CHILD_ENV: &str = "RIMALLOC_TEST_REFUSING_MEMORY_CHILD";
     match std::env::var(CHILD_ENV).as_deref() {
@@ -750,15 +729,10 @@ fn platform_decommit_refusal_and_donated_memory_are_tolerated() {
         Ok(other) => panic!("unknown child mode {other}"),
         Err(_) => {
             for mode in ["decommit", "donated"] {
-                let output =
-                    std::process::Command::new(std::env::current_exe().expect("test binary"))
-                        .env(CHILD_ENV, mode)
-                        .args([
-                            "--exact",
-                            "allocator::os::tests::platform_decommit_refusal_and_donated_memory_are_tolerated",
-                        ])
-                        .output()
-                        .expect("spawn child");
+                const TEST: &str = "allocator::os::tests::platform_decommit_refusal_and_donated_memory_are_tolerated";
+                let output = child_command(CHILD_ENV, mode, TEST)
+                    .output()
+                    .expect("spawn child");
                 assert!(
                     output.status.success(),
                     "{mode}: {}\n{}",

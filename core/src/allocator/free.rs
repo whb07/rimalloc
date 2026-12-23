@@ -63,11 +63,20 @@ impl HeldPage<'_> {
         unsafe { EncodedBlockIter::<P>::new(self.ptr(), list) }.any(|block| block == elem)
     }
 
+    /// The heads of this page's own free lists: available, local and remote.
+    fn free_list_heads(self) -> [Option<BlockPtr>; 3] {
+        [
+            self.free().head(),
+            self.local_free().head(),
+            self.thread_free_head(),
+        ]
+    }
+
     /// Whether `block` is on one of this page's free lists.
     fn is_in_any_free_list<P: Pal>(self, block: BlockPtr) -> bool {
-        self.free_list_contains::<P>(self.free().head(), block)
-            || self.free_list_contains::<P>(self.local_free().head(), block)
-            || self.free_list_contains::<P>(self.thread_free_head(), block)
+        self.free_list_heads()
+            .into_iter()
+            .any(|list| self.free_list_contains::<P>(list, block))
     }
 
     /// Whether `block` is on one of this page's free lists, with a report if so.
@@ -132,13 +141,10 @@ impl HeldPage<'_> {
     fn is_probable_double_free(self, block: LiveBlock<'_>) -> bool {
         let block = block.block();
         self.has_encoded_free_link(block)
-            && [
-                self.free().head(),
-                self.local_free().head(),
-                self.thread_free_head(),
-            ]
-            .into_iter()
-            .any(|list| self.free_list_contains_or_is_corrupt(list, block))
+            && self
+                .free_list_heads()
+                .into_iter()
+                .any(|list| self.free_list_contains_or_is_corrupt(list, block))
     }
 
     /// Whether `block`, which its owner says it is freeing, is in fact already
@@ -814,15 +820,11 @@ pub unsafe fn try_free_atomic<P: Pal>(ptr: core::ptr::NonNull<u8>) -> bool {
                 return false;
             }
             // Capture sizes before the CAS: once published, the owner may free the page.
-            let stat_sizes = if STATS_ENABLED {
-                Some((page_ref.usable_block_size(), page_ref.block_size()))
-            } else {
-                None
-            };
+            let (usable, block_size) = (page_ref.usable_block_size(), page_ref.block_size());
             // SAFETY: `block` is a live block of `foreign_page`; single strong
             // CAS only publishes when `OWNED_BIT == 1` (never claims).
             let pushed = unsafe { foreign_page.try_push_remote_free_owned_once(block) };
-            if pushed && let Some((usable, block_size)) = stat_sizes {
+            if pushed {
                 record_free_stat_sizes::<P>(usable, block_size);
             }
             pushed

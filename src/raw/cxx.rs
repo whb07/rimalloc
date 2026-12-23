@@ -13,16 +13,12 @@ mod cxx_shim_bridge {
     pub unsafe extern "C" fn __rimalloc_cxx_malloc(size: usize) -> *mut c_void {
         #[cfg(all(rimalloc_export_libc_aliases, not(rimalloc_no_bootstrap)))]
         {
-            use rimalloc_core::__raw::init::{InterposedAlloc, interposed_alloc};
-            let state = interposed_alloc();
-            if state != InterposedAlloc::Allocator {
-                let p = unsafe { crate::raw::bootstrap::malloc(size) };
-                if !p.is_null() || state == InterposedAlloc::AfterDestroy {
-                    return p;
-                }
-            }
+            unsafe { crate::raw::libc_unix::unix_alloc::unix_malloc(size) }
         }
-        rimalloc_core::__raw::alloc::malloc::<P>(size)
+        #[cfg(not(all(rimalloc_export_libc_aliases, not(rimalloc_no_bootstrap))))]
+        {
+            rimalloc_core::__raw::alloc::malloc::<P>(size)
+        }
     }
 
     /// # Safety
@@ -35,17 +31,20 @@ mod cxx_shim_bridge {
     ) -> *mut c_void {
         #[cfg(all(rimalloc_export_libc_aliases, not(rimalloc_no_bootstrap)))]
         {
+            use crate::raw::libc_unix::unix_alloc::bootstrap_alloc_cold;
             use rimalloc_core::__raw::init::{InterposedAlloc, interposed_alloc};
             let state = interposed_alloc();
-            if state != InterposedAlloc::Allocator {
-                if alignment <= 16 && alignment.is_power_of_two() {
-                    let p = unsafe { crate::raw::bootstrap::malloc(size) };
-                    if !p.is_null() || state == InterposedAlloc::AfterDestroy {
-                        return p;
+            if state != InterposedAlloc::Allocator
+                && let Some(p) = bootstrap_alloc_cold(state, || {
+                    // Bootstrap blocks are aligned to 16 bytes.
+                    if alignment <= 16 && alignment.is_power_of_two() {
+                        unsafe { crate::raw::bootstrap::malloc(size) }
+                    } else {
+                        core::ptr::null_mut()
                     }
-                } else if state == InterposedAlloc::AfterDestroy {
-                    return core::ptr::null_mut();
-                }
+                })
+            {
+                return p;
             }
         }
         unsafe { rimalloc_core::__raw::alloc::aligned::alloc_aligned::<P>(size, alignment) }
@@ -109,8 +108,7 @@ mod cxx_delete_aliases {
     unsafe fn free_bootstrap_if_live(p: *mut c_void) -> bool {
         #[cfg(all(rimalloc_export_libc_aliases, not(rimalloc_no_bootstrap)))]
         if crate::raw::bootstrap::any_live()
-            && unsafe { rimalloc_core::__raw::page_map::lookup_registered::<P, _>(p) }.is_none()
-            && unsafe { crate::raw::bootstrap::free(p) }
+            && unsafe { crate::raw::bootstrap::free_if_bootstrap(p) }
         {
             return true;
         }

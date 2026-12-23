@@ -147,12 +147,9 @@ unsafe impl rimalloc_core::Memory for Os {
     fn mem_config() -> MemConfig {
         // Anchor this CGU's loader/CRT callback tables so multi-CGU `rlib` and
         // `staticlib` links always pull in the `.drectve` `/INCLUDE:` entries.
-        #[cfg(not(miri))]
-        {
-            core::hint::black_box(&raw const PROCESS_ATTACH);
-            core::hint::black_box(&raw const PROCESS_DETACH);
-            core::hint::black_box(&raw const CRT_INIT);
-        }
+        core::hint::black_box(&raw const PROCESS_ATTACH);
+        core::hint::black_box(&raw const PROCESS_DETACH);
+        core::hint::black_box(&raw const CRT_INIT);
         // SAFETY: `GetSystemInfo` fills in the `SYSTEM_INFO` structure.
         let info = unsafe {
             let mut info = MaybeUninit::<sys::SYSTEM_INFO>::zeroed();

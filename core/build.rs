@@ -157,7 +157,7 @@ fn main() {
     }
     // `rimalloc_atomic_calls`: an atomic read-modify-write is a call to a
     // helper, not an instruction (aarch64 below v8.1, without LSE).
-    if target_arch == "aarch64" && !target_features.split(',').any(|feature| feature == "lse") {
+    if target_arch == "aarch64" && !has_feature("lse") {
         println!("cargo:rustc-cfg=rimalloc_atomic_calls");
     }
     if zero_asm {

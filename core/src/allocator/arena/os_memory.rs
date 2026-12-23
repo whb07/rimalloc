@@ -238,17 +238,11 @@ impl Subproc {
         };
         let start = alloc.as_ptr();
         let memid = alloc.memid;
-        // Arenas that are pinned (huge pages) or did not start zeroed are not charged
-        // slice-by-slice on first use in `ArenaRef::try_alloc_at`, so restore the
-        // pre-adjustment for them, and when uncommitted.
-        let deferred_overcommit = if adjust
-            && (memid.is_pinned() || !memid.initially_committed() || !memid.initially_zero())
-        {
+        // Keep the pre-adjustment only for an arena charged on first use.
+        let deferred_overcommit = adjust && os::charged_on_first_use::<P>(memid);
+        if adjust && !deferred_overcommit {
             self.stats().committed.adjust_increase(size);
-            false
-        } else {
-            adjust
-        };
+        }
 
         // SAFETY: the fresh OS allocation and MemId describe the exact live backing;
         // the subprocess registry remains valid for registration.
@@ -322,13 +316,7 @@ impl Subproc {
         };
 
         let min_arena_size = os::arena_min_size::<P>();
-        let slice_granularity = if min_arena_size < ARENA_MIN_SIZE {
-            1
-        } else {
-            BCHUNK_BITS
-        };
-        let slice_count = align_down(size / ARENA_SLICE_SIZE, slice_granularity);
-        // SAFETY: memory is managed after the OS configuration is initialized.
+        let slice_count = arena_slice_count::<P>(size);
         if slice_count > max_slice_count::<P>() {
             warning_message::<P>(format_args!(
                 "cannot use OS memory since it is too large for one arena (size {} MiB)\n",
@@ -355,6 +343,17 @@ impl Subproc {
     }
 }
 
+/// How many slices an arena in `size` bytes gets. Whole bitmap chunks, unless
+/// the platform allows arenas smaller than one.
+fn arena_slice_count<P: Pal>(size: usize) -> usize {
+    let granularity = if os::arena_min_size::<P>() < ARENA_MIN_SIZE {
+        1
+    } else {
+        BCHUNK_BITS
+    };
+    align_down(size / ARENA_SLICE_SIZE, granularity)
+}
+
 /// Whether the subprocess arena table currently has at least one free slot
 /// (either a vacated slot below `arena_count` or remaining headroom below
 /// `MAX_ARENAS`).
@@ -368,19 +367,12 @@ pub(crate) fn has_arena_slot_available() -> bool {
 }
 
 /// Whether an already-slice-aligned span of `size` bytes can form at least one
-/// valid arena (satisfying `arena_min_size`, `slice_granularity` rounding, and
-/// `slice_count >= info_slices + 1`).
+/// valid arena: `register_managed_arena` accepts it, and it has slices left
+/// after its own metadata.
 pub(crate) fn can_manage_region_span<P: Pal>(size: usize) -> bool {
-    let min_arena_size = os::arena_min_size::<P>();
-    let max_arena = super::max_slice_count::<P>() * ARENA_SLICE_SIZE;
-    let first_chunk = size.min(max_arena);
-    let slice_granularity = if min_arena_size < ARENA_MIN_SIZE {
-        1
-    } else {
-        BCHUNK_BITS
-    };
-    let slice_count = align_down(first_chunk / ARENA_SLICE_SIZE, slice_granularity);
-    if size_of_slices(slice_count) < min_arena_size {
+    let first_chunk = size.min(size_of_slices(max_slice_count::<P>()));
+    let slice_count = arena_slice_count::<P>(first_chunk);
+    if size_of_slices(slice_count) < os::arena_min_size::<P>() {
         return false;
     }
     let Some(typed_slice_count) = SliceCount::from_usize(slice_count) else {

@@ -116,7 +116,11 @@ mod board {
     extern "C" fn _start() -> ! {
         // SAFETY: `HEAP` is zeroed static storage that nothing else uses.
         let donated = unsafe {
-            super::GLOBAL.add_region(NonNull::new_unchecked((&raw mut HEAP).cast()), HEAP_SIZE, true)
+            super::GLOBAL.add_region(
+                NonNull::new_unchecked((&raw mut HEAP).cast()),
+                HEAP_SIZE,
+                true,
+            )
         };
         let passed = donated && super::exercise();
         loop {

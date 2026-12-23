@@ -22,9 +22,7 @@ For every arena configuration and any number of slices and agents
   claim or free (`AStep`), which `Proofs/Slices.lean` shows the arena's
   bit-by-bit claim implements;
 * `stat_balanced`: `stats.committed` counts exactly the committed slices
-  (with overcommit, those in use), except in an overcommitting arena that
-  was not zeroed, where the code charges committed slices again on every
-  claim, as mimalloc does.
+  (where slices are charged on first use, those in use).
 -/
 
 namespace Rimalloc.Model.Commit
@@ -97,11 +95,11 @@ def PhaseOk (c : Cfg) (s : State) : Pc → Prop
   | .purging st n k =>
     c.pinned = false ∧ k ≤ n ∧ ∀ i, st ≤ i → i < st + n → s.dirty i = true ∧ s.acc i = s.committed i
 
-/-- The accounting the code means to keep: with overcommit (and not pinned)
-the committed slices in use, otherwise all committed slices. -/
+/-- The accounting the code means to keep: where slices are charged on first
+use, the committed slices in use, otherwise all committed slices. -/
 def Balanced (c : Cfg) (s : State) : Prop :=
-  (c.overcommit && !c.pinned && c.initZero → s.stat = cnt c.slices (fun i => s.acc i && s.dirty i)) ∧
-  (!(c.overcommit && !c.pinned) → s.stat = cnt c.slices s.acc)
+  (c.firstUse → s.stat = cnt c.slices (fun i => s.acc i && s.dirty i)) ∧
+  (!c.firstUse → s.stat = cnt c.slices s.acc)
 
 structure Inv (c : Cfg) (s : State) : Prop where
   owner_covers : ∀ i a, s.owner i = some a → Covers (s.pc a) i
@@ -145,6 +143,8 @@ theorem inv_init (c : Cfg) : Inv c (State.init c) := by
     fun i h => ?_, fun i h => ?_, fun h i => ?_, fun hp i => ?_, fun hp i => ?_,
     ⟨fun h => ?_, fun h => ?_⟩⟩
     <;> simp_all [State.init, Covers, InArena, PhaseOk, cnt]
+  · have hz : c.initZero = true := by simp_all [Cfg.firstUse]
+    simp [hz]
   · split <;> simp_all
 
 /-! ## The three things a step does to a slice -/
@@ -252,9 +252,9 @@ theorem drained_frame {c : Cfg} {s s' : State} {st n : Nat}
 theorem balanced_change {c : Cfg} {s s' : State} {i : Nat} (hi : i < c.slices) (hb : Balanced c s)
     (hother : ∀ j, j ≠ i → s'.acc j = s.acc j ∧ s'.dirty j = s.dirty j) {δ : Int}
     (hstat : s'.stat = s.stat + δ)
-    (h1 : c.overcommit && !c.pinned && c.initZero →
+    (h1 : c.firstUse →
       δ = (if s'.acc i && s'.dirty i then 1 else 0) - (if s.acc i && s.dirty i then 1 else 0))
-    (h2 : !(c.overcommit && !c.pinned) →
+    (h2 : !c.firstUse →
       δ = (if s'.acc i then 1 else 0) - (if s.acc i then 1 else 0)) : Balanced c s' := by
   obtain ⟨b1, b2⟩ := hb
   refine ⟨fun hc => ?_, fun hc => ?_⟩
@@ -990,13 +990,9 @@ theorem inv_setupNext {c : Cfg} {s s' : State} {a : Nat} {rep keep : Bool} (inv 
             (fun h => by simp at h) id id (fun _ => by simp [hc0]) ?_
           refine balanced_change (i := st + k) (δ := if chargesFirstUse c s (st + k) then 1 else 0)
             (by omega) inv.balanced (fun j e => by simp [hd1o j e]) hst1 (fun hc => ?_) (fun hc => ?_)
-          · simp only [Bool.and_eq_true, Bool.not_eq_true'] at hc
-            obtain ⟨⟨ho, hpn⟩, hz⟩ := hc
-            simp [chargesFirstUse, ho, hpn, hz, hc0, ea, hd1]
+          · simp [chargesFirstUse, hc, hc0, ea, hd1]
             cases s.dirty (st + k) <;> simp
-          · simp only [Bool.not_eq_true', Bool.and_eq_false_iff] at hc
-            have : chargesFirstUse c s (st + k) = false := by
-              simp only [chargesFirstUse]; rcases hc with hc | hc <;> simp [hc]
+          · have : chargesFirstUse c s (st + k) = false := by simp_all [chargesFirstUse]
             simp [this]
         · simp only [hc0, Bool.false_eq_true, ↓reduceIte]
           have ha0 : s.acc (st + k) = false := by rw [ea]; simpa using hc0
@@ -1034,12 +1030,9 @@ theorem inv_setupNext {c : Cfg} {s s' : State} {a : Nat} {rep keep : Bool} (inv 
             refine balanced_change (i := st + k) (δ := if chargesFirstUse c s (st + k) then 1 else 0)
               (by omega) inv.balanced (fun j e => by simp [decommit, hd1o j e]) (by simp [decommit, hst1])
               (fun hc => ?_) (fun hc => ?_)
-            · simp only [Bool.and_eq_true, Bool.not_eq_true'] at hc
-              obtain ⟨⟨ho, hpn⟩, hz⟩ := hc
-              simp [decommit, chargesFirstUse, ho, hpn, hz, hc0, ha0, hd1]
+            · simp [decommit, chargesFirstUse, hc, hc0, ha0, hd1]
               cases s.dirty (st + k) <;> simp
-            · have : chargesFirstUse c s (st + k) = false := by
-                simp only [chargesFirstUse]; revert hc; cases c.overcommit <;> cases c.pinned <;> simp
+            · have : chargesFirstUse c s (st + k) = false := by simp_all [chargesFirstUse]
               simp [decommit, this]
           | false =>
             refine setup_step (s2 := decommit (touch c s (st + k)) (st + k) false) inv hpc hk
@@ -1051,12 +1044,9 @@ theorem inv_setupNext {c : Cfg} {s s' : State} {a : Nat} {rep keep : Bool} (inv 
               (δ := (if chargesFirstUse c s (st + k) then 1 else 0) - 1)
               (by omega) inv.balanced (fun j e => by simp [decommit, e, hd1o j e])
               (by simp [decommit, hst1]; omega) (fun hc => ?_) (fun hc => ?_)
-            · simp only [Bool.and_eq_true, Bool.not_eq_true'] at hc
-              obtain ⟨⟨ho, hpn⟩, hz⟩ := hc
-              simp [decommit, chargesFirstUse, ho, hpn, hz, hc0, ha0]
+            · simp [decommit, chargesFirstUse, hc, hc0, ha0]
               cases s.dirty (st + k) <;> simp
-            · have : chargesFirstUse c s (st + k) = false := by
-                simp only [chargesFirstUse]; revert hc; cases c.overcommit <;> cases c.pinned <;> simp
+            · have : chargesFirstUse c s (st + k) = false := by simp_all [chargesFirstUse]
               simp [decommit, this, ha0]
         · simp only [hp0, Bool.false_eq_true, ↓reduceIte]
           refine setup_step (s2 := touch c s (st + k)) inv hpc hk (by simp) (by simp)
@@ -1068,12 +1058,9 @@ theorem inv_setupNext {c : Cfg} {s s' : State} {a : Nat} {rep keep : Bool} (inv 
             (fun _ => by simp) id id (fun hp => by simp [inv.pinned_all hp]) ?_
           refine balanced_change (i := st + k) (δ := if chargesFirstUse c s (st + k) then 1 else 0)
             (by omega) inv.balanced (fun j e => by simp [hd1o j e]) hst1 (fun hc => ?_) (fun hc => ?_)
-          · simp only [Bool.and_eq_true, Bool.not_eq_true'] at hc
-            obtain ⟨⟨ho, hpn⟩, hz⟩ := hc
-            simp only [touch_acc, hd1, ea, chargesFirstUse, ho, hpn, hz]
+          · simp only [touch_acc, hd1, ea, chargesFirstUse, hc]
             cases s.committed (st + k) <;> cases s.dirty (st + k) <;> simp
-          · have : chargesFirstUse c s (st + k) = false := by
-              simp only [chargesFirstUse]; revert hc; cases c.overcommit <;> cases c.pinned <;> simp
+          · have : chargesFirstUse c s (st + k) = false := by simp_all [chargesFirstUse]
             simp [this]
     · simp only [hk, ↓reduceIte] at h; cases h
   · cases h
@@ -1151,8 +1138,8 @@ theorem toPage_zero {c : Cfg} {s : State} {a st n : Nat} {cmt partly kept iz fre
   · exact ef (by simpa [hiz] using hz) h2
   · exact ez hiz
 
-/-- `stats.committed` counts exactly the committed slices (with overcommit,
-those in use), wherever the code means it to balance. -/
+/-- `stats.committed` counts exactly the committed slices (where slices are
+charged on first use, those in use). -/
 theorem stat_balanced {c : Cfg} {s : State} (h : Reachable c s) : Balanced c s :=
   (reachable_inv h).balanced
 

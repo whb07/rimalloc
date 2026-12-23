@@ -178,6 +178,18 @@ pub(super) unsafe fn free(p: *mut c_void) -> bool {
     }
 }
 
+/// Frees `p` if it is a bootstrap block; otherwise it is the allocator's.
+///
+/// The page map is asked first: a block it knows is the allocator's, and
+/// bootstrap blocks are mappings of their own. A process that keeps a
+/// bootstrap block for good then pays a page-map lookup per `free`, not a
+/// scan of the bootstrap table.
+pub(super) unsafe fn free_if_bootstrap(p: *mut c_void) -> bool {
+    unsafe {
+        rimalloc_core::__raw::page_map::lookup_registered::<ActivePal, _>(p).is_none() && free(p)
+    }
+}
+
 // Serialize tests that intentionally probe freed bootstrap addresses after
 // `munmap`, preventing concurrent `mmap` reuse in sibling tests.
 #[cfg(test)]

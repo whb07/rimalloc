@@ -322,12 +322,10 @@ BARE_OPTION_SETTER = re.compile(
 OPTIONS_MODULE = "core/src/allocator/options"
 
 # Core allocator / internal production code reaches the platform only through
-# its `P: Pal` parameter: it never names the test platform or a shipped part.
-# (The hosted platform is in another crate, so the compiler rules that out.)
-CORE_PAL_CONCRETE = re.compile(
-    r"\bTestPal\b|\btest_pal::|\bparts::"
-    r"|\b(?:FixedRegion|SpinLock|WaitLock|ContextTls|ManualExit|SingleThreaded)\b"
-)
+# its `P: Pal` parameter: it never names the test platform or a shipped part,
+# which only the `parts` module gives out. (The hosted platform is in another
+# crate, so the compiler rules that out.)
+CORE_PAL_CONCRETE = re.compile(r"\bTestPal\b|\btest_pal\b|\bparts\b")
 CORE_PAL_GENERIC_ROOTS = ("core/src/allocator/", "core/src/internal/")
 
 
@@ -345,7 +343,7 @@ def check_core_pal_genericity(src_files: list[tuple[str, str]]) -> None:
         "    use crate::parts::ManualExit;\n}\n"
     )
     require(
-        core_pal_concrete_names(sample) == ["SpinLock", "TestPal", "parts::", "test_pal::"],
+        core_pal_concrete_names(sample) == ["TestPal", "parts", "test_pal"],
         "core Pal-genericity detector regressed on synthetic violations",
     )
     offenders = []
@@ -361,7 +359,7 @@ def check_core_pal_genericity(src_files: list[tuple[str, str]]) -> None:
     require(
         not offenders,
         "core production code must reach the platform only through `P: Pal` "
-        "(no TestPal/test_pal::/parts:: or shipped part types):\n  "
+        "(no TestPal, test_pal or parts):\n  "
         + "\n  ".join(offenders),
     )
     print(f"ok: {scanned} core production file(s) name no concrete platform or shipped part")

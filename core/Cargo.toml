@@ -27,70 +27,8 @@ guarded = []
 # Enable benchmark-only hotspot counters.
 bench-diagnostics = []
 
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-warnings = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rimalloc_sanitizer_runtime)", "cfg(miri)", "cfg(loom)"] }
-
-[lints.rustdoc]
-broken_intra_doc_links = "deny"
-bare_urls = "warn"
-
-[lints.clippy]
-all = { level = "deny", priority = -1 }
-cargo = { level = "deny", priority = -1 }
-missing_safety_doc = "deny"
-nursery = { level = "deny", priority = -1 }
-pedantic = { level = "deny", priority = -1 }
-borrow_as_ptr = "allow"
-bool_to_int_with_if = "allow"
-branches_sharing_code = "allow"
-checked_conversions = "allow"
-cast_lossless = "allow"
-cast_possible_truncation = "allow"
-cast_possible_wrap = "allow"
-cast_ptr_alignment = "allow"
-cast_precision_loss = "allow"
-cast_sign_loss = "allow"
-doc_markdown = "allow"
-elidable_lifetime_names = "allow"
-if_not_else = "allow"
-inline_always = "allow"
-iter_with_drain = "allow"
-items_after_statements = "allow"
-large_stack_arrays = "allow"
-manual_let_else = "allow"
-map_unwrap_or = "allow"
-match_same_arms = "allow"
-match_wild_err_arm = "allow"
-many_single_char_names = "allow"
-missing_errors_doc = "allow"
-missing_const_for_fn = "allow"
-must_use_candidate = "allow"
-needless_raw_string_hashes = "allow"
-needless_pass_by_value = "allow"
-option_if_let_else = "allow"
-ptr_as_ptr = "allow"
-ptr_cast_constness = "allow"
-redundant_closure_for_method_calls = "allow"
-redundant_pub_crate = "allow"
-ref_as_ptr = "allow"
-semicolon_if_nothing_returned = "allow"
-single_match_else = "allow"
-significant_drop_tightening = "allow"
-similar_names = "allow"
-suboptimal_flops = "allow"
-too_many_lines = "allow"
-trivially_copy_pass_by_ref = "allow"
-unreadable_literal = "allow"
-unnecessary_semicolon = "allow"
-uninlined_format_args = "allow"
-use_self = "allow"
-used_underscore_binding = "allow"
-used_underscore_items = "allow"
-while_float = "allow"
-wildcard_imports = "allow"
-useless_let_if_seq = "allow"
+[lints]
+workspace = true
 
 [dependencies]
 

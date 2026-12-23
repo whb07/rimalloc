@@ -7,6 +7,7 @@
 use core::alloc::Layout;
 use core::cell::{Cell, RefCell};
 use core::ffi::CStr;
+use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::boxed::Box;
@@ -225,15 +226,19 @@ unsafe impl Services for StdServices {
 
 pub(crate) type TestThreads = ManualExit<StdYield>;
 
-pub(crate) struct TestPal;
+/// The test platform with another memory part or zero-fill kernel, for the
+/// tests of what depends on them. Each choice is a `Pal` type of its own.
+pub(crate) struct TestPalWith<M = StdMemory, const SIMD: bool = false>(PhantomData<M>);
+
+pub(crate) type TestPal = TestPalWith;
 
 // SAFETY: composes shipped core parts (`ContextTls`, `ManualExit`, `SpinLock`)
-// with `StdMemory` and `StdServices` over the system allocator.
-unsafe impl Pal for TestPal {
+// with `M` and `StdServices`.
+unsafe impl<M: Memory + 'static, const SIMD: bool> Pal for TestPalWith<M, SIMD> {
     type Tls = ContextTls<TestCtx>;
-    type Memory = StdMemory;
+    type Memory = M;
     type Lock = SpinLock<TestThreads>;
     type Threads = TestThreads;
     type Services = StdServices;
-    const SIMD_ZERO: bool = false;
+    const SIMD_ZERO: bool = SIMD;
 }

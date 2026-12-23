@@ -79,16 +79,20 @@ interpose = ["c-abi", "cxx-overrides"]
 features = ["std"]
 rustdoc-args = ["--cfg", "docsrs"]
 
-[lints.rust]
+[lints]
+workspace = true
+
+# For `core/` too.
+[workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 warnings = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rimalloc_sanitizer_runtime)", "cfg(miri)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rimalloc_sanitizer_runtime)", "cfg(miri)", "cfg(loom)"] }
 
-[lints.rustdoc]
+[workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
 bare_urls = "warn"
 
-[lints.clippy]
+[workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 cargo = { level = "deny", priority = -1 }
 missing_safety_doc = "deny"

@@ -546,25 +546,15 @@ fn usable_size_dangling_zst_returns_zero_safely() {
 #[cfg(all(feature = "std", not(miri)))]
 #[test]
 fn committed_bytes_and_purge_delay_regressions_isolated() {
-    const CHILD_ENV: &str = "RIMALLOC_TEST_SAFE_COMMITTED_DRIFT_CHILD";
-    if std::env::var_os(CHILD_ENV).is_none() {
-        let exe = std::env::current_exe().expect("current test binary");
-        let status = std::process::Command::new(exe)
-            .env(CHILD_ENV, "1")
-            .args([
-                "--exact",
-                "safe::tests::committed_bytes_and_purge_delay_regressions_isolated",
-                "--nocapture",
-            ])
-            .status()
-            .expect("spawn committed-bytes regression child");
-        assert!(
-            status.success(),
-            "committed-bytes regression child failed: {status}"
-        );
-        return;
-    }
+    crate::host_tests::run_in_child(
+        "RIMALLOC_TEST_SAFE_COMMITTED_DRIFT_CHILD",
+        "safe::tests::committed_bytes_and_purge_delay_regressions_isolated",
+        committed_bytes_and_purge_delay_regressions,
+    );
+}
 
+#[cfg(all(feature = "std", not(miri)))]
+fn committed_bytes_and_purge_delay_regressions() {
     let warm_layout = Layout::from_size_align(32, 16).unwrap();
     let warm = Rimalloc.allocate(warm_layout).unwrap();
     unsafe { Rimalloc.deallocate(warm.cast(), warm_layout) };

@@ -3,13 +3,8 @@
 
 #![cfg(all(unix, not(miri)))]
 
-use core::ptr::NonNull;
-
 use rimalloc_core::parts::FixedRegion;
-use rimalloc_core::{
-    Allocator, CommitOutcome, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError,
-    PageAccess,
-};
+use rimalloc_core::{Allocator, MemConfig, Memory};
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
@@ -31,35 +26,7 @@ unsafe impl Memory for LargePageRegion {
             .with_large_page_size(256 << 10)
     }
 
-    unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
-        // SAFETY: forwarded.
-        unsafe { FixedRegion::<0>::alloc(req) }
-    }
-
-    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
-        // SAFETY: forwarded.
-        unsafe { FixedRegion::<0>::free(addr, size) }
-    }
-
-    unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
-        // SAFETY: forwarded.
-        unsafe { FixedRegion::<0>::commit(start, size) }
-    }
-
-    unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
-        // SAFETY: forwarded.
-        unsafe { FixedRegion::<0>::decommit(start, size) }
-    }
-
-    unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsError> {
-        // SAFETY: forwarded.
-        unsafe { FixedRegion::<0>::reset(start, size) }
-    }
-
-    unsafe fn protect(start: NonNull<u8>, size: usize, access: PageAccess) -> Result<(), OsError> {
-        // SAFETY: forwarded.
-        unsafe { FixedRegion::<0>::protect(start, size, access) }
-    }
+    embedder::forward_memory!(FixedRegion: alloc, free, commit, decommit, reset, protect);
 }
 
 static ALLOC: Allocator<embedder::PosixPal<LargePageRegion, embedder::QuietServices>> =

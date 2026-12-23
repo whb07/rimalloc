@@ -1,7 +1,6 @@
 use core::ptr;
 
-use crate::allocator::config::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
-use crate::test_pal::TestPal as P;
+use crate::test_pal::{StdMemory, TestPal as P, TestPalWith};
 
 pub(crate) fn node_mask(nodes: &[u8]) -> super::NumaNodeMask {
     let mut mask = super::NumaNodeMask::EMPTY;
@@ -69,18 +68,7 @@ fn check_zero_fill(
 /// run through `memzero_fast`'s dispatch to each kernel: `true` is what every
 /// hosted platform ships (AVX2 or SSE2 on x86-64, NEON and `DC ZVA` on
 /// aarch64), `false` is the general-register kernel of an embedder.
-struct ZeroPal<const SIMD: bool>;
-
-// SAFETY: the test platform's parts; only the zero-kernel selection differs,
-// and no allocator state is reached through this type.
-unsafe impl<const SIMD: bool> super::Pal for ZeroPal<SIMD> {
-    type Tls = <P as super::Pal>::Tls;
-    type Memory = <P as super::Pal>::Memory;
-    type Lock = <P as super::Pal>::Lock;
-    type Threads = <P as super::Pal>::Threads;
-    type Services = <P as super::Pal>::Services;
-    const SIMD_ZERO: bool = SIMD;
-}
+type ZeroPal<const SIMD: bool> = TestPalWith<StdMemory, SIMD>;
 
 unsafe fn memzero_simd_wrap(dst: *mut u8, n: usize) -> *mut u8 {
     unsafe { super::memzero_fast::<ZeroPal<true>>(dst, n) }
@@ -267,13 +255,12 @@ fn prop_memcpy_and_memset_preserve_neighbors_across_sizes_and_alignments() {
 #[test]
 fn ready_made_pal_parts_satisfy_contract() {
     use core::ffi::c_void;
-    use core::num::NonZeroUsize;
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicU32, Ordering};
 
+    use super::conformance::{check_lock, check_memory, check_tls};
     use super::contract::{
-        CommitMode, LargePageRequest, LockWord, Memory as _, OsAllocRequest, OsError, PageAccess,
-        RawLock as _, ThreadSlot, Threads as _, Tls as _,
+        LockWord, Memory as _, OsError, PageAccess, RawLock as _, Threads as _, Tls as _,
     };
     use super::parts::{
         ContextTls, FixedRegion, ManualExit, SingleThreaded, SpinLock, ThreadContext,
@@ -292,25 +279,12 @@ fn ready_made_pal_parts_satisfy_contract() {
     const {
         assert!(TestTls::INIT_AS_NULL);
     }
-    let tid = TestTls::thread_id().get();
-    assert!(tid > 1 && (tid & PAGE_FLAG_MASK) == 0 && tid != THREADID_ABANDONED_MAPPED);
-    let marker = ptr::without_provenance_mut::<u8>(0x1234_5670);
-    TestTls::set::<{ ThreadSlot::THEAP_DEFAULT }>(marker);
-    assert_eq!(TestTls::get::<{ ThreadSlot::THEAP_DEFAULT }>(), marker);
+    assert_eq!(check_tls::<TestTls>(), Ok(()));
     let token = NonNull::new(ptr::without_provenance_mut::<c_void>(0xABCD_EF00)).unwrap();
     unsafe { TestThreads::exit_hook_arm(Some(token)) };
-    TestTls::set::<{ ThreadSlot::THEAP_DEFAULT }>(ptr::null_mut());
-    assert!(TestTls::get::<{ ThreadSlot::THEAP_DEFAULT }>().is_null());
 
     // 2. SpinLock over LockWord
-    type TestSpin = SpinLock<TestThreads>;
-    let spin_word = LockWord::new();
-    assert!(TestSpin::try_lock(&spin_word));
-    assert!(!TestSpin::try_lock(&spin_word));
-    unsafe { TestSpin::unlock(&spin_word) };
-    TestSpin::lock(&spin_word);
-    unsafe { TestSpin::unlock(&spin_word) };
-    assert!(!spin_word.as_mut_ptr().is_null());
+    assert_eq!(check_lock::<SpinLock<TestThreads>>(), Ok(()));
 
     // 3. WaitLock over LockWord + WaitWord (contended wait/wake path)
     struct YieldWait;
@@ -323,10 +297,7 @@ fn ready_made_pal_parts_satisfy_contract() {
         fn wake_one(_word: &AtomicU32) {}
     }
     type TestWait = WaitLock<YieldWait>;
-    let wait_word = LockWord::new();
-    assert!(TestWait::try_lock(&wait_word));
-    assert!(!TestWait::try_lock(&wait_word));
-    unsafe { TestWait::unlock(&wait_word) };
+    assert_eq!(check_lock::<TestWait>(), Ok(()));
 
     struct GuardedCounter {
         word: LockWord,
@@ -375,17 +346,7 @@ fn ready_made_pal_parts_satisfy_contract() {
     assert!(!cfg.can_decommit());
     assert!(!cfg.has_overcommit());
     assert!(!cfg.has_partial_free());
-    let req = OsAllocRequest {
-        size: NonZeroUsize::new(4096).unwrap(),
-        try_alignment: NonZeroUsize::new(4096).unwrap(),
-        commit: CommitMode::Commit,
-        hint: None,
-        overcommit: false,
-        large_pages: LargePageRequest::default(),
-        os_tag: 0,
-        numa_node: None,
-    };
-    assert_eq!(unsafe { DefaultFixed::alloc(req) }, Err(OsError::ENOMEM));
+    assert_eq!(check_memory::<DefaultFixed>(), Ok(()));
     let dummy = NonNull::new(ptr::without_provenance_mut::<u8>(4096)).unwrap();
     assert_eq!(
         unsafe { DefaultFixed::protect(dummy, 4096, PageAccess::NoAccess) },
@@ -499,16 +460,7 @@ fn guarded_sampling_is_off_without_a_page_allocator() {
             unsafe { super::parts::FixedRegion::<0>::protect(start, size, access) }
         }
     }
-    struct DonatedOnlyPal;
-    // SAFETY: the test platform's parts around `DonatedOnlyMemory`; only
-    // option readers are called through this type.
-    unsafe impl super::Pal for DonatedOnlyPal {
-        type Tls = <P as super::Pal>::Tls;
-        type Memory = DonatedOnlyMemory;
-        type Lock = <P as super::Pal>::Lock;
-        type Threads = <P as super::Pal>::Threads;
-        type Services = <P as super::Pal>::Services;
-    }
+    type DonatedOnlyPal = TestPalWith<DonatedOnlyMemory>;
 
     let mut options = OptionOverrides::<P>::lock();
     options.set(OptionId::GuardedSampleRate, 1);

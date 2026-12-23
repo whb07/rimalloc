@@ -75,7 +75,7 @@ impl OptionId {
 fn guarded_sampling_enabled<P: crate::pal::Pal>() -> bool {
     #[cfg(feature = "guarded")]
     {
-        guarded_sampling_possible::<P>() && OptionId::GuardedSampleRate.get::<P>() > 0
+        guarded_sample_rate::<P>() > 0
     }
     #[cfg(not(feature = "guarded"))]
     {

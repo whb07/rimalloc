@@ -375,23 +375,15 @@ unsafe impl<const ADDRESS_BASE: usize, const VA_BITS: usize, const MIN_ARENA_SIZ
 
     fn mem_config() -> MemConfig {
         const {
-            assert!(
-                ADDRESS_BASE.is_multiple_of(crate::allocator::config::ARENA_SLICE_SIZE),
-                "FixedRegion ADDRESS_BASE must be a multiple of 64 KiB"
-            );
-            assert!(
-                MIN_ARENA_SIZE >= 2 * crate::allocator::config::ARENA_SLICE_SIZE
-                    && MIN_ARENA_SIZE.is_multiple_of(crate::allocator::config::ARENA_SLICE_SIZE),
-                "FixedRegion MIN_ARENA_SIZE must be a multiple of 64 KiB and at least 128 KiB"
-            );
-            assert!(
-                VA_BITS >= 16 && VA_BITS <= crate::allocator::config::MAX_VA_BITS,
-                "FixedRegion VA_BITS must be from 16 to the architecture's maximum (47 on x86-64, otherwise 48)"
-            );
+            let config = MemConfig::new(4096, 4096, VA_BITS)
+                .with_address_range(ADDRESS_BASE, 1usize << VA_BITS)
+                .with_min_arena_size(MIN_ARENA_SIZE);
+            // An invalid parameter fails to compile.
+            match config.validate() {
+                Ok(()) => config,
+                Err(rule) => panic!("{}", rule),
+            }
         }
-        MemConfig::new(4096, 4096, VA_BITS)
-            .with_address_range(ADDRESS_BASE, 1usize << VA_BITS)
-            .with_min_arena_size(MIN_ARENA_SIZE)
     }
 
     unsafe fn alloc(_req: OsAllocRequest) -> Result<OsAlloc, OsError> {

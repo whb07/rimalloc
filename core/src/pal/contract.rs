@@ -188,16 +188,9 @@ impl MemConfig {
     }
 
     /// Default hosted 4 KiB-page memory configuration.
-    pub const DEFAULT: Self = Self {
-        page_size: 4096,
-        large_page_size: 0,
-        alloc_granularity: 4096,
-        virtual_address_bits: crate::allocator::config::MAX_VA_BITS,
-        address_base: 0,
-        address_span: usize::MAX,
-        min_arena_size: crate::allocator::arena::ARENA_MIN_SIZE,
-        flags: Self::FLAG_CAN_DECOMMIT | Self::FLAG_OVERCOMMIT,
-    };
+    pub const DEFAULT: Self = Self::new(4096, 4096, crate::allocator::config::MAX_VA_BITS)
+        .with_can_decommit(true)
+        .with_overcommit(true);
 
     /// Creates a new configuration with explicit page size, allocation
     /// granularity, and virtual address width (with conservative defaults for

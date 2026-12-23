@@ -1670,10 +1670,12 @@ fn try_free_atomic_racing_abandon_and_claim_never_claims_or_loses_block() {
         let next_b = LoomArc::new(LoomAtomicUsize::new(0));
         let owner_released = LoomArc::new(LoomAtomicBool::new(false));
 
+        // Runs on the model's main thread, which would otherwise only wait: a
+        // thread less makes the exploration much shorter.
         let owner = {
             let cell = LoomArc::clone(&cell);
             let owner_released = LoomArc::clone(&owner_released);
-            thread::spawn(move || {
+            move || {
                 // Attempt to abandon (clear OWNED_BIT); if a concurrent push
                 // happened first, collect what was pushed and release again.
                 loop {
@@ -1692,7 +1694,7 @@ fn try_free_atomic_racing_abandon_and_claim_never_claims_or_loses_block() {
                         return;
                     }
                 }
-            })
+            }
         };
 
         let atomic_freer = {
@@ -1716,7 +1718,7 @@ fn try_free_atomic_racing_abandon_and_claim_never_claims_or_loses_block() {
             })
         };
 
-        owner.join().expect("owner thread failed");
+        owner();
         let pushed_atomic = atomic_freer.join().expect("atomic freer failed");
         let (claimed, claimed_head, _) = claimer.join().expect("claimer failed");
 

@@ -112,6 +112,7 @@ const PAL_BOUND: u8 = 2;
 static BOUND_PAL_STATE: AtomicU8 = AtomicU8::new(PAL_UNBOUND);
 static BOUND_PAL: SyncCell<Option<TypeId>> = SyncCell::new(None);
 
+/// Binds `P` if no platform is bound yet; one is when this returns.
 #[cold]
 #[inline(never)]
 fn bind_pal_slow<P: Pal>() {
@@ -130,13 +131,7 @@ fn bind_pal_slow<P: Pal>() {
                 BOUND_PAL_STATE.store(PAL_BOUND, Ordering::Release);
                 return;
             }
-            Err(PAL_BOUND) => {
-                // SAFETY: `BOUND_PAL` was written before `PAL_BOUND` was stored with `Release`.
-                if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
-                    P::Services::abort();
-                }
-                return;
-            }
+            Err(PAL_BOUND) => return,
             Err(_) => P::Threads::yield_now(),
         }
     }
@@ -152,14 +147,13 @@ fn bind_pal_slow<P: Pal>() {
 /// the embedder alone.
 #[inline]
 pub(crate) fn check_bound_pal<P: Pal>() {
-    if BOUND_PAL_STATE.load(Ordering::Acquire) == PAL_BOUND {
-        // SAFETY: `BOUND_PAL` is written once before `PAL_BOUND` is published
-        // with `Release`, and never mutated after.
-        if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
-            P::Services::abort();
-        }
-    } else {
+    if BOUND_PAL_STATE.load(Ordering::Acquire) != PAL_BOUND {
         bind_pal_slow::<P>();
+    }
+    // SAFETY: `BOUND_PAL` is written once before `PAL_BOUND` is published
+    // with `Release`, and never mutated after.
+    if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
+        P::Services::abort();
     }
 }
 
@@ -378,16 +372,22 @@ pub(crate) mod tests {
     use crate::allocator::thread_heap::ThreadHeapPtr;
     use crate::test_pal::TestPal as P;
 
+    /// The command that runs only the test with this full path, in a process of
+    /// its own, with `marker` set to `value` in its environment.
+    pub(crate) fn child_command(marker: &str, value: &str, test: &str) -> std::process::Command {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command.env(marker, value).args(["--exact", test]);
+        command
+    }
+
     /// Reruns the test with this full path in a process of its own, with `marker`
     /// and `envs` set in its environment, and returns whether this is that process.
     pub(crate) fn is_child_running(marker: &str, test: &str, envs: &[(&str, &str)]) -> bool {
         if std::env::var_os(marker).is_some() {
             return true;
         }
-        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .env(marker, "1")
+        let status = child_command(marker, "1", test)
             .envs(envs.iter().copied())
-            .args(["--exact", test])
             .status()
             .expect("spawn test child");
         assert!(status.success(), "{test} child failed: {status}");
@@ -452,20 +452,12 @@ pub(crate) mod tests {
     #[test]
     fn second_pal_in_same_process_aborts() {
         use crate::pal::Pal;
+        use crate::test_pal::{StdMemory, TestPalWith};
         use crate::{Allocator, Config, Stats};
         use std::os::unix::process::ExitStatusExt;
 
-        struct SecondPal;
-        // SAFETY: identical behavior to `P`, distinct `TypeId` to exercise the
-        // single-PAL-per-process guard.
-        unsafe impl Pal for SecondPal {
-            type Tls = <P as Pal>::Tls;
-            type Memory = <P as Pal>::Memory;
-            type Lock = <P as Pal>::Lock;
-            type Threads = <P as Pal>::Threads;
-            type Services = <P as Pal>::Services;
-            const SIMD_ZERO: bool = <P as Pal>::SIMD_ZERO;
-        }
+        /// Another type than `P`, though it behaves the same.
+        type SecondPal = TestPalWith<StdMemory, true>;
 
         fn scenario<Q: Pal>(name: &str) {
             match name {
@@ -506,12 +498,8 @@ pub(crate) mod tests {
         }
 
         let run = |pal: &str, name: &str| {
-            std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .env(CHILD_ENV, format!("{pal}:{name}"))
-                .args([
-                    "--exact",
-                    "allocator::init::tests::second_pal_in_same_process_aborts",
-                ])
+            const TEST: &str = "allocator::init::tests::second_pal_in_same_process_aborts";
+            child_command(CHILD_ENV, &format!("{pal}:{name}"), TEST)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()

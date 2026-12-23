@@ -3,13 +3,9 @@
 
 #![cfg(all(unix, not(miri)))]
 
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rimalloc_core::{
-    Allocator, CommitOutcome, Config, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest,
-    OsError, PageAccess,
-};
+use rimalloc_core::{Allocator, Config, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError};
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
@@ -58,30 +54,7 @@ unsafe impl Memory for LowVmMemory {
         unsafe { embedder::PosixMemory::alloc(req) }
     }
 
-    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
-        // SAFETY: forwarded to `PosixMemory`.
-        unsafe { embedder::PosixMemory::free(addr, size) }
-    }
-
-    unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
-        // SAFETY: forwarded to `PosixMemory`.
-        unsafe { embedder::PosixMemory::commit(start, size) }
-    }
-
-    unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
-        // SAFETY: forwarded to `PosixMemory`.
-        unsafe { embedder::PosixMemory::decommit(start, size) }
-    }
-
-    unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsError> {
-        // SAFETY: forwarded to `PosixMemory`.
-        unsafe { embedder::PosixMemory::reset(start, size) }
-    }
-
-    unsafe fn protect(start: NonNull<u8>, size: usize, access: PageAccess) -> Result<(), OsError> {
-        // SAFETY: forwarded to `PosixMemory`.
-        unsafe { embedder::PosixMemory::protect(start, size, access) }
-    }
+    embedder::forward_memory!(embedder::PosixMemory: free, commit, decommit, reset, protect);
 }
 
 type LowVmPal = embedder::PosixPal<LowVmMemory>;

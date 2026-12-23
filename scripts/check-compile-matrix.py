@@ -42,11 +42,13 @@ HOSTED_PORTED = [
     "aarch64-linux-android",
     "x86_64-unknown-freebsd",
 ]
-REJECTED_TARGETS = [
+# 64-bit targets `rimalloc-core` supports but no hosted backend does.
+NO_HOSTED_BACKEND = ["aarch64-apple-ios"]
+# 32-bit targets, which neither crate supports.
+UNSUPPORTED = [
     "i686-unknown-linux-gnu",
     "wasm32-wasip1",
     "thumbv7em-none-eabihf",
-    "aarch64-apple-ios",
 ]
 
 # Rows that do not build yet; each fails the gate when it starts building, so
@@ -67,7 +69,7 @@ MATRIX: list[tuple[str, tuple[str, ...], str]] = [
         for target in HOSTED_GATED + HOSTED_PORTED
         for features in (NO_FEATURES, STD)
     ],
-    *[(target, NO_FEATURES, REJECTED) for target in [*FREESTANDING_GATED, *REJECTED_TARGETS]],
+    *[(target, NO_FEATURES, REJECTED) for target in [*FREESTANDING_GATED, *NO_HOSTED_BACKEND, *UNSUPPORTED]],
 ]
 
 REJECTION_MARKER = "rimalloc does not support this target"
@@ -92,6 +94,9 @@ def cargo_check(
         "--target",
         target,
     ]
+    if pkg == "rimalloc-core":
+        # As `rimalloc` depends on it, so that its rows' builds are reused.
+        command.append("--no-default-features")
     if features:
         command += ["--features", ",".join(features)]
     result = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -148,14 +153,13 @@ def main() -> int:
 
     only = set(sys.argv[1:])
     # `rimalloc-core` compiles on every 64-bit little-endian target with 64-bit
-    # atomics (even OSes without a hosted backend, such as aarch64-apple-ios),
-    # and rejects 32-bit targets with a single compile_error!.
-    core_required = [*HOSTED_GATED, *HOSTED_PORTED, *FREESTANDING_GATED, "aarch64-apple-ios"]
-    core_rejected = [t for t in REJECTED_TARGETS if t != "aarch64-apple-ios"]
+    # atomics (even OSes without a hosted backend), and rejects 32-bit targets
+    # with a single compile_error!.
+    core_required = [*HOSTED_GATED, *HOSTED_PORTED, *FREESTANDING_GATED, *NO_HOSTED_BACKEND]
     rows = [
         *[("rimalloc", t, f, s, REJECTION_MARKER) for t, f, s in MATRIX],
         *[("rimalloc-core", t, NO_FEATURES, REQUIRED, "") for t in core_required],
-        *[("rimalloc-core", t, NO_FEATURES, REJECTED, "rimalloc-core requires") for t in core_rejected],
+        *[("rimalloc-core", t, NO_FEATURES, REJECTED, "rimalloc-core requires") for t in UNSUPPORTED],
     ]
 
     failures = []

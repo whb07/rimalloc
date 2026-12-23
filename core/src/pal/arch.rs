@@ -101,7 +101,7 @@ pub(super) mod zero {
         #[cold]
         #[inline(never)]
         #[allow(unused_unsafe)]
-        pub(super) extern "C" fn detect_avx2() {
+        pub(super) extern "sysv64" fn detect_avx2() {
             // CPUID.1:ECX bits 27 (OSXSAVE) and 28 (AVX).
             const OSXSAVE_AVX: u32 = (1 << 27) | (1 << 28);
             // XCR0 bits 1 (SSE) and 2 (AVX).
@@ -142,7 +142,7 @@ pub(super) mod zero {
     /// `dst` is not accessed.
     #[cfg(any(not(target_feature = "avx2"), test))]
     #[unsafe(naked)]
-    pub(in crate::pal) unsafe extern "C" fn memzero_sse2(_dst: *mut u8, _n: usize) -> *mut u8 {
+    pub(in crate::pal) unsafe extern "sysv64" fn memzero_sse2(_dst: *mut u8, _n: usize) -> *mut u8 {
         naked_asm!(
             "endbr64",
             "mov rax, rdi",
@@ -363,7 +363,7 @@ pub(super) mod zero {
     /// `dst` is not accessed.
     #[cfg(target_feature = "avx2")]
     #[unsafe(naked)]
-    pub(crate) unsafe extern "C" fn memzero(_dst: *mut u8, _n: usize) -> *mut u8 {
+    pub(crate) unsafe extern "sysv64" fn memzero(_dst: *mut u8, _n: usize) -> *mut u8 {
         x86_avx2_memzero!(guard = [], tail = [], syms = [])
     }
 
@@ -375,7 +375,7 @@ pub(super) mod zero {
     /// `dst` is not accessed.
     #[cfg(not(target_feature = "avx2"))]
     #[unsafe(naked)]
-    pub(crate) unsafe extern "C" fn memzero(_dst: *mut u8, _n: usize) -> *mut u8 {
+    pub(crate) unsafe extern "sysv64" fn memzero(_dst: *mut u8, _n: usize) -> *mut u8 {
         x86_avx2_memzero!(
             guard = ["cmp byte ptr [rip + {state}], 0", "jle 80f",],
             tail = [

@@ -63,9 +63,9 @@ pub(super) fn arena_info_slices_needed(
 ///
 /// # Safety
 /// The OS memory configuration must be initialized.
-pub fn max_slice_count<P: Pal>() -> usize {
-    let os_page_size = os::page_size_typed::<P>();
-    let secure_guard_size = os::secure_guard_page_size::<P>();
+pub fn max_slice_count() -> usize {
+    let os_page_size = os::page_size_typed();
+    let secure_guard_size = os::secure_guard_page_size();
     let mut slice_count = BITMAP_MAX_BIT_COUNT;
     while slice_count > BCHUNK_BITS {
         let Some(typed) = SliceCount::from_usize(slice_count) else {
@@ -314,7 +314,7 @@ impl Subproc {
         let slice_count_usize = slice_count.get() as usize;
         alloc_debug_assert!((start as usize).is_multiple_of(ARENA_SLICE_ALIGN));
         alloc_debug_assert!(
-            size_of_slices(slice_count_usize) >= crate::allocator::os::arena_min_size::<P>()
+            size_of_slices(slice_count_usize) >= crate::allocator::os::arena_min_size()
         );
 
         if slice_count_usize > BITMAP_MAX_BIT_COUNT {
@@ -326,8 +326,8 @@ impl Subproc {
             return None;
         }
 
-        let os_page_size = os::page_size_typed::<P>();
-        let secure_guard_size = os::secure_guard_page_size::<P>();
+        let os_page_size = os::page_size_typed();
+        let secure_guard_size = os::secure_guard_page_size();
         let (info_slices, bitmap_base) =
             arena_info_slices_needed(slice_count, os_page_size, secure_guard_size);
         if slice_count_usize < info_slices + 1 {
@@ -372,7 +372,7 @@ impl Subproc {
                     .cast::<u8>()
                     .add(size_of_slices(info_slices) - secure_guard_size)
             };
-            if os::charged_on_first_use::<P>(memid) {
+            if os::charged_on_first_use(memid) {
                 unsafe { os::decommit_unaccounted::<P>(guard_addr, secure_guard_size) };
             } else if unsafe { os::decommit_effective::<P>(guard_addr, secure_guard_size) } {
                 decommitted_guard = secure_guard_size;
@@ -451,11 +451,11 @@ impl Subproc {
             arena.addr(),
             slice_count_usize,
             info_slices,
-            os::has_overcommit::<P>(),
+            os::has_overcommit(),
             memid.is_pinned(),
             memid.initially_zero(),
             memid.initially_committed(),
-            options::purge_decommits::<P>()
+            options::purge_decommits()
         );
 
         // SAFETY: every prefix field, bitmap, page table, and backing-state
@@ -494,12 +494,12 @@ mod tests {
             let info_slices = |slice_count: usize| {
                 arena_info_slices_needed(
                     crate::allocator::scalar::SliceCount::from_usize(slice_count).unwrap(),
-                    os::page_size_typed::<P>(),
-                    os::secure_guard_page_size::<P>(),
+                    os::page_size_typed(),
+                    os::secure_guard_page_size(),
                 )
                 .0
             };
-            let max = max_slice_count::<P>();
+            let max = max_slice_count();
             assert!(max.is_multiple_of(BCHUNK_BITS));
             assert!(max <= BITMAP_MAX_BIT_COUNT);
             assert!(info_slices(max) < ARENA_BCHUNK_BITS);

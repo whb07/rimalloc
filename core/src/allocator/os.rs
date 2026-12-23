@@ -157,6 +157,15 @@ impl<T> OnceCell<T> {
         unsafe { &*self.value.as_ptr() }
     }
 
+    /// The value, if it has been written.
+    #[inline]
+    fn peek(&self) -> Option<&T> {
+        // SAFETY: once `is_done` the value is never written again.
+        self.once
+            .is_done()
+            .then(|| unsafe { &*self.value.as_ptr() })
+    }
+
     #[cold]
     #[inline(never)]
     fn init_slow<P: Pal>(&self, init: impl FnOnce() -> T) {
@@ -178,7 +187,7 @@ impl<T> OnceCell<T> {
 fn init_numa_topology<P: Pal>() -> NumaTopology {
     let topology = NumaTopology::resolve(
         (P::Services::NUMA.nodes)(),
-        options::numa_node_override::<P>(),
+        options::numa_node_override(),
         P::Services::NUMA.cpu_nodes,
         P::Services::NUMA.nearest_node,
     );
@@ -225,14 +234,25 @@ impl OsAllocation {
 
 static OS_MEM_CONFIG: OnceCell<MemConfig> = OnceCell::new(MemConfig::DEFAULT);
 
-/// Return the initialized process-global OS memory configuration.
-///
-/// Early callers such as `valloc`, `pvalloc`, or `rounded_alloc_size` that run
-/// before `PROCESS_ATTACH_CTOR` still observe the host's real OS page size
-/// (e.g. 16 KiB on Apple Silicon) without racing `os::init`.
+/// The platform's memory configuration, loaded now if it was not yet. For what
+/// can come before process initialization: `valloc`, `pvalloc`, the rounded
+/// size of a request, an aligned allocation, an ownership check. They too must
+/// see the platform's own page size (16 KiB on Apple Silicon).
 #[inline]
-fn mem_config<P: Pal>() -> &'static MemConfig {
+pub fn load_mem_config<P: Pal>() -> &'static MemConfig {
     OS_MEM_CONFIG.get::<P>(valid_mem_config::<P>)
+}
+
+/// The platform's memory configuration, for everything that comes after process
+/// initialization, which has loaded it.
+#[inline]
+fn mem_config() -> &'static MemConfig {
+    let config = OS_MEM_CONFIG.peek();
+    alloc_debug_assert!(
+        config.is_some(),
+        "the memory configuration is read before it is loaded"
+    );
+    config.unwrap_or(&MemConfig::DEFAULT)
 }
 
 /// The platform's configuration. Everything downstream trusts this geometry (a
@@ -255,8 +275,8 @@ fn valid_mem_config<P: Pal>() -> MemConfig {
 }
 
 #[inline]
-pub fn has_overcommit<P: Pal>() -> bool {
-    mem_config::<P>().has_overcommit()
+pub fn has_overcommit() -> bool {
+    mem_config().has_overcommit()
 }
 
 /// Whether slices of an arena backed by `memid` are charged to
@@ -265,56 +285,53 @@ pub fn has_overcommit<P: Pal>() -> bool {
 /// Only an arena that starts zeroed keeps the dirty bits that tell a first use
 /// from a reuse, and pinned memory is resident from the start.
 #[inline]
-pub(crate) fn charged_on_first_use<P: Pal>(memid: MemId) -> bool {
-    has_overcommit::<P>()
-        && memid.initially_committed()
-        && memid.initially_zero()
-        && !memid.is_pinned()
+pub(crate) fn charged_on_first_use(memid: MemId) -> bool {
+    has_overcommit() && memid.initially_committed() && memid.initially_zero() && !memid.is_pinned()
 }
 
 #[inline]
-pub fn can_decommit<P: Pal>() -> bool {
-    mem_config::<P>().can_decommit()
+pub fn can_decommit() -> bool {
+    mem_config().can_decommit()
 }
 
 /// Whether the OS has explicit large pages. A donated region has none.
 #[inline]
-pub(crate) fn has_large_pages<P: Pal>() -> bool {
-    mem_config::<P>().large_page_size() != 0
+pub(crate) fn has_large_pages() -> bool {
+    mem_config().large_page_size() != 0
 }
 
 #[inline]
-pub(crate) fn arena_min_size<P: Pal>() -> usize {
-    mem_config::<P>().min_arena_size()
+pub(crate) fn arena_min_size() -> usize {
+    mem_config().min_arena_size()
 }
 
 /// The lowest address the page map covers, and how many bytes from there.
 #[inline]
 pub(crate) fn address_range<P: Pal>() -> (usize, usize) {
-    let config = mem_config::<P>();
+    let config = load_mem_config::<P>();
     (config.address_base(), config.address_span())
 }
 
 #[inline]
-pub fn page_size<P: Pal>() -> usize {
-    let size = mem_config::<P>().page_size();
+pub fn page_size() -> usize {
+    let size = mem_config().page_size();
     alloc_debug_assert!(size > 0);
     size
 }
 
 #[inline]
-pub(crate) fn page_size_typed<P: Pal>() -> OsPageSize {
+pub(crate) fn page_size_typed() -> OsPageSize {
     // SAFETY: primitive initialization and `page_size()` establish nonzero size.
-    unsafe { OsPageSize::new_unchecked(page_size::<P>()) }
+    unsafe { OsPageSize::new_unchecked(page_size()) }
 }
 
 #[inline]
-pub(crate) fn minimal_purge_size<P: Pal>() -> usize {
-    let cfg = mem_config::<P>();
-    if let Some(minsize) = options::minimal_purge_size::<P>() {
+pub(crate) fn minimal_purge_size() -> usize {
+    let cfg = mem_config();
+    if let Some(minsize) = options::minimal_purge_size() {
         align_up(minsize, cfg.page_size())
     } else if cfg.has_transparent_huge_pages()
-        && options::thp_policy::<P>() == ThpPolicy::OnWithHugePagePurge
+        && options::thp_policy() == ThpPolicy::OnWithHugePagePurge
     {
         if cfg.large_page_size() != 0 {
             cfg.large_page_size()
@@ -327,15 +344,15 @@ pub(crate) fn minimal_purge_size<P: Pal>() -> usize {
 }
 
 #[inline]
-pub(crate) fn virtual_address_bits<P: Pal>() -> usize {
-    let vbits = mem_config::<P>().virtual_address_bits();
+pub(crate) fn virtual_address_bits() -> usize {
+    let vbits = mem_config().virtual_address_bits();
     alloc_debug_assert!(vbits <= MAX_VA_BITS);
     vbits
 }
 
 #[inline]
-pub fn can_use_large_page<P: Pal>(size: usize, alignment: usize) -> bool {
-    let large_page_size = mem_config::<P>().large_page_size();
+pub fn can_use_large_page(size: usize, alignment: usize) -> bool {
+    let large_page_size = mem_config().large_page_size();
     large_page_size != 0
         && size.is_multiple_of(large_page_size)
         && alignment.is_multiple_of(large_page_size)
@@ -363,13 +380,13 @@ fn good_alloc_size_for_page_size(size: usize, os_page_size: usize) -> usize {
 }
 
 #[inline]
-pub(crate) fn round_up_alloc_size<P: Pal>(size: usize) -> usize {
-    good_alloc_size_for_page_size(size, page_size::<P>())
+pub(crate) fn round_up_alloc_size(size: usize) -> usize {
+    good_alloc_size_for_page_size(size, page_size())
 }
 
 #[inline]
 pub fn init<P: Pal>() {
-    let _ = mem_config::<P>();
+    load_mem_config::<P>();
     // Read the NUMA topology now, from the process's own memory policy (what
     // `numactl` set before `exec`). At the first allocation it could instead be
     // one that a thread has set for itself for a while.
@@ -390,10 +407,10 @@ unsafe fn aligned_hint<P: Pal>(try_alignment: usize, size: usize) -> Option<NonN
     static ALIGNED_BASE: AtomicUsize = AtomicUsize::new(0);
 
     // The hints lie between 2 and 30 TiB, where only a user address space is.
-    if P::Memory::ADDRESS_BASE || try_alignment <= mem_config::<P>().alloc_granularity() {
+    if P::Memory::ADDRESS_BASE || try_alignment <= mem_config().alloc_granularity() {
         return None;
     }
-    let virtual_address_bits = mem_config::<P>().virtual_address_bits();
+    let virtual_address_bits = mem_config().virtual_address_bits();
     if try_alignment > HINT_ALIGN || virtual_address_bits < 46 {
         return None;
     }
@@ -436,11 +453,11 @@ unsafe fn aligned_hint<P: Pal>(try_alignment: usize, size: usize) -> Option<NonN
 }
 
 #[inline]
-pub fn secure_guard_page_size<P: Pal>() -> usize {
+pub fn secure_guard_page_size() -> usize {
     if !SECURE_MODE {
         return 0;
     }
-    let gsize = page_size::<P>();
+    let gsize = page_size();
     // Two guard pages plus metadata must fit inside one 64 KiB `META_PAGE_SIZE`
     // slice; skip guard pages when the host kernel uses > 16 KiB pages (e.g. 64 KiB aarch64).
     if gsize <= (ARENA_SLICE_SIZE / 4) {
@@ -459,7 +476,7 @@ pub unsafe fn set_secure_guard_at<P: Pal>(addr: *mut u8, memid: MemId) -> bool {
     if addr.is_null() {
         return true;
     }
-    let guard_size = secure_guard_page_size::<P>();
+    let guard_size = secure_guard_page_size();
     if guard_size != 0 && !memid.is_pinned() {
         return unsafe { decommit_effective::<P>(addr, guard_size) };
     }
@@ -475,7 +492,7 @@ pub unsafe fn set_secure_guard_at<P: Pal>(addr: *mut u8, memid: MemId) -> bool {
 pub unsafe fn commit<P: Pal>(addr: *mut u8, size: usize) -> Result<InitiallyZero, pal::OsError> {
     subproc_stats().commit_calls.increase(1);
 
-    let Some(range) = OsPageRange::covering(addr, ReservedBytes::new(size), page_size_typed::<P>())
+    let Some(range) = OsPageRange::covering(addr, ReservedBytes::new(size), page_size_typed())
     else {
         return Ok(InitiallyZero(false));
     };
@@ -511,14 +528,13 @@ unsafe fn decommit_range<P: Pal>(
 ) -> Result<pal::DecommitOutcome, pal::OsError> {
     // SAFETY: the caller supplies the live primitive range.
     unsafe {
-        let Some(range) =
-            OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed::<P>())
+        let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed())
         else {
             return Ok(pal::DecommitOutcome {
                 needs_recommit: true,
             });
         };
-        if !can_decommit::<P>() {
+        if !can_decommit() {
             return Ok(pal::DecommitOutcome {
                 needs_recommit: false,
             });
@@ -581,7 +597,7 @@ pub(crate) unsafe fn decommit_unaccounted<P: Pal>(addr: *mut u8, size: usize) {
 pub unsafe fn reset<P: Pal>(addr: *mut u8, size: usize) {
     // SAFETY: the caller keeps initialized OS page configuration stable while
     // the contained reset geometry is derived.
-    let page_size = page_size_typed::<P>();
+    let page_size = page_size_typed();
     let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size) else {
         return;
     };
@@ -616,8 +632,7 @@ pub unsafe fn reset<P: Pal>(addr: *mut u8, size: usize) {
 pub(crate) unsafe fn reuse<P: Pal>(addr: *mut u8, size: usize) {
     // SAFETY: the caller keeps initialized page configuration stable while the
     // contained reuse geometry is derived.
-    let Some(range) =
-        OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed::<P>())
+    let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed())
     else {
         return;
     };
@@ -650,7 +665,7 @@ pub(crate) enum PurgeEffect {
 /// configuration must be initialized. When the decommit branch is selected,
 /// all of `size` must be committed bytes charged to the caller.
 pub(crate) unsafe fn purge<P: Pal>(p: *mut u8, size: usize) -> PurgeEffect {
-    if options::purge_delay::<P>() == PurgeDelay::Disabled {
+    if options::purge_delay() == PurgeDelay::Disabled {
         return PurgeEffect::StillCommitted;
     }
 
@@ -660,7 +675,7 @@ pub(crate) unsafe fn purge<P: Pal>(p: *mut u8, size: usize) -> PurgeEffect {
     crate::pal::probe::purge_begin(p.addr(), size);
 
     // SAFETY (both blocks): the caller exclusively controls the live reserved range.
-    let decommitted = if options::purge_decommits::<P>() && !is_preloading() {
+    let decommitted = if options::purge_decommits() && !is_preloading() {
         unsafe { decommit_effective::<P>(p, size) }
     } else {
         unsafe { reset::<P>(p, size) };
@@ -685,8 +700,7 @@ pub(crate) unsafe fn purge<P: Pal>(p: *mut u8, size: usize) -> PurgeEffect {
 unsafe fn set_protection<P: Pal>(addr: *mut u8, size: usize, protect: bool) -> bool {
     // SAFETY: the caller keeps initialized page configuration stable while the
     // contained protection geometry is derived.
-    let Some(range) =
-        OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed::<P>())
+    let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed())
     else {
         return false;
     };
@@ -751,7 +765,7 @@ unsafe fn free_raw_range<P: Pal>(
     // SAFETY: the caller keeps the primitive range, configuration, subprocess
     // registry, and accounting live for this ordered release/update epoch.
     unsafe {
-        alloc_debug_assert!(size.get().is_multiple_of(page_size::<P>()));
+        alloc_debug_assert!(size.get().is_multiple_of(page_size()));
         // Without a page allocator every range was carved from a donated
         // region, which is the allocator's for good: `Memory::free` takes only
         // what `Memory::alloc` returned.
@@ -795,7 +809,7 @@ pub(crate) unsafe fn free_with_commit<P: Pal>(
     let Some(os) = memid.as_os() else {
         return;
     };
-    let cfg = mem_config::<P>();
+    let cfg = mem_config();
     let addr = NonNull::new(addr);
     let size = ReservedBytes::new(size);
     // SAFETY: the caller keeps the backing, configuration, primitive dispatch,
@@ -852,7 +866,7 @@ unsafe fn alloc_raw<P: Pal>(
     // SAFETY: the caller supplies initialized OS configuration and page-sized
     // geometry; raw primitive outputs remain local to this allocation epoch.
     unsafe {
-        let cfg = mem_config::<P>();
+        let cfg = mem_config();
         alloc_debug_assert!(size > 0 && size.is_multiple_of(cfg.page_size()));
         if size == 0 {
             return None;
@@ -906,10 +920,10 @@ unsafe fn alloc_raw<P: Pal>(
                     explicit_hugetlb: large_page_eligible
                         && options::effective_allow_large_os_pages::<P>(),
                     transparent_huge_pages: large_page_eligible
-                        && options::thp_policy::<P>().is_enabled(),
+                        && options::thp_policy().is_enabled(),
                 },
-                os_tag: options::os_tag::<P>(),
-                numa_node: numa_node.node().filter(|_| options::arena_numa_bind::<P>()),
+                os_tag: options::os_tag(),
+                numa_node: numa_node.node().filter(|_| options::arena_numa_bind()),
             })
         };
         if let Err(err) = result {
@@ -1133,7 +1147,7 @@ pub unsafe fn alloc_aligned<P: Pal>(
     if size == 0 {
         return None;
     }
-    let cfg = mem_config::<P>();
+    let cfg = mem_config();
     // Where memory cannot be decommitted or reserved uncommitted, it is
     // committed whatever was asked. Record that, so a caller zeroes memory the
     // platform did not report as zero instead of expecting a later commit to
@@ -1173,7 +1187,7 @@ pub unsafe fn zalloc<P: Pal>(size: usize, numa_node: NumaNode) -> Option<OsAlloc
     if size == 0 {
         return None;
     }
-    let backing_size = round_up_alloc_size::<P>(size);
+    let backing_size = round_up_alloc_size(size);
     // SAFETY: `backing_size` is a nonzero page multiple, and the caller keeps
     // primitive configuration and subprocess statistics live for the attempt.
     let PrimitiveOsAllocation {
@@ -1208,7 +1222,7 @@ pub unsafe fn alloc_aligned_at_offset<P: Pal>(
     allow_large: bool,
     numa_node: NumaNode,
 ) -> Option<OsAllocation> {
-    let os_page_size = page_size_typed::<P>();
+    let os_page_size = page_size_typed();
     if offset > size {
         return None;
     }
@@ -1232,7 +1246,7 @@ pub unsafe fn alloc_aligned_at_offset<P: Pal>(
 
     let p = unsafe { start.add(extra) };
     alloc_debug_assert!(unsafe { ptr_is_aligned(p.add(offset), alignment.get()) });
-    let cfg = mem_config::<P>();
+    let cfg = mem_config();
     if alloc.memid.initially_committed()
         && OsCommitChargeMode::from_config::<P>(cfg) == OsCommitChargeMode::UsableSubrange
         && extra >= os_page_size.get()
@@ -1256,29 +1270,23 @@ pub unsafe fn alloc_aligned_at_offset<P: Pal>(
     })
 }
 
-/// Return the process-wide effective NUMA node count, initializing the cached
-/// topology when needed.
+/// The process-wide effective NUMA node count. One until [`init`] resolves the
+/// topology: no memory has a node before that.
 #[inline]
-pub(crate) fn numa_node_count<P: Pal>() -> u8 {
-    let count = NUMA_NODE_COUNT.load(Ordering::Relaxed);
-    if count != 0 {
-        return count;
-    }
-    let count = numa_topology::<P>().count();
-    alloc_debug_assert!(count > 0);
-    count
+pub(crate) fn numa_node_count() -> u8 {
+    NUMA_NODE_COUNT.load(Ordering::Relaxed).max(1)
 }
 
 #[inline(never)]
 fn effective_numa_node_slow<P: Pal>() -> NumaNode {
-    if !options::arena_is_numa_local::<P>() {
+    if !options::arena_is_numa_local() {
         return NumaNode::Any;
     }
     numa_topology::<P>().resolve_raw_node((P::Services::NUMA.current_node)())
 }
 
 /// Return the calling thread's effective NUMA node affinity, honoring
-/// `options::arena_is_numa_local::<P>()`.
+/// `options::arena_is_numa_local()`.
 ///
 /// This is where a request gets its node: nothing else reads that option or
 /// makes a `NumaNode::Node`, so the arena layer passes the node on as given.

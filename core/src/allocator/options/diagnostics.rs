@@ -65,11 +65,11 @@ impl MessageThrottle {
 
     /// Always show when verbose; otherwise only when `show_errors` is enabled
     /// and `count` has not exceeded `limit`.
-    fn should_show<P: Pal>(&self) -> bool {
-        if OptionId::Verbose.is_enabled::<P>() {
+    fn should_show(&self) -> bool {
+        if OptionId::Verbose.is_enabled() {
             return true;
         }
-        if !OptionId::ShowErrors.is_enabled::<P>() {
+        if !OptionId::ShowErrors.is_enabled() {
             return false;
         }
         let limit = self.limit.load(Ordering::Acquire);
@@ -186,7 +186,8 @@ fn write_thread_prefixed<P: Pal>(prefix: &str, args: fmt::Arguments<'_>) {
 
 #[inline(never)]
 pub fn verbose_message<P: Pal>(args: fmt::Arguments<'_>) {
-    if !OptionId::Verbose.is_enabled::<P>() {
+    storage::load::<P>();
+    if !OptionId::Verbose.is_enabled() {
         return;
     }
     write_fmt::<P>(Some("rimalloc: "), args);
@@ -194,7 +195,8 @@ pub fn verbose_message<P: Pal>(args: fmt::Arguments<'_>) {
 
 #[inline(never)]
 pub fn warning_message<P: Pal>(args: fmt::Arguments<'_>) {
-    if !WARNING_THROTTLE.should_show::<P>() {
+    storage::load::<P>();
+    if !WARNING_THROTTLE.should_show() {
         return;
     }
     write_thread_prefixed::<P>("rimalloc: warning: ", args);
@@ -203,7 +205,8 @@ pub fn warning_message<P: Pal>(args: fmt::Arguments<'_>) {
 #[inline(never)]
 pub fn error_message<P: Pal>(err: DiagnosticError, args: fmt::Arguments<'_>) {
     crate::pal::probe::error(err as usize);
-    if ERROR_THROTTLE.should_show::<P>() {
+    storage::load::<P>();
+    if ERROR_THROTTLE.should_show() {
         write_thread_prefixed::<P>("rimalloc: error: ", args);
     }
     if err == DiagnosticError::Corruption && (DEBUG_MODE || cfg!(feature = "secure")) {
@@ -218,7 +221,7 @@ pub fn print<P: Pal>() {
     );
 
     for option in storage::all_options() {
-        let value = option.get::<P>();
+        let value = option.get();
         let spec = storage::option_spec(option);
         let unit = spec.display_unit();
         write_fmt::<P>(
@@ -277,12 +280,10 @@ pub(crate) fn debug_assert_fail_handler<P: Pal>(assertion: &str, file: &str, lin
     assert_fail::<P>(assertion, file, line, None)
 }
 
-pub(super) fn configure_warning_limit(max_warnings: i64) {
-    WARNING_THROTTLE.configure(max_warnings);
-}
-
-pub(super) fn configure_error_limit(max_errors: i64) {
-    ERROR_THROTTLE.configure(max_errors);
+/// Applies the options that limit how many messages are shown.
+pub(super) fn configure_limits() {
+    WARNING_THROTTLE.configure(OptionId::MaxWarnings.get());
+    ERROR_THROTTLE.configure(OptionId::MaxErrors.get());
 }
 
 /// Writes delayed startup messages to stderr and switches subsequent messages
@@ -315,21 +316,21 @@ mod tests {
         options.set_enabled(OptionId::ShowErrors, true);
 
         let suppressed = MessageThrottle::new(0);
-        assert!(!suppressed.should_show::<P>());
-        assert!(!suppressed.should_show::<P>());
+        assert!(!suppressed.should_show());
+        assert!(!suppressed.should_show());
 
         let capped = MessageThrottle::new(2);
-        assert!(capped.should_show::<P>());
+        assert!(capped.should_show());
         // Reconfiguring the limit preserves the already-emitted count.
         capped.configure(2);
-        assert!(capped.should_show::<P>());
-        assert!(!capped.should_show::<P>());
-        assert!(!capped.should_show::<P>());
+        assert!(capped.should_show());
+        assert!(!capped.should_show());
+        assert!(!capped.should_show());
 
         let unlimited = MessageThrottle::new(1);
         unlimited.configure(-1);
         for _ in 0..8 {
-            assert!(unlimited.should_show::<P>());
+            assert!(unlimited.should_show());
         }
     }
 
@@ -340,8 +341,7 @@ mod tests {
         const TEST_NAME: &str = "allocator::options::diagnostics::tests::startup_max_warnings_zero_suppresses_invalid_env_warnings";
 
         if std::env::var_os(CHILD_ENV).is_some() {
-            crate::allocator::options::init::<P>();
-            crate::allocator::options::post_init::<P>();
+            crate::Allocator::<P>::new().init();
             return;
         }
 

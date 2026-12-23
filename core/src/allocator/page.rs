@@ -922,7 +922,7 @@ impl HeapToken<'_> {
                 let block_size = if EXACT_HUGE {
                     size.get()
                 } else {
-                    os::round_up_alloc_size::<P>(size.get())
+                    os::round_up_alloc_size(size.get())
                 };
                 let layout = LayoutRequest::from_padded_unchecked(
                     PaddedSize::new_unchecked(block_size),
@@ -1118,7 +1118,7 @@ impl HeapToken<'_> {
                 self.collect_retired_pages::<P>(false);
                 self.abandon_kept_full_pages::<P>();
 
-                let generic_collect = options::generic_collect_limit::<P>();
+                let generic_collect = options::generic_collect_limit();
                 if generic_collect.reached_by(collect_count) {
                     self.set_generic_collect_count(0);
                     self.collect::<P>(false);

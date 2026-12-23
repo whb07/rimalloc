@@ -27,7 +27,7 @@ pub(super) fn main_init<P: Pal>() {
         // SAFETY: serialized one-time process initialization for main subproc metadata.
         unsafe {
             let main = current();
-            options::init::<P>();
+            options::load::<P>();
             let _ = main
                 .heaps_list()
                 .lock::<P>()

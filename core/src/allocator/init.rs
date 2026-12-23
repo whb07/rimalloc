@@ -141,10 +141,10 @@ fn bind_pal_slow<P: Pal>() {
 /// Lock-free and safe to call before `PROCESS_INIT` touches any `LockWord`.
 ///
 /// Process initialization calls it, and so does every public entry point that
-/// can reach shared state without initializing (configuration, statistics,
-/// collection, thread exit, fork). The allocation and free paths of a thread
-/// that is already initialized are not checked: there the obligation rests on
-/// the embedder alone.
+/// can reach shared state without initializing: thread exit and fork directly,
+/// configuration, statistics and collection through [`prepare`]. The allocation
+/// and free paths of a thread that is already initialized are not checked:
+/// there the obligation rests on the embedder alone.
 #[inline]
 pub(crate) fn check_bound_pal<P: Pal>() {
     if BOUND_PAL_STATE.load(Ordering::Acquire) != PAL_BOUND {
@@ -155,6 +155,22 @@ pub(crate) fn check_bound_pal<P: Pal>() {
     if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
         P::Services::abort();
     }
+}
+
+/// Loads what the rest of the allocator reads without asking the platform: the
+/// options and the memory configuration.
+#[inline]
+fn load_facts<P: Pal>() {
+    options::load::<P>();
+    let _ = os::load_mem_config::<P>();
+}
+
+/// What a public entry point does first if it reads shared state but does not
+/// need an initialized process.
+#[inline]
+pub(crate) fn prepare<P: Pal>() {
+    check_bound_pal::<P>();
+    load_facts::<P>();
 }
 
 #[inline]
@@ -186,6 +202,7 @@ pub fn is_preloading() -> bool {
 fn init_main_heap<P: Pal>() {
     static HEAP_MAIN_INIT: ReentrantOnce = ReentrantOnce::new();
     HEAP_MAIN_INIT.call_once::<P>(|| {
+        options::load::<P>();
         // SAFETY: serialized one-time initialization of the static main heap
         // before any concurrent caller observes `HEAP_MAIN_INIT` as complete.
         unsafe {
@@ -279,6 +296,7 @@ pub unsafe fn process_init<P: Pal>() {
     #[cfg(rimalloc_model_trace)]
     crate::internal::install_trace_thread_id(current_thread_id::<P>);
     OS_PRELOADING.store(false, Ordering::Relaxed);
+    load_facts::<P>();
     unsafe { process_init_inner::<P>() };
     init_main_heap::<P>();
     OPTIONS_POST_INIT.call_once::<P>(options::post_init::<P>);
@@ -341,7 +359,7 @@ pub unsafe fn process_done<P: Pal>() {
     }
 
     unsafe {
-        let destroy_on_exit = options::destroy_on_exit::<P>();
+        let destroy_on_exit = options::destroy_on_exit();
         if destroy_on_exit {
             thread_local::done::<P>();
             (P::HOSTED.remove_exit_hook)();
@@ -351,7 +369,7 @@ pub unsafe fn process_done<P: Pal>() {
         // heap's, which outlives them; fold those into the subprocess either
         // way, so that the exit statistics include them.
         heap_main::<P>().merge_stats_to_subproc();
-        if options::show_stats::<P>() || options::verbose::<P>() {
+        if options::show_stats() || options::verbose() {
             stats::print_subproc::<P>();
         }
         // Only release process-wide TLS keys/indices when the caller opted into
@@ -435,7 +453,7 @@ pub(crate) mod tests {
                     .is_static()
             );
             assert!((*ThreadHeapPtr::new_unchecked(theap).as_ref().random_ptr()).is_initialized());
-            let retain = crate::allocator::options::thread_heap_policy::<P>().page_full_retain();
+            let retain = crate::allocator::options::thread_heap_policy().page_full_retain();
             assert_eq!(
                 ThreadHeapPtr::new_unchecked(theap)
                     .as_ref()

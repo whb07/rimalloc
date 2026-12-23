@@ -189,7 +189,7 @@ pub(crate) fn rounded_alloc_size_typed<P: Pal>(size: RequestedSize) -> usize {
     if sz <= super::LARGE_MAX_OBJ_SIZE {
         bin_block_size(bin_from_padded(padded).as_usize())
     } else {
-        align_up(padded.get(), os::page_size::<P>())
+        align_up(padded.get(), os::load_mem_config::<P>().page_size())
     }
 }
 

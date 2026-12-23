@@ -192,12 +192,12 @@ fn config_setters_and_reserve_os_memory_bounds() {
 
     let prev_eager = Config::eager_commit();
     Config::set_eager_commit(!prev_eager);
-    if rimalloc_core::__raw::os::can_decommit::<P>() && <P as Pal>::Memory::SOURCE.can_reserve() {
+    if rimalloc_core::__raw::os::can_decommit() && <P as Pal>::Memory::SOURCE.can_reserve() {
         assert_eq!(Config::eager_commit(), !prev_eager);
     } else {
         assert!(Config::eager_commit());
         assert_eq!(
-            rimalloc_core::__raw::options::arena_eager_commit::<P>().is_enabled(|| false),
+            rimalloc_core::__raw::options::arena_eager_commit().is_enabled(|| false),
             !prev_eager
         );
     }
@@ -625,7 +625,7 @@ fn committed_bytes_and_purge_delay_regressions() {
     // and tightens its deadline when `purge_delay_ms` is lowered.
     // The block's range mixes a slice purged above with slices never used
     // before, which are counted on first use.
-    if rimalloc_core::__raw::os::can_decommit::<P>() {
+    if rimalloc_core::__raw::os::can_decommit() {
         let purged_bytes = || {
             rimalloc_core::__raw::stats::subproc_snapshot::<P>()
                 .purged

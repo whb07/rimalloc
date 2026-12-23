@@ -235,6 +235,7 @@ fn remote_collection_switches_at_the_compatibility_boundary() {
 #[test]
 fn option_dependent_policy_calls_preserve_fast_read_counts() {
     let _guard = crate::allocator::bench_diagnostics::test_support::lock();
+    crate::allocator::init::prepare::<crate::test_pal::TestPal>();
     crate::allocator::bench_diagnostics::reset_counters();
     let _ = crate::allocator::options::page_candidate_limit();
     let _ = crate::allocator::options::reclaim_on_free_mode();

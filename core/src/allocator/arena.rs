@@ -83,8 +83,9 @@ fn clamp_arena_max_object_size(bytes: usize) -> usize {
     aligned.clamp(ARENA_MIN_OBJ_SIZE, max_limit)
 }
 
-pub(crate) fn arena_max_object_size<P: Pal>() -> usize {
-    clamp_arena_max_object_size(options::arena_max_object_size::<P>())
+#[inline]
+pub(crate) fn arena_max_object_size() -> usize {
+    clamp_arena_max_object_size(options::arena_max_object_size())
 }
 
 pub(crate) fn set_arena_max_object_size<P: Pal>(bytes: usize) {
@@ -405,7 +406,7 @@ impl ArenaRef {
             0
         };
         let mut first_use_of_committed = 0usize;
-        if already_committed > 0 && os::charged_on_first_use::<P>(arena_memid) {
+        if already_committed > 0 && os::charged_on_first_use(arena_memid) {
             if already_committed == slice_count {
                 first_use_of_committed = slice_count - already_dirty;
             } else {
@@ -955,9 +956,9 @@ impl HeapRef<'_> {
         if let Ok(layout) = LayoutRequest::aligned_at(size, alignment, 0, Zeroed::No) {
             let req_size = layout.requested();
             let req_align_raw = layout.alignment().map_or(0, Alignment::get);
-            if !options::disallow_arena_alloc::<P>()
+            if !options::disallow_arena_alloc()
                 && req_size.get() >= ARENA_MIN_OBJ_SIZE
-                && req_size.get() <= arena_max_object_size::<P>()
+                && req_size.get() <= arena_max_object_size()
                 && req_align_raw <= ARENA_SLICE_ALIGN
                 && let Some(slice_count) = SliceCount::from_usize(slices_for_size(req_size.get()))
                 && let Some((p, allocation)) = self.try_alloc_arena::<P>(
@@ -1015,7 +1016,7 @@ impl<'t> HeapToken<'t> {
 
         let bin = bin_from_block_size(block_size);
         alloc_debug_assert!(bin.as_usize() < BIN_COUNT);
-        if !heap_ptr.has_abandoned::<P>(bin, numa_node, match_numa) {
+        if !heap_ptr.has_abandoned(bin, numa_node, match_numa) {
             return None;
         }
 
@@ -1090,10 +1091,9 @@ impl<'t> HeapToken<'t> {
 
         let slice_count_usize = slice_count.get() as usize;
         let alloc_size = size_of_slices(slice_count_usize);
-        let arena_pending = if !options::disallow_arena_alloc::<P>()
+        let arena_pending = if !options::disallow_arena_alloc()
             && !os_align
-            && (!P::Memory::SOURCE.has_os_alloc()
-                || block_size.get() <= arena_max_object_size::<P>())
+            && (!P::Memory::SOURCE.has_os_alloc() || block_size.get() <= arena_max_object_size())
         {
             let Some(heap_ptr) = self.heap() else {
                 alloc_debug_assert!(false);
@@ -1166,11 +1166,12 @@ const fn page_info_size() -> usize {
     align_up(size_of::<Page>(), 16)
 }
 
-fn page_block_start_offset<P: Pal>(block_size: BlockSize, os_align: bool) -> usize {
+#[inline]
+fn page_block_start_offset(block_size: BlockSize, os_align: bool) -> usize {
     page_block_start_offset_with(
         block_size.get(),
         os_align,
-        os::page_size::<P>(),
+        os::page_size(),
         page_info_size(),
     )
 }
@@ -1250,7 +1251,7 @@ impl HeapToken<'_> {
             // SAFETY: `slice_start` is the non-null aligned base of this live OS page.
             (
                 unsafe { PagePtr::new_unchecked(slice_start.cast::<Page>()) },
-                page_block_start_offset::<P>(block_size, os_align),
+                page_block_start_offset(block_size, os_align),
             )
         };
 
@@ -1472,7 +1473,7 @@ impl HeapToken<'_> {
         let commit = slice_count_usize <= slices_for_size(PAGE_MIN_COMMIT_SIZE)
             // Allocator OS configuration is initialized and stable for this
             // policy read during fresh-page selection.
-            || options::page_commit_on_demand::<P>().commits_up_front(os::has_overcommit::<P>());
+            || options::page_commit_on_demand().commits_up_front(os::has_overcommit());
 
         // 3. Fresh local arena page (on single-node, also covers raw OS fallback).
         let primary_scope = if numa_node.is_any() {
@@ -1538,7 +1539,7 @@ impl HeapToken<'_> {
         let block_size_raw = block_size.get();
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
         let os_align = block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN;
-        let info_size = page_block_start_offset::<P>(block_size, os_align);
+        let info_size = page_block_start_offset(block_size, os_align);
         let full_size = info_size.checked_add(block_size_raw)?;
         let slice_count = slices_for_size(full_size);
         let slice_count = SliceCount::from_usize(slice_count)?;
@@ -1574,7 +1575,7 @@ impl HeapToken<'_> {
         block_size: BlockSize,
         numa_node: NumaNode,
     ) -> Option<ArenaPageAllocation<'h>> {
-        let info_size = page_block_start_offset::<P>(block_size, false);
+        let info_size = page_block_start_offset(block_size, false);
         let full_size = info_size.checked_add(block_size.get())?;
         let slice_count = SliceCount::from_usize(slices_for_size(full_size))?;
         let page_uninit = self.alloc_fresh_page::<P>(
@@ -1606,7 +1607,7 @@ impl HeapToken<'_> {
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
         let numa_node = os::effective_numa_node::<P>();
         let over_arena_max =
-            P::Memory::SOURCE.has_os_alloc() && block_size_raw > arena_max_object_size::<P>();
+            P::Memory::SOURCE.has_os_alloc() && block_size_raw > arena_max_object_size();
         let allocation = if block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN || over_arena_max {
             unsafe { self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node) }
         } else if block_size_raw <= SMALL_MAX_OBJ_SIZE {
@@ -1952,7 +1953,7 @@ impl Subproc {
         if prev < THP_ARENA_THRESHOLD {
             core::sync::atomic::fence(Ordering::SeqCst);
         }
-        if !options::thp_policy::<P>().is_enabled() {
+        if !options::thp_policy().is_enabled() {
             return;
         }
         self.arm_thp_arenas::<P>();
@@ -1985,7 +1986,7 @@ pub(crate) fn on_thp_enabled<P: Pal>() {
         return;
     }
     core::sync::atomic::fence(Ordering::SeqCst);
-    if !options::thp_policy::<P>().is_enabled()
+    if !options::thp_policy().is_enabled()
         || ARENA_USED_BYTES.load(Ordering::Relaxed) < THP_ARENA_THRESHOLD
     {
         return;
@@ -2045,6 +2046,8 @@ mod claim_tests {
         use crate::Allocator;
         use crate::internal::atomic::{fork_prepare, fork_reopen};
 
+        // Without arenas, which other tests turn off for a while, there is no slice to claim.
+        let _options = crate::allocator::options::OptionOverrides::<P>::lock();
         let rimalloc = Allocator::<P>::new();
         let (ready, is_ready) = mpsc::channel();
         let (go, may_go) = mpsc::channel::<()>();
@@ -2384,8 +2387,8 @@ mod claim_tests {
             return;
         }
 
-        options::init::<P>();
-        assert!(!options::thp_policy::<P>().is_enabled());
+        options::load::<P>();
+        assert!(!options::thp_policy().is_enabled());
         assert!(!THP_ARMED.load(Ordering::Acquire));
 
         // Ensure at least one real arena exists before crossing the threshold
@@ -2469,6 +2472,8 @@ mod claim_tests {
 
         use crate::allocator::config::MAX_ARENAS;
 
+        crate::allocator::init::prepare::<P>();
+
         const SLICES: usize = 8;
 
         let backing_layout =
@@ -2518,11 +2523,11 @@ mod claim_tests {
             // NUMA-sharded `abandoned_count` avoids scanning Node 2 when only Node 0
             // has abandoned pages, while still spotting foreign pages on fallback.
             let bin = crate::allocator::scalar::Bin::new(1).unwrap();
-            assert!(!heap_ref.has_abandoned::<P>(bin, NumaNode::Node(2), MatchNuma::new(true)));
+            assert!(!heap_ref.has_abandoned(bin, NumaNode::Node(2), MatchNuma::new(true)));
             heap_ref.inc_abandoned_count(bin, NumaNode::Node(0));
-            assert!(heap_ref.has_abandoned::<P>(bin, NumaNode::Node(0), MatchNuma::new(true)));
-            assert!(!heap_ref.has_abandoned::<P>(bin, NumaNode::Node(2), MatchNuma::new(true)));
-            assert!(heap_ref.has_abandoned::<P>(bin, NumaNode::Node(2), MatchNuma::new(false)));
+            assert!(heap_ref.has_abandoned(bin, NumaNode::Node(0), MatchNuma::new(true)));
+            assert!(!heap_ref.has_abandoned(bin, NumaNode::Node(2), MatchNuma::new(true)));
+            assert!(heap_ref.has_abandoned(bin, NumaNode::Node(2), MatchNuma::new(false)));
             heap_ref.dec_abandoned_count(bin, NumaNode::Node(0));
             assert_eq!(heap_ref.abandoned_total(bin), 0);
 

@@ -383,7 +383,7 @@ unsafe fn commit_chunk<P: Pal>(
 ) -> Option<usize> {
     // Both are powers of two. An OS page larger than a chunk is committed once:
     // `Memory::commit` need not preserve what a page already holds.
-    let chunks = (os::page_size::<P>() / PAGE_MAP_COMMIT_CHUNK_BYTES).max(1);
+    let chunks = (os::page_size() / PAGE_MAP_COMMIT_CHUNK_BYTES).max(1);
     let first = PageMapCommitStatus {
         bit_index: align_down(chunk.bit_index, chunks),
         ..chunk
@@ -406,9 +406,9 @@ fn address_bits<P: Pal>() -> usize {
     let configured = if P::Memory::ADDRESS_BASE {
         None
     } else {
-        options::max_va_bits::<P>(MAX_VA_BITS)
+        options::max_va_bits(MAX_VA_BITS)
     };
-    let vbits = configured.unwrap_or_else(|| os::virtual_address_bits::<P>().min(MAX_VA_BITS));
+    let vbits = configured.unwrap_or_else(|| os::virtual_address_bits().min(MAX_VA_BITS));
     vbits.max(PAGE_MAP_SUB_SHIFT + ARENA_SLICE_SHIFT)
 }
 
@@ -418,10 +418,10 @@ const fn top_level_count(vbits: usize) -> usize {
 }
 
 /// The size of the page map's top level for `vbits` address bits.
-fn top_level_size<P: Pal>(vbits: usize) -> usize {
+fn top_level_size(vbits: usize) -> usize {
     align_up(
         top_level_count(vbits) * core::mem::size_of::<Submap>(),
-        os::page_size::<P>(),
+        os::page_size(),
     )
 }
 
@@ -429,12 +429,12 @@ fn top_level_size<P: Pal>(vbits: usize) -> usize {
 /// cover a range of `len` bytes: the map itself while it does not exist, and
 /// a submap for each top-level entry the range can touch.
 pub fn reserve_bound<P: Pal>(len: usize) -> usize {
-    let os_page_size = os::page_size::<P>();
+    let os_page_size = os::page_size();
     // Each request is rounded as the platform layer rounds it, and may start
     // on the next page boundary.
-    let request = |size: usize| align_up(os::round_up_alloc_size::<P>(size), os_page_size);
+    let request = |size: usize| align_up(os::round_up_alloc_size(size), os_page_size);
     let top = if PAGE_MAP.load(Ordering::Acquire) == empty_top() {
-        request(top_level_size::<P>(address_bits::<P>()) + PAGE_MAP_SUB_SIZE)
+        request(top_level_size(address_bits::<P>()) + PAGE_MAP_SUB_SIZE)
     } else {
         0
     };
@@ -463,11 +463,10 @@ pub unsafe fn init<P: Pal>() -> bool {
     let count = top_level_count(vbits);
     alloc_debug_assert!(count <= PAGE_MAP_MAX_COUNT);
 
-    let page_map_size = top_level_size::<P>(vbits);
+    let page_map_size = top_level_size(vbits);
     let submap_size = PAGE_MAP_SUB_SIZE;
     let reserve_size = page_map_size + submap_size;
-    let commit =
-        page_map_size <= 64 * KIB || options::page_map_commit::<P>() || os::has_overcommit::<P>();
+    let commit = page_map_size <= 64 * KIB || options::page_map_commit() || os::has_overcommit();
 
     let Some(alloc) = (unsafe {
         os::alloc_aligned::<P>(

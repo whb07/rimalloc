@@ -55,7 +55,12 @@ pub(super) unsafe fn memalign(alignment: usize, size: usize) -> *mut c_void {
 /// mimalloc-compatible free APIs.
 #[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 pub(super) unsafe fn valloc(size: usize) -> *mut c_void {
-    unsafe { memalign(rimalloc_core::__raw::os::page_size::<P>(), size) }
+    unsafe {
+        memalign(
+            rimalloc_core::__raw::os::load_mem_config::<P>().page_size(),
+            size,
+        )
+    }
 }
 
 /// # Safety
@@ -64,7 +69,7 @@ pub(super) unsafe fn valloc(size: usize) -> *mut c_void {
 /// mimalloc-compatible free APIs.
 #[cfg(any(test, rimalloc_export_libc_aliases))]
 pub(super) unsafe fn pvalloc(size: usize) -> *mut c_void {
-    let psize = rimalloc_core::__raw::os::page_size::<P>();
+    let psize = rimalloc_core::__raw::os::load_mem_config::<P>().page_size();
     debug_assert!(psize.is_power_of_two());
     let mask = psize - 1;
     let Some(asize) = size.max(1).checked_add(mask).map(|v| v & !mask) else {
@@ -139,7 +144,7 @@ mod tests {
 
     #[test]
     fn pvalloc_zero_allocates_one_page_and_overflow_sets_enomem() {
-        let psize = rimalloc_core::__raw::os::page_size::<P>();
+        let psize = rimalloc_core::__raw::os::load_mem_config::<P>().page_size();
         let p = unsafe { pvalloc(0) };
         assert!(!p.is_null());
         assert_eq!((p as usize) % psize, 0);

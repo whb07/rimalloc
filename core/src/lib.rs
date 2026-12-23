@@ -176,7 +176,7 @@ pub mod __raw {
     pub mod os {
         pub use crate::allocator::os::{
             alloc_aligned, alloc_aligned_at_offset, can_decommit, can_use_large_page, commit, free,
-            has_overcommit, page_size, secure_guard_page_size, set_secure_guard_at, zalloc,
+            has_overcommit, load_mem_config, page_size, secure_guard_page_size, set_secure_guard_at, zalloc,
         };
     }
 

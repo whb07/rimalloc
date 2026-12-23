@@ -174,11 +174,12 @@ impl LivePtr<'_> {
 impl LiveBlock<'_> {
     /// The usable size of the allocation, excluding its padding or its
     /// trailing guard page as applicable.
-    pub fn usable_size<P: Pal>(self) -> UsableSize {
+    #[inline]
+    pub fn usable_size(self) -> UsableSize {
         let page = self.page();
         if self.is_guarded() {
             let bsize = page.block_size().get();
-            let os_page_size = os::page_size::<P>();
+            let os_page_size = os::page_size();
             return UsableSize::new(bsize.saturating_sub(os_page_size));
         }
         if !PADDING_ENABLED {
@@ -211,7 +212,7 @@ impl LiveBlock<'_> {
     fn account_and_track_free_unchecked_padding<P: Pal>(self) {
         self.page().record_free_stat::<P>();
         if TRACK_ENABLED {
-            let usable = self.usable_size::<P>().get();
+            let usable = self.usable_size().get();
             let poison_size = self.page().block_size().get();
             // SAFETY: the block's own bytes, which its owner is giving back.
             unsafe {
@@ -368,7 +369,7 @@ impl ForeignPage {
         let live = unsafe { LiveBlock::new_unchecked(page_ptr, bp, was_guarded) };
         live.account_and_track_free::<P>();
         if !TRACK_ENABLED && DEBUG_MODE && !was_guarded {
-            let dbgsize = live.usable_size::<P>().get().min(MIB);
+            let dbgsize = live.usable_size().get().min(MIB);
             // SAFETY: the block's own bytes, which its owner is giving back.
             unsafe {
                 pal::memset_fast::<P>(block.cast::<u8>(), DEBUG_FREED_BYTE, dbgsize);
@@ -450,7 +451,7 @@ impl<'a> LocatedPtr<'a> {
         }
 
         let bsize = page.block_size().get();
-        let psize = os::page_size::<P>();
+        let psize = os::page_size();
         alloc_debug_assert!(bsize > psize);
         if page.memid().is_pinned() {
             return;
@@ -477,8 +478,8 @@ impl<'a> LocatedPtr<'a> {
 
     /// The usable size of the allocation from this pointer on.
     #[inline(always)]
-    pub fn usable_size<P: Pal>(self) -> UsableSize {
-        let size = self.live_block().usable_size::<P>();
+    pub fn usable_size(self) -> UsableSize {
+        let size = self.live_block().usable_size();
         let adjust = self.offset().0;
         if adjust == 0 {
             return size;
@@ -624,7 +625,7 @@ pub(crate) unsafe fn validate_pointer<'a, P: Pal>(
     if (DEBUG_MODE || cfg!(feature = "secure"))
         && !p.addr().is_multiple_of(INTPTR_SIZE)
         && !unsafe { page_ptr.as_live().has_interior_pointers() }
-        && !options::guarded_precise::<P>()
+        && !options::guarded_precise()
     {
         error_message::<P>(
             DiagnosticError::InvalidInput,
@@ -996,7 +997,7 @@ unsafe fn macos_classify_allocation<P: Pal>(p: *const c_void) -> Option<usize> {
     // or reallocated by another thread the two reads below race (above).
     let live =
         unsafe { LivePtr::new_unchecked(page, UserPtr::new_unchecked(p.cast::<u8>().cast_mut())) };
-    let (block, usable) = live.block_and_usable_size::<P>();
+    let (block, usable) = live.block_and_usable_size();
     if !live.page().has_interior_pointers() && block.as_ptr().cast_const() != p.cast() {
         return None;
     }
@@ -1070,14 +1071,14 @@ unsafe fn route_usable_size<P: Pal>(p: *const c_void, msg: &'static str) -> usiz
         let live = unsafe {
             LivePtr::new_unchecked(page, UserPtr::new_unchecked(p.cast::<u8>().cast_mut()))
         };
-        return live.usable_size::<P>().get();
+        return live.usable_size().get();
     }
     // SAFETY: the caller provides the conditional live-allocation and
     // diagnostic-string obligations required by pointer validation; page-map
     // and allocation metadata remain stable throughout this query.
     let lookup = unsafe { validate_pointer::<P>(p.cast_mut(), msg) };
     match lookup {
-        PointerLookup::Valid(located) => located.usable_size::<P>().get(),
+        PointerLookup::Valid(located) => located.usable_size().get(),
         _ => 0,
     }
 }
@@ -1113,14 +1114,13 @@ impl LivePtr<'_> {
     /// pointer to the end of its allocation (`None` if the pointer is past the
     /// usable end).
     #[inline]
-    fn block_and_usable_size<P: Pal>(&self) -> (BlockPtr, Option<UsableSize>) {
+    fn block_and_usable_size(&self) -> (BlockPtr, Option<UsableSize>) {
         let block = self.block_start();
         let user = self.user();
         // SAFETY: the block's first word is part of the live allocation.
         let guarded = unsafe { block.is_guarded(user) };
         // SAFETY: `block` starts the allocation the pointer is in.
-        let size =
-            unsafe { LiveBlock::new_unchecked(self.page(), block, guarded) }.usable_size::<P>();
+        let size = unsafe { LiveBlock::new_unchecked(self.page(), block, guarded) }.usable_size();
         let usable = user
             .as_ptr()
             .addr()
@@ -1130,7 +1130,8 @@ impl LivePtr<'_> {
     }
 
     /// The usable bytes from the pointer to the end of its allocation.
-    pub fn usable_size<P: Pal>(self) -> UsableSize {
+    #[inline]
+    pub fn usable_size(self) -> UsableSize {
         if !self.page().has_interior_pointers() {
             // SAFETY: on a page without interior pointers a live allocation
             // starts at its block, and is not guarded (a guarded allocation
@@ -1142,9 +1143,9 @@ impl LivePtr<'_> {
                     false,
                 )
             };
-            return block.usable_size::<P>();
+            return block.usable_size();
         }
-        match self.block_and_usable_size::<P>().1 {
+        match self.block_and_usable_size().1 {
             Some(usable) => usable,
             None => {
                 alloc_debug_assert!(false);

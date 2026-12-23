@@ -6,7 +6,7 @@
 //! allocator reads it. `Subproc` points to it so that the linker keeps it.
 #![deny(unsafe_code)]
 
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use crate::allocator::block::atomic::ThreadFreeWord;
 use crate::allocator::config::{
@@ -75,7 +75,8 @@ pub(crate) use fields;
 pub(crate) struct OptionEntry {
     name: &'static u8,
     name_len: usize,
-    default: i64,
+    /// Written when the options are loaded: some defaults depend on the platform.
+    default: AtomicI64,
 }
 
 impl OptionEntry {
@@ -83,8 +84,12 @@ impl OptionEntry {
         Self {
             name: &name.as_bytes()[0],
             name_len: name.len(),
-            default,
+            default: AtomicI64::new(default),
         }
+    }
+
+    pub(crate) fn set_default(&self, default: i64) {
+        self.default.store(default, Ordering::Relaxed);
     }
 }
 

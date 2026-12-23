@@ -11,6 +11,7 @@ pub(crate) use diagnostics::debug_assert_fail_handler;
 pub(crate) use diagnostics::write_diagnostic_message;
 pub use diagnostics::{assert_fail, error_message, print, verbose_message, warning_message};
 pub use storage::OptionOverrides;
+pub(crate) use storage::load;
 #[cfg(rimalloc_inspect)]
 pub(crate) use storage::{OPTION_ENTRIES, OPTION_VALUES};
 pub use typed::arena_eager_commit;
@@ -84,31 +85,17 @@ fn guarded_sampling_enabled<P: crate::pal::Pal>() -> bool {
 }
 
 #[inline(never)]
-pub fn init<P: crate::pal::Pal>() {
-    // Configure warning throttle before parsing other options (including
-    // `MaxErrors`, whose env parsing can emit a warning) so `max_warnings = 0`
-    // suppresses startup env-parsing warnings.
-    diagnostics::configure_warning_limit(OptionId::MaxWarnings.get::<P>());
-    diagnostics::configure_error_limit(OptionId::MaxErrors.get::<P>());
-
-    for option in storage::all_options() {
-        let _ = option.get::<P>();
-    }
-
+pub(crate) fn post_init<P: crate::pal::Pal>() {
     // Only a guarded build places guard pages, so only it needs small OS pages.
     // `options::effective_allow_large_os_pages()` enforces the runtime suppression
     // uniformly for both startup env and later `Config::set_allow_large_os_pages`.
-    if guarded_sampling_enabled::<P>() && allow_large_os_pages::<P>() {
+    if guarded_sampling_enabled::<P>() && allow_large_os_pages() {
         warning_message::<P>(format_args!(
             "option 'allow_large_os_pages' is disabled to allow for guarded objects\n"
         ));
     }
-}
-
-#[inline(never)]
-pub(crate) fn post_init<P: crate::pal::Pal>() {
     diagnostics::add_stderr_output::<P>();
-    if OptionId::Verbose.is_enabled::<P>() {
+    if OptionId::Verbose.is_enabled() {
         print::<P>();
     }
 }
@@ -159,7 +146,7 @@ mod tests {
     fn effective_allow_large_os_pages_enforces_platform_and_guarded_capability() {
         let mut options = OptionOverrides::<P>::lock();
         options.set_enabled(OptionId::AllowLargeOsPages, true);
-        assert!(allow_large_os_pages::<P>());
+        assert!(allow_large_os_pages());
 
         #[cfg(feature = "guarded")]
         {

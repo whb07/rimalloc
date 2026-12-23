@@ -707,7 +707,6 @@ impl<P: Pal> Allocator<P> {
     /// thread (`force = true` performs eager purging of idle arena slices).
     #[inline]
     pub fn collect(&self, force: bool) {
-        init::check_bound_pal::<P>();
         // SAFETY: safe to invoke on any live thread.
         unsafe { thread_heap::collect::<P>(force) };
     }
@@ -993,7 +992,7 @@ impl Stats {
     /// Captures a point-in-time snapshot of process-wide allocator statistics.
     #[inline]
     pub fn capture<P: Pal>() -> Self {
-        init::check_bound_pal::<P>();
+        init::prepare::<P>();
         #[inline]
         const fn clamp_u64(v: i64) -> u64 {
             if v <= 0 { 0 } else { v as u64 }
@@ -1043,14 +1042,14 @@ impl<P: Pal> Config<P> {
     #[inline]
     #[must_use]
     pub fn purge_delay_ms() -> i64 {
-        init::check_bound_pal::<P>();
-        options::purge_delay_ms::<P>()
+        init::prepare::<P>();
+        options::purge_delay_ms()
     }
 
     /// Sets the purge delay in milliseconds (`0` = immediate, `< 0` = disabled).
     #[inline]
     pub fn set_purge_delay_ms(delay_ms: i64) {
-        init::check_bound_pal::<P>();
+        init::prepare::<P>();
         options::OptionId::PurgeDelay.set::<P>(delay_ms);
         arena::on_purge_delay_changed::<P>();
     }
@@ -1067,7 +1066,7 @@ impl<P: Pal> Config<P> {
     /// Forces eager commit on or off, replacing the platform default.
     #[inline]
     pub fn set_eager_commit(enable: bool) {
-        init::check_bound_pal::<P>();
+        init::prepare::<P>();
         options::OptionId::ArenaEagerCommit.set_enabled::<P>(enable);
     }
 
@@ -1075,14 +1074,14 @@ impl<P: Pal> Config<P> {
     #[inline]
     #[must_use]
     pub fn allow_large_os_pages() -> bool {
-        init::check_bound_pal::<P>();
-        options::allow_large_os_pages::<P>()
+        init::prepare::<P>();
+        options::allow_large_os_pages()
     }
 
     /// Enables or disables explicit large OS pages.
     #[inline]
     pub fn set_allow_large_os_pages(enable: bool) {
-        init::check_bound_pal::<P>();
+        init::prepare::<P>();
         options::OptionId::AllowLargeOsPages.set_enabled::<P>(enable);
     }
 
@@ -1090,14 +1089,14 @@ impl<P: Pal> Config<P> {
     #[inline]
     #[must_use]
     pub fn allow_thp() -> bool {
-        init::check_bound_pal::<P>();
-        options::thp_policy::<P>().is_enabled()
+        init::prepare::<P>();
+        options::thp_policy().is_enabled()
     }
 
     /// Enables or disables transparent huge pages.
     #[inline]
     pub fn set_allow_thp(enable: bool) {
-        init::check_bound_pal::<P>();
+        init::prepare::<P>();
         options::OptionId::AllowThp.set_enabled::<P>(enable);
         if enable {
             arena::on_thp_enabled::<P>();
@@ -1108,14 +1107,14 @@ impl<P: Pal> Config<P> {
     #[inline]
     #[must_use]
     pub fn show_errors() -> bool {
-        init::check_bound_pal::<P>();
-        options::show_errors::<P>()
+        init::prepare::<P>();
+        options::show_errors()
     }
 
     /// Enables or disables diagnostic error output.
     #[inline]
     pub fn set_show_errors(enable: bool) {
-        init::check_bound_pal::<P>();
+        init::prepare::<P>();
         options::OptionId::ShowErrors.set_enabled::<P>(enable);
     }
 
@@ -1123,14 +1122,14 @@ impl<P: Pal> Config<P> {
     #[inline]
     #[must_use]
     pub fn show_stats_on_exit() -> bool {
-        init::check_bound_pal::<P>();
-        options::show_stats::<P>()
+        init::prepare::<P>();
+        options::show_stats()
     }
 
     /// Enables or disables process-exit statistics output.
     #[inline]
     pub fn set_show_stats_on_exit(enable: bool) {
-        init::check_bound_pal::<P>();
+        init::prepare::<P>();
         options::OptionId::ShowStats.set_enabled::<P>(enable);
     }
 
@@ -1141,7 +1140,7 @@ impl<P: Pal> Config<P> {
         commit: bool,
         allow_large: bool,
     ) -> Result<(), AllocError> {
-        init::check_bound_pal::<P>();
+        init::prepare::<P>();
         arena::reserve_os_memory::<P>(bytes, commit, allow_large)
     }
 
@@ -1152,8 +1151,8 @@ impl<P: Pal> Config<P> {
     #[inline]
     #[must_use]
     pub fn arena_max_object_size() -> usize {
-        init::check_bound_pal::<P>();
-        arena::arena_max_object_size::<P>()
+        init::prepare::<P>();
+        arena::arena_max_object_size()
     }
 
     /// Sets the maximum allocation size, in bytes, served from arenas.
@@ -1162,7 +1161,7 @@ impl<P: Pal> Config<P> {
     /// rounded up to the 64 KiB arena slice granularity.
     #[inline]
     pub fn set_arena_max_object_size(bytes: usize) {
-        init::check_bound_pal::<P>();
+        init::prepare::<P>();
         arena::set_arena_max_object_size::<P>(bytes);
     }
 }

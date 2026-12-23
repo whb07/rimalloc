@@ -20,6 +20,7 @@ fn aligned_ptr(storage: &mut [u8], alignment: usize) -> *mut u8 {
 
 #[test]
 fn os_commit_no_effective_range_reports_success_without_zeroing() {
+    crate::allocator::init::prepare::<P>();
     // SAFETY: null and empty input is the documented no-op case; default OS
     // configuration and subprocess statistics remain live for the call.
     let result = unsafe { commit::<P>(ptr::null_mut(), 0) };
@@ -477,6 +478,7 @@ fn prop_os_free_backing_range_tracks_uncommitted_tail_pages() {
 
 #[test]
 fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
+    crate::allocator::init::prepare::<P>();
     #[cfg(not(miri))]
     {
         const CHILD_ENV: &str = "RIMALLOC_THP_PROBE_TEST_CHILD";
@@ -485,7 +487,7 @@ fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
             "allocator::os::tests::allow_thp_dynamic_toggle_updates_minimal_purge_size";
 
         if std::env::var_os(CHILD_ENV).is_none() {
-            let host_has_thp = mem_config::<P>().has_transparent_huge_pages();
+            let host_has_thp = mem_config().has_transparent_huge_pages();
             let current_exe = std::env::current_exe().expect("current test executable path");
             let status = std::process::Command::new(current_exe)
                 .arg("--exact")
@@ -503,28 +505,28 @@ fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
             return;
         }
 
-        // Fresh process with `RIMALLOC_ALLOW_THP=0`: `P::Memory::mem_config::<P>()` must still
+        // Fresh process with `RIMALLOC_ALLOW_THP=0`: `P::Memory::mem_config()` must still
         // probe host THP support so toggling `AllowThp` later takes effect.
-        assert!(!crate::allocator::options::thp_policy::<P>().is_enabled());
+        assert!(!crate::allocator::options::thp_policy().is_enabled());
         let expected_host_thp = std::env::var_os(EXPECT_THP_ENV).as_deref() == Some("1".as_ref());
-        let cfg = mem_config::<P>();
+        let cfg = mem_config();
         assert_eq!(cfg.has_transparent_huge_pages(), expected_host_thp);
     }
 
-    let cfg = mem_config::<P>();
+    let cfg = mem_config();
     let mut options = crate::allocator::options::OptionOverrides::<P>::lock();
     options.set(crate::allocator::options::OptionId::MinimalPurgeSize, 0);
     options.set(crate::allocator::options::OptionId::AllowThp, 0);
-    assert_eq!(minimal_purge_size::<P>(), cfg.page_size());
+    assert_eq!(minimal_purge_size(), cfg.page_size());
 
     // The test platform reports huge pages of a known size, so the THP-sized
     // purge is checked on every host.
     assert!(cfg.has_transparent_huge_pages());
     assert_eq!(cfg.large_page_size(), crate::test_pal::LARGE_PAGE_SIZE);
     options.set(crate::allocator::options::OptionId::AllowThp, 1);
-    assert_eq!(minimal_purge_size::<P>(), cfg.page_size());
+    assert_eq!(minimal_purge_size(), cfg.page_size());
     options.set(crate::allocator::options::OptionId::AllowThp, 2);
-    assert_eq!(minimal_purge_size::<P>(), cfg.large_page_size());
+    assert_eq!(minimal_purge_size(), cfg.large_page_size());
 }
 
 /// A platform whose `mem_config` breaks a geometry rule stops at the
@@ -711,6 +713,7 @@ fn platform_decommit_refusal_and_donated_memory_are_tolerated() {
         }
         Ok("donated") => {
             type Q = RefusingPal<false>;
+            crate::allocator::init::prepare::<Q>();
             let stats = subproc_stats();
             stats.reserved.increase(4096);
             let page = std::alloc::Layout::from_size_align(4096, 4096).unwrap();
@@ -888,8 +891,10 @@ fn use_numa_nodes_env_caps_but_never_exceeds_host_topology() {
         if !is_child_running("RIMALLOC_NUMA_CAP_TEST_CHILD", TEST, &envs) {
             continue;
         }
+        // SAFETY: idempotent; this process runs one test.
+        unsafe { crate::allocator::init::process_init::<P>() };
         if std::env::var("RIMALLOC_USE_NUMA_NODES").as_deref() == Ok("1") {
-            assert_eq!(super::numa_node_count::<P>(), 1);
+            assert_eq!(super::numa_node_count(), 1);
             assert_eq!(super::effective_numa_node::<P>(), NumaNode::Any);
         } else {
             // Memory-only nodes are nobody's home, so the count can be lower
@@ -903,7 +908,7 @@ fn use_numa_nodes_env_caps_but_never_exceeds_host_topology() {
                 numa.nearest_node,
             )
             .count();
-            assert_eq!(super::numa_node_count::<P>(), expected);
+            assert_eq!(super::numa_node_count(), expected);
             assert!(expected >= 1 && expected <= host_count.min(8));
         }
         return;
@@ -935,9 +940,9 @@ fn is_two_node_child(test: &str, reclaim_on_free: &str) -> bool {
 /// The process runs one test, and no other thread is using the allocator.
 #[cfg(not(miri))]
 unsafe fn pretend_to_run_on_node(node: u8) {
-    let _ = numa_node_count::<P>();
-    // SAFETY: the topology is initialized (above), so this is the only access.
+    // SAFETY: the topology is initialized first, so this is the only access.
     unsafe {
+        crate::allocator::init::process_init::<P>();
         *NUMA_TOPOLOGY.value.as_ptr() = NumaTopology {
             count: 2,
             home: [node; 256],

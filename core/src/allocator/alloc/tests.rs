@@ -13,7 +13,7 @@ fn calloc_layout_multiplies_zeroes_and_rejects_overflow() {
 #[test]
 fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
     unsafe { crate::allocator::init::process_init::<P>() };
-    let os_page = crate::allocator::os::page_size::<P>();
+    let os_page = crate::allocator::os::page_size();
     assert!(os_page >= 4096 && os_page.is_power_of_two());
     let mut prev = 0usize;
     for req in [

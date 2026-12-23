@@ -125,7 +125,7 @@ fn guarded_precise_does_not_bypass_alignment_check_outside_guarded_builds() {
         return;
     }
     let _options = quiet_expected_errors();
-    assert!(!crate::allocator::options::guarded_precise::<P>());
+    assert!(!crate::allocator::options::guarded_precise());
     let layout = core::alloc::Layout::from_size_align(64, 8).unwrap();
     let ptr = crate::Allocator::<P>::new().allocate(layout).unwrap();
     // SAFETY: `ptr` is a live 64-byte block; `byte_add(1)` stays within the block

@@ -57,7 +57,7 @@ impl GuardedBlock {
         let block_size = page.block_size().get();
         // SAFETY: allocator initialization keeps this nonzero OS-page configuration
         // frozen and readable for the guarded allocation operation.
-        let os_page_size = os::page_size::<P>();
+        let os_page_size = os::page_size();
         alloc_debug_assert!(block_size >= obj_size + os_page_size + size_of::<Block>());
         if block_size < obj_size + os_page_size + size_of::<Block>() {
             // SAFETY: failed geometry consumes this unpublished guarded block by
@@ -124,9 +124,9 @@ impl HeapToken<'_> {
 
         // SAFETY: allocator initialization keeps this nonzero OS-page configuration
         // frozen and readable for guarded allocation.
-        let os_page_size = os::page_size::<P>();
+        let os_page_size = os::page_size();
         let effective = size.max(RequestedSize::MIN_ZERO_SIZE);
-        let precise = options::guarded_precise::<P>();
+        let precise = options::guarded_precise();
         let obj_size = if precise {
             effective
         } else {

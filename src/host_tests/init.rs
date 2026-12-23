@@ -5,7 +5,7 @@ use crate::pal::ActivePal as P;
 #[test]
 fn process_init_initializes_large_page_config() {
     unsafe { rimalloc_core::__raw::init::process_init::<P>() };
-    assert!(rimalloc_core::__raw::os::can_use_large_page::<P>(
+    assert!(rimalloc_core::__raw::os::can_use_large_page(
         1 << 30,
         2 << 20
     ));

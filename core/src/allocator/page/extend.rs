@@ -160,7 +160,7 @@ impl ThreadHeapLocal<'_> {
             );
             if needed_commit > committed.get() {
                 alloc_debug_assert!(
-                    (needed_commit - committed.get()).is_multiple_of(os::page_size::<P>())
+                    (needed_commit - committed.get()).is_multiple_of(os::page_size())
                 );
                 // SAFETY: this coherent commit-and-publication epoch covers a page-backed range derived
                 // from the stable slice geometry. OS configuration, current-subprocess accounting, and

@@ -1384,6 +1384,7 @@ impl ThreadHeapPtr {
 /// Must be called only after allocator process/thread initialization has made
 /// the default thread heap accessible.
 pub unsafe fn collect<P: Pal>(force: bool) {
+    crate::allocator::init::prepare::<P>();
     unsafe {
         default_theap::<P>().collect::<P>(force);
     }

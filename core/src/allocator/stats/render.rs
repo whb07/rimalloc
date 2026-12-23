@@ -326,7 +326,7 @@ pub fn print<P: Pal>(stats: &LocalStats) {
         out.print(format_args!(
             "  {:<10}: {:>5}\n",
             "numa nodes",
-            usize::from(os::numa_node_count::<P>())
+            usize::from(os::numa_node_count())
         ));
         process_info_print_out(out);
     }

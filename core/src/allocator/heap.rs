@@ -422,7 +422,7 @@ impl HeapMeta {
     /// checks only the NUMA buckets that could hold a matching arena so idle
     /// abandoned pages on other sockets never trigger remote arena scans.
     #[inline]
-    pub(crate) fn has_abandoned<P: Pal>(
+    pub(crate) fn has_abandoned(
         &self,
         bin: Bin,
         numa_node: NumaNode,
@@ -432,7 +432,7 @@ impl HeapMeta {
             self.abandoned_count[bucket][bin.as_usize()].load(Ordering::Relaxed) != 0
         };
         match numa_node {
-            NumaNode::Any if os::numa_node_count::<P>() <= 1 => any_in(NUMA_ABANDONED_ANY_BUCKET),
+            NumaNode::Any if os::numa_node_count() <= 1 => any_in(NUMA_ABANDONED_ANY_BUCKET),
             NumaNode::Any => (0..NUMA_ABANDONED_BUCKETS).any(any_in),
             NumaNode::Node(_) if match_numa.get() => {
                 any_in(Self::abandoned_bucket(numa_node)) || any_in(NUMA_ABANDONED_ANY_BUCKET)
@@ -716,7 +716,7 @@ unsafe fn unguard_remaining_page_blocks<P: Pal>(page: HeldPage<'_>) {
         return;
     }
     let block_size = page.block_size().get();
-    if block_size <= os::page_size::<P>() {
+    if block_size <= os::page_size() {
         return;
     }
     let handed_out = block_size * page.capacity().as_usize();

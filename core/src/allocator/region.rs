@@ -52,7 +52,7 @@ impl CarveState {
             return None;
         }
         let cursor = self.cursor.load(Ordering::Relaxed);
-        let page = os::page_size::<P>();
+        let page = os::page_size();
         let start = cursor.addr().checked_next_multiple_of(align.max(page))?;
         let end = start.checked_add(size)?;
         if end > self.end.load(Ordering::Relaxed) {
@@ -132,7 +132,7 @@ pub(crate) unsafe fn add_region<P: Pal>(start: NonNull<u8>, len: usize, is_zero:
         return false;
     };
 
-    let min_arena = os::arena_min_size::<P>();
+    let min_arena = os::arena_min_size();
     let fixed_region = !P::Memory::SOURCE.has_os_alloc();
     let _guard = REGION_LOCK.lock::<P>();
     let arena_end = end & !(ARENA_SLICE_ALIGN - 1);
@@ -155,7 +155,7 @@ pub(crate) unsafe fn add_region<P: Pal>(start: NonNull<u8>, len: usize, is_zero:
     // into caller memory.
     if !page_map::can_cover_range::<P>(start.as_ptr(), end - begin)
         || !arena::has_arena_slot_available()
-        || !arena::can_manage_region_span::<P>(arena_end - min_post_reserve_begin)
+        || !arena::can_manage_region_span(arena_end - min_post_reserve_begin)
     {
         return false;
     }
@@ -168,7 +168,7 @@ pub(crate) unsafe fn add_region<P: Pal>(start: NonNull<u8>, len: usize, is_zero:
 
     mapped
         && aligned_arena_begin(arena_begin).is_some_and(|mut arena_begin| {
-            let max_arena = arena::max_slice_count::<P>() * ARENA_SLICE_SIZE;
+            let max_arena = arena::max_slice_count() * ARENA_SLICE_SIZE;
             let mut registered_any = false;
             loop {
                 let chunk_len = (arena_end - arena_begin).min(max_arena);

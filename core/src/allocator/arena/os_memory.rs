@@ -121,7 +121,7 @@ impl Subproc {
             return Err(crate::AllocError);
         }
 
-        let Some(mut arena_reserve) = options::arena_reserve::<P>() else {
+        let Some(mut arena_reserve) = options::arena_reserve() else {
             return Err(crate::AllocError);
         };
 
@@ -131,7 +131,7 @@ impl Subproc {
         arena_reserve = align_up(arena_reserve, ARENA_SLICE_SIZE);
         arena_reserve = scaled_arena_reserve(arena_reserve, arena_count);
 
-        let min_reserve = os::arena_min_size::<P>();
+        let min_reserve = os::arena_min_size();
         let small_meta_headroom = ARENA_SLICE_SIZE * 4;
         // Compact small-arena reservations (`min_reserve < 32 MiB`) only apply when
         // `req_size + info_slices` fits inside Chunk 0 (`<= 32 MiB`). Requests that
@@ -150,7 +150,7 @@ impl Subproc {
         }
 
         // SAFETY: arenas are reserved after the OS configuration is initialized.
-        let max_reserve = size_of_slices(max_slice_count::<P>());
+        let max_reserve = size_of_slices(max_slice_count());
         if arena_reserve < min_reserve {
             arena_reserve = min_reserve;
         } else if arena_reserve > max_reserve {
@@ -214,14 +214,13 @@ impl Subproc {
             .ok_or(crate::AllocError)?;
         // Match the rounded size that `os::alloc_aligned` will map and charge
         // so overcommit pre-adjust, registration, and rollback stay balanced.
-        let size = os::round_up_alloc_size::<P>(size);
+        let size = os::round_up_alloc_size(size);
         // SAFETY: `reserve_os_memory` initializes the process, and with it the OS configuration.
-        if size < os::arena_min_size::<P>() || size > size_of_slices(max_slice_count::<P>()) {
+        if size < os::arena_min_size() || size > size_of_slices(max_slice_count()) {
             return Err(crate::AllocError);
         }
-        let effective_commit =
-            commit || !os::can_decommit::<P>() || !P::Memory::SOURCE.can_reserve();
-        let adjust = os::has_overcommit::<P>() && effective_commit;
+        let effective_commit = commit || !os::can_decommit() || !P::Memory::SOURCE.can_reserve();
+        let adjust = os::has_overcommit() && effective_commit;
         if adjust {
             // Pre-adjust before `os_alloc_aligned` so its initial commit charge
             // does not spike `committed.peak` on overcommit OSes; slices are charged
@@ -239,7 +238,7 @@ impl Subproc {
         let start = alloc.as_ptr();
         let memid = alloc.memid;
         // Keep the pre-adjustment only for an arena charged on first use.
-        let deferred_overcommit = adjust && os::charged_on_first_use::<P>(memid);
+        let deferred_overcommit = adjust && os::charged_on_first_use(memid);
         if adjust && !deferred_overcommit {
             self.stats().committed.adjust_increase(size);
         }
@@ -315,9 +314,9 @@ impl Subproc {
             return false;
         };
 
-        let min_arena_size = os::arena_min_size::<P>();
-        let slice_count = arena_slice_count::<P>(size);
-        if slice_count > max_slice_count::<P>() {
+        let min_arena_size = os::arena_min_size();
+        let slice_count = arena_slice_count(size);
+        if slice_count > max_slice_count() {
             warning_message::<P>(format_args!(
                 "cannot use OS memory since it is too large for one arena (size {} MiB)\n",
                 size / MIB
@@ -345,8 +344,8 @@ impl Subproc {
 
 /// How many slices an arena in `size` bytes gets. Whole bitmap chunks, unless
 /// the platform allows arenas smaller than one.
-fn arena_slice_count<P: Pal>(size: usize) -> usize {
-    let granularity = if os::arena_min_size::<P>() < ARENA_MIN_SIZE {
+fn arena_slice_count(size: usize) -> usize {
+    let granularity = if os::arena_min_size() < ARENA_MIN_SIZE {
         1
     } else {
         BCHUNK_BITS
@@ -369,10 +368,10 @@ pub(crate) fn has_arena_slot_available() -> bool {
 /// Whether an already-slice-aligned span of `size` bytes can form at least one
 /// valid arena: `register_managed_arena` accepts it, and it has slices left
 /// after its own metadata.
-pub(crate) fn can_manage_region_span<P: Pal>(size: usize) -> bool {
-    let first_chunk = size.min(size_of_slices(max_slice_count::<P>()));
-    let slice_count = arena_slice_count::<P>(first_chunk);
-    if size_of_slices(slice_count) < os::arena_min_size::<P>() {
+pub(crate) fn can_manage_region_span(size: usize) -> bool {
+    let first_chunk = size.min(size_of_slices(max_slice_count()));
+    let slice_count = arena_slice_count(first_chunk);
+    if size_of_slices(slice_count) < os::arena_min_size() {
         return false;
     }
     let Some(typed_slice_count) = SliceCount::from_usize(slice_count) else {
@@ -380,8 +379,8 @@ pub(crate) fn can_manage_region_span<P: Pal>(size: usize) -> bool {
     };
     let (info_slices, _) = super::metadata::arena_info_slices_needed(
         typed_slice_count,
-        os::page_size_typed::<P>(),
-        os::secure_guard_page_size::<P>(),
+        os::page_size_typed(),
+        os::secure_guard_page_size(),
     );
     slice_count > info_slices && info_slices < crate::allocator::config::ARENA_BCHUNK_BITS
 }
@@ -391,11 +390,11 @@ pub(crate) fn can_manage_region_span<P: Pal>(size: usize) -> bool {
 ///
 /// The OS configuration this reads is final once the process is initialized.
 pub fn eager_commit_enabled<P: Pal>() -> bool {
-    if !os::can_decommit::<P>() || !P::Memory::SOURCE.can_reserve() {
+    if !os::can_decommit() || !P::Memory::SOURCE.can_reserve() {
         return true;
     }
-    options::arena_eager_commit::<P>()
-        .is_enabled(|| os::has_overcommit::<P>() || options::effective_allow_large_os_pages::<P>())
+    options::arena_eager_commit()
+        .is_enabled(|| os::has_overcommit() || options::effective_allow_large_os_pages::<P>())
 }
 
 /// Reserve OS memory and register it in the active subprocess arena registry.

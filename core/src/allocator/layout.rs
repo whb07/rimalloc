@@ -244,12 +244,13 @@ pub(crate) struct OldAllocation {
 impl OldAllocation {
     /// The allocation a located pointer is in. Keeps the pointer, its usable
     /// size and its page; using the page later needs it to be live then.
-    pub(crate) fn from_located<P: crate::pal::Pal>(located: LocatedPtr<'_>) -> Self {
+    #[inline]
+    pub(crate) fn from_located(located: LocatedPtr<'_>) -> Self {
         let ptr = located.user();
         let page = located.page().ptr();
         Self {
             ptr,
-            usable: located.usable_size::<P>(),
+            usable: located.usable_size(),
             page,
         }
     }

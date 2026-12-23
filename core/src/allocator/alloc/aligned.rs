@@ -76,7 +76,7 @@ fn malloc_is_naturally_aligned<P: Pal>(requested: RequestedSize, alignment: Alig
         || (alignment == PAGE_OSPAGE_BLOCK_ALIGN2
             && bsize.is_multiple_of(PAGE_OSPAGE_BLOCK_ALIGN2))
         || (alignment <= PAGE_ALIGN / 4 && {
-            let os_page_size = os::page_size::<P>();
+            let os_page_size = os::load_mem_config::<P>().page_size();
             alignment == os_page_size && bsize.is_multiple_of(os_page_size)
         });
     if ok {
@@ -307,7 +307,7 @@ impl ThreadHeapProbe<'_> {
                 == unsafe { free::usable_size::<P>(aligned_p) } + adjust
         );
 
-        let usable_size = live.usable_size::<P>().get().saturating_sub(adjust);
+        let usable_size = live.usable_size().get().saturating_sub(adjust);
         unsafe { tracking::mem_noaccess(p, adjust) };
         Some(AllocatedBlock::new(aligned_ptr, usable_size))
     }

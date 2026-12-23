@@ -54,7 +54,7 @@ impl AllocatedBlock {
             // lookup found its page.
             let live =
                 unsafe { LivePtr::new_unchecked(page_ptr, UserPtr::new_unchecked(self.as_ptr())) };
-            let usable = live.usable_size::<P>().get();
+            let usable = live.usable_size().get();
             if preserved >= usable {
                 return;
             }
@@ -101,7 +101,7 @@ pub unsafe fn try_expand_in_place<P: Pal>(p: *mut c_void, newsize: usize) -> *mu
     // SAFETY: the caller's contract: `p` is a live allocation of the caller's,
     // and the lookup found its page.
     let size = unsafe { LivePtr::new_unchecked(page, UserPtr::new_unchecked(p.cast::<u8>())) }
-        .usable_size::<P>();
+        .usable_size();
     if newsize > size.get() {
         return core::ptr::null_mut();
     }
@@ -225,7 +225,7 @@ pub unsafe fn resolve_realloc_target<P: Pal>(p: *mut c_void) -> ReallocTarget {
     let PointerLookup::Valid(located) = lookup else {
         return ReallocTarget::Invalid;
     };
-    ReallocTarget::Existing(OldAllocation::from_located::<P>(located))
+    ReallocTarget::Existing(OldAllocation::from_located(located))
 }
 
 impl ThreadHeapPtr {

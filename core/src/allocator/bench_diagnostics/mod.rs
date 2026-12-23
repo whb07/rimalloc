@@ -304,17 +304,15 @@ pub(crate) fn bitmap_find_clear(result: bool) {
 
 #[inline(always)]
 pub(crate) fn option_read(option: OptionId) {
-    inc(Counter::OptionReadsTotal, 1);
     let counter = match option {
-        OptionId::PageReclaimOnFree => Some(Counter::OptionReadsPageReclaimOnFree),
-        OptionId::PageMaxReclaim => Some(Counter::OptionReadsPageMaxReclaim),
-        OptionId::PageCrossThreadMaxReclaim => Some(Counter::OptionReadsPageCrossThreadMaxReclaim),
-        OptionId::PageMaxCandidates => Some(Counter::OptionReadsPageMaxCandidates),
-        _ => None,
+        OptionId::PageReclaimOnFree => Counter::OptionReadsPageReclaimOnFree,
+        OptionId::PageMaxReclaim => Counter::OptionReadsPageMaxReclaim,
+        OptionId::PageCrossThreadMaxReclaim => Counter::OptionReadsPageCrossThreadMaxReclaim,
+        OptionId::PageMaxCandidates => Counter::OptionReadsPageMaxCandidates,
+        _ => return,
     };
-    if let Some(counter) = counter {
-        inc(counter, 1);
-    }
+    inc(Counter::OptionReadsTotal, 1);
+    inc(counter, 1);
 }
 
 #[cfg(test)]

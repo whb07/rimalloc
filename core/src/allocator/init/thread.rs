@@ -106,11 +106,10 @@ impl ThreadHeapPtr {
             let sample_rate = options::guarded_sample_rate::<P>();
             let mut sample_count = sample_rate;
             if sample_rate > 1 {
-                let seed =
-                    options::guarded_sample_seed::<P>().unwrap_or_else(|| theap.random_next());
+                let seed = options::guarded_sample_seed().unwrap_or_else(|| theap.random_next());
                 sample_count = (seed % sample_rate) + 1;
             }
-            let (size_min, size_max) = options::guarded_size_range::<P>();
+            let (size_min, size_max) = options::guarded_size_range();
             let sampler =
                 GuardedSampler::from_clamped(size_min, size_max, sample_rate, sample_count);
             // SAFETY: the successful locality probe and caller contract keep the
@@ -144,7 +143,7 @@ impl ThreadHeapPtr {
                 return;
             };
             let theap = theap.ptr();
-            let policy = options::thread_heap_policy::<P>();
+            let policy = options::thread_heap_policy();
             theap
                 .as_ref()
                 .set_allow_page_abandon(policy.allow_page_abandon());

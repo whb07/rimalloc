@@ -30,11 +30,11 @@ impl ArenaRef {
         let slice_index = range.start_usize();
         let slice_count = range.count_usize();
         let is_pinned = self.memid().is_pinned();
-        if is_pinned || is_preloading() || !os::can_decommit::<P>() {
+        if is_pinned || is_preloading() || !os::can_decommit() {
             model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 0);
             return;
         }
-        let delay_ms = match purge_delay::<P>() {
+        let delay_ms = match purge_delay() {
             PurgeDelay::Disabled => {
                 model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 0);
                 return;
@@ -80,7 +80,7 @@ impl ArenaRef {
                 if armed_subproc {
                     core::sync::atomic::fence(Ordering::SeqCst);
                 }
-                if purge_delay::<P>() != PurgeDelay::DelayedMs(delay_ms) {
+                if purge_delay() != PurgeDelay::DelayedMs(delay_ms) {
                     on_purge_delay_changed::<P>();
                 }
             }
@@ -323,7 +323,7 @@ impl ArenaRef {
         let minslices = if mode == PurgeMode::Force {
             1
         } else {
-            slices_for_size(os::minimal_purge_size::<P>())
+            slices_for_size(os::minimal_purge_size())
         };
         let arena_slices = self.slice_count();
         let purge_map = self.slices_purge();
@@ -459,7 +459,7 @@ impl Subproc {
     /// Purge due ranges in this subprocess's arenas, within a budget unless
     /// asked to visit all of them.
     fn try_purge_arenas<P: Pal>(&'static self, mode: PurgeMode, scope: VisitScope, tseq: usize) {
-        if !os::can_decommit::<P>() {
+        if !os::can_decommit() {
             return;
         }
         let force = mode == PurgeMode::Force;
@@ -476,7 +476,7 @@ impl Subproc {
         if is_preloading() {
             return;
         }
-        let (delay_ms, immediate_drain) = match purge_delay::<P>() {
+        let (delay_ms, immediate_drain) = match purge_delay() {
             PurgeDelay::Disabled => return,
             PurgeDelay::Immediate => (0, true),
             PurgeDelay::DelayedMs(ms) => (ms, false),
@@ -590,7 +590,7 @@ impl Subproc {
 
         if self.purge_expire_cell().arm(rearm) && rearm != PurgeExpire::DUE_NOW {
             core::sync::atomic::fence(Ordering::SeqCst);
-            if purge_delay::<P>() != PurgeDelay::DelayedMs(delay_ms) {
+            if purge_delay() != PurgeDelay::DelayedMs(delay_ms) {
                 on_purge_delay_changed::<P>();
             }
         }
@@ -607,7 +607,7 @@ pub(crate) fn on_purge_delay_changed<P: Pal>() {
     if count == 0 {
         return;
     }
-    let target = match purge_delay::<P>() {
+    let target = match purge_delay() {
         PurgeDelay::Disabled => return,
         PurgeDelay::Immediate => PurgeExpire::DUE_NOW,
         PurgeDelay::DelayedMs(ms) => match PurgeExpire::schedule(P::Services::clock_now_ms(), ms) {
@@ -651,6 +651,7 @@ mod tests {
     use crate::test_pal::TestPal as P;
 
     fn with_purge_fixture(test: impl FnOnce(ArenaRef)) {
+        crate::allocator::init::prepare::<P>();
         let mut free_storage = TestBinnedBitmap::<1>::zeroed();
         let mut committed_storage = TestBitmap::<1>::zeroed();
         let mut purge_storage = TestBitmap::<1>::zeroed();

@@ -27,7 +27,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
         "host_tests::os::committed_aligned_os_trim_balances_reserved_and_committed_stats",
         || unsafe {
             rimalloc_core::__raw::init::process_init::<P>();
-            let page = page_size::<P>();
+            let page = page_size();
             let size = page;
             let alignment = page.checked_mul(256).unwrap();
             assert!(alignment.is_power_of_two());
@@ -77,14 +77,14 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
 fn unix_prim_decommit_and_recommit_round_trip() {
     unsafe {
         rimalloc_core::__raw::init::process_init::<P>();
-        let page = page_size::<P>();
+        let page = page_size();
         let size = page * 4;
         let req = OsAllocRequest {
             size: NonZeroUsize::new(size).unwrap(),
             try_alignment: NonZeroUsize::new(page).unwrap(),
             commit: CommitMode::Commit,
             hint: None,
-            overcommit: has_overcommit::<P>(),
+            overcommit: has_overcommit(),
             large_pages: LargePageRequest::default(),
             os_tag: 254,
             numa_node: None,
@@ -132,8 +132,8 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
         }
     }
 
-    let page = page_size::<P>();
-    let guard_size = secure_guard_page_size::<P>();
+    let page = page_size();
+    let guard_size = secure_guard_page_size();
     if guard_size == 0 {
         // Hosts with > 16 KiB OS pages (e.g. 64 KiB aarch64) skip meta guard pages.
         return;
@@ -203,7 +203,7 @@ fn arena_numa_bind_decides_whether_a_node_mapping_gets_a_placement_policy() {
             .nth(0)
             .expect("an allowed node"),
     );
-    let page = page_size::<P>();
+    let page = page_size();
     let size = 4 * page;
 
     let mut options = OptionOverrides::<P>::lock();

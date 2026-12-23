@@ -177,10 +177,10 @@ impl<T> OnceCell<T> {
 /// until this has returned.
 fn init_numa_topology<P: Pal>() -> NumaTopology {
     let topology = NumaTopology::resolve(
-        P::Services::numa_node_mask(),
+        (P::Services::NUMA.nodes)(),
         options::numa_node_override::<P>(),
-        P::Services::numa_cpu_node_mask,
-        P::Services::numa_nearest_node,
+        P::Services::NUMA.cpu_nodes,
+        P::Services::NUMA.nearest_node,
     );
     NUMA_NODE_COUNT.store(topology.count(), Ordering::Release);
     if topology.count() > 1 {
@@ -245,7 +245,7 @@ fn valid_mem_config<P: Pal>() -> MemConfig {
         P::Services::write_stderr(b"\n");
         P::Services::abort();
     }
-    if P::Memory::OS_ALLOC_AVAILABLE {
+    if P::Memory::SOURCE.has_os_alloc() {
         cfg
     } else {
         // Memory carved from a donated region has no large pages to align to, and
@@ -275,6 +275,12 @@ pub(crate) fn charged_on_first_use<P: Pal>(memid: MemId) -> bool {
 #[inline]
 pub fn can_decommit<P: Pal>() -> bool {
     mem_config::<P>().can_decommit()
+}
+
+/// Whether the OS has explicit large pages. A donated region has none.
+#[inline]
+pub(crate) fn has_large_pages<P: Pal>() -> bool {
+    mem_config::<P>().large_page_size() != 0
 }
 
 #[inline]
@@ -383,7 +389,8 @@ unsafe fn aligned_hint<P: Pal>(try_alignment: usize, size: usize) -> Option<NonN
     const HINT_MAX: usize = 30usize << 40;
     static ALIGNED_BASE: AtomicUsize = AtomicUsize::new(0);
 
-    if try_alignment <= mem_config::<P>().alloc_granularity() {
+    // The hints lie between 2 and 30 TiB, where only a user address space is.
+    if P::Memory::ADDRESS_BASE || try_alignment <= mem_config::<P>().alloc_granularity() {
         return None;
     }
     let virtual_address_bits = mem_config::<P>().virtual_address_bits();
@@ -748,7 +755,7 @@ unsafe fn free_raw_range<P: Pal>(
         // Without a page allocator every range was carved from a donated
         // region, which is the allocator's for good: `Memory::free` takes only
         // what `Memory::alloc` returned.
-        if P::Memory::OS_ALLOC_AVAILABLE
+        if P::Memory::SOURCE.has_os_alloc()
             && let Err(err) = P::Memory::free(addr, size.get())
         {
             warning_message::<P>(format_args!(
@@ -866,7 +873,7 @@ unsafe fn alloc_raw<P: Pal>(
             try_alignment = large_page_size;
         }
 
-        let result = if !P::Memory::OS_ALLOC_AVAILABLE {
+        let result = if !P::Memory::SOURCE.has_os_alloc() {
             crate::allocator::region::carve_alloc::<P>(size, try_alignment)
                 .map(|(ptr, is_zero)| pal::OsAlloc {
                     ptr,
@@ -875,7 +882,7 @@ unsafe fn alloc_raw<P: Pal>(
                 })
                 .ok_or(pal::OsError::ENOMEM)
         } else {
-            let hint = if P::Memory::SUPPORTS_ALIGNED_HINT && try_alignment > 1 {
+            let hint = if try_alignment > 1 {
                 aligned_hint::<P>(try_alignment, size)
             } else {
                 None
@@ -953,7 +960,7 @@ unsafe fn alloc_aligned_overreserve<P: Pal>(
     let over_commit = if cfg.has_partial_free() {
         commit_mem
     } else {
-        !P::Memory::HAS_VIRTUAL_RESERVE
+        !P::Memory::SOURCE.can_reserve()
     };
     // SAFETY: checked `over_size` remains a nonzero page multiple; OS
     // configuration and subprocess statistics are live for the attempt.
@@ -972,7 +979,7 @@ unsafe fn alloc_aligned_overreserve<P: Pal>(
 
     if !cfg.has_partial_free() {
         let mut uncommitted_tail_pages = 0u32;
-        if P::Memory::HAS_VIRTUAL_RESERVE {
+        if P::Memory::SOURCE.can_reserve() {
             alloc_debug_assert!(post_size.is_multiple_of(cfg.page_size()));
             let Ok(tail_pages) = u32::try_from(post_size / cfg.page_size()) else {
                 // SAFETY: uncommitted over-reserve released with zero committed bytes.
@@ -1131,7 +1138,7 @@ pub unsafe fn alloc_aligned<P: Pal>(
     // committed whatever was asked. Record that, so a caller zeroes memory the
     // platform did not report as zero instead of expecting a later commit to
     // produce zeroes, and `os::commit` is only called after a real decommit.
-    let commit = commit || !cfg.can_decommit() || !P::Memory::HAS_VIRTUAL_RESERVE;
+    let commit = commit || !cfg.can_decommit() || !P::Memory::SOURCE.can_reserve();
 
     let size = good_alloc_size_for_page_size(size, cfg.page_size());
     alloc_debug_assert!(cfg.page_size() > 0);
@@ -1267,7 +1274,7 @@ fn effective_numa_node_slow<P: Pal>() -> NumaNode {
     if !options::arena_is_numa_local::<P>() {
         return NumaNode::Any;
     }
-    numa_topology::<P>().resolve_raw_node(P::Services::numa_node())
+    numa_topology::<P>().resolve_raw_node((P::Services::NUMA.current_node)())
 }
 
 /// Return the calling thread's effective NUMA node affinity, honoring

@@ -209,13 +209,12 @@ impl OptionSpec {
     #[inline(always)]
     pub(super) fn default_for<P: Pal>(self) -> i64 {
         let bytes = |size: usize| i64::try_from(size).unwrap_or(i64::MAX);
+        let platform = P::Memory::OPTION_DEFAULTS;
         match self.option {
-            OptionId::ArenaReserve => bytes(P::Memory::ARENA_RESERVE_BYTES_BY_DEFAULT),
-            OptionId::ArenaMaxObjectSize => {
-                bytes(P::Memory::ARENA_MAX_OBJECT_SIZE_BYTES_BY_DEFAULT)
-            }
-            OptionId::PageMapCommit => P::Memory::PAGEMAP_COMMIT_BY_DEFAULT as i64,
-            OptionId::AllowThp => P::Memory::ALLOW_THP_BY_DEFAULT as i64,
+            OptionId::ArenaReserve => bytes(platform.arena_reserve()),
+            OptionId::ArenaMaxObjectSize => bytes(platform.arena_max_object_size()),
+            OptionId::PageMapCommit => i64::from(platform.page_map_commit()),
+            OptionId::AllowThp => i64::from(platform.allow_thp()),
             _ => self.default,
         }
     }
@@ -671,7 +670,7 @@ struct ParsedOptionEnv {
 }
 
 fn parse_option_from_env<P: Pal>(spec: &OptionSpec) -> ParsedOptionEnv {
-    if !P::Services::GETENV_DURING_PRELOAD && is_preloading() {
+    if P::HOSTED.getenv_after_load && is_preloading() {
         return ParsedOptionEnv {
             parsed: ParsedOptionValue::Uninit,
             invalid_env: false,

@@ -1,6 +1,6 @@
 //! Donated region management and fixed-region page-map carving.
 //!
-//! Embedders with `P::Memory::OS_ALLOC_AVAILABLE == false` (such as
+//! Embedders whose `P::Memory::SOURCE` is `MemorySource::Donated` (such as
 //! [`FixedRegion`](crate::parts::FixedRegion)) donate RAM regions through
 //! [`add_region`]. While setting up a region in fixed-region mode, the page
 //! map and its covering submaps are carved directly from the front of the
@@ -83,7 +83,7 @@ impl Drop for CarveScope<'_> {
 static CARVE: CarveState = CarveState::new();
 
 /// Carves `size` bytes aligned to `align` from the currently active fixed-region
-/// donation, if any. Called only when `!P::Memory::OS_ALLOC_AVAILABLE`.
+/// donation, if any. Called only when the platform has no page allocator.
 #[inline]
 pub(crate) fn carve_alloc<P: Pal>(size: usize, align: usize) -> Option<(NonNull<u8>, bool)> {
     CARVE.alloc::<P>(size, align)
@@ -133,7 +133,7 @@ pub(crate) unsafe fn add_region<P: Pal>(start: NonNull<u8>, len: usize, is_zero:
     };
 
     let min_arena = os::arena_min_size::<P>();
-    let fixed_region = !P::Memory::OS_ALLOC_AVAILABLE;
+    let fixed_region = !P::Memory::SOURCE.has_os_alloc();
     let _guard = REGION_LOCK.lock::<P>();
     let arena_end = end & !(ARENA_SLICE_ALIGN - 1);
     let aligned_arena_begin = |from: usize| {

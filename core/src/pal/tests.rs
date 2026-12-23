@@ -328,9 +328,8 @@ fn ready_made_pal_parts_satisfy_contract() {
     type DefaultFixed = FixedRegion;
     type BasedFixed = FixedRegion<0x1000_0000, 28>;
     const {
-        assert!(!DefaultFixed::OS_ALLOC_AVAILABLE);
-        assert!(!DefaultFixed::HAS_VIRTUAL_RESERVE);
-        assert!(!DefaultFixed::SUPPORTS_ALIGNED_HINT);
+        assert!(!DefaultFixed::SOURCE.has_os_alloc());
+        assert!(!DefaultFixed::SOURCE.can_reserve());
         assert!(DefaultFixed::FOREIGN_POINTERS);
         assert!(!DefaultFixed::ADDRESS_BASE);
         assert!(BasedFixed::ADDRESS_BASE);
@@ -406,69 +405,17 @@ fn mem_config_validate_accepts_shipped_geometry_and_names_each_broken_rule() {
 }
 
 /// Guarded sampling needs page protection, which donated memory never gets: a
-/// platform without a page allocator samples nothing, whatever the option
-/// says, and so keeps explicit large pages available as well.
+/// platform without a page allocator samples nothing, whatever the option says.
 #[cfg(feature = "guarded")]
 #[test]
 fn guarded_sampling_is_off_without_a_page_allocator() {
-    use crate::allocator::options::{
-        OptionId, OptionOverrides, effective_allow_large_os_pages, guarded_sample_rate,
-    };
-
-    /// As the test platform, but large pages are claimed by a memory part
-    /// that has no page allocator.
-    struct DonatedOnlyMemory;
-    // SAFETY: the shipped fixed-region part with one capability const
-    // changed; no memory operation is reached through it in this test.
-    unsafe impl super::Memory for DonatedOnlyMemory {
-        const OS_ALLOC_AVAILABLE: bool = false;
-        const HAS_VIRTUAL_RESERVE: bool = false;
-        const SUPPORTS_ALIGNED_HINT: bool = false;
-        const FOREIGN_POINTERS: bool = true;
-        const ADDRESS_BASE: bool = false;
-        const EXPLICIT_LARGE_OS_PAGES: bool = true;
-
-        fn mem_config() -> super::MemConfig {
-            super::parts::FixedRegion::<0>::mem_config()
-        }
-        unsafe fn alloc(req: super::OsAllocRequest) -> Result<super::OsAlloc, super::OsError> {
-            unsafe { super::parts::FixedRegion::<0>::alloc(req) }
-        }
-        unsafe fn free(addr: ptr::NonNull<u8>, size: usize) -> Result<(), super::OsError> {
-            unsafe { super::parts::FixedRegion::<0>::free(addr, size) }
-        }
-        unsafe fn commit(
-            start: ptr::NonNull<u8>,
-            size: usize,
-        ) -> Result<super::CommitOutcome, super::OsError> {
-            unsafe { super::parts::FixedRegion::<0>::commit(start, size) }
-        }
-        unsafe fn decommit(
-            start: ptr::NonNull<u8>,
-            size: usize,
-        ) -> Result<super::DecommitOutcome, super::OsError> {
-            unsafe { super::parts::FixedRegion::<0>::decommit(start, size) }
-        }
-        unsafe fn reset(start: ptr::NonNull<u8>, size: usize) -> Result<(), super::OsError> {
-            unsafe { super::parts::FixedRegion::<0>::reset(start, size) }
-        }
-        unsafe fn protect(
-            start: ptr::NonNull<u8>,
-            size: usize,
-            access: super::PageAccess,
-        ) -> Result<(), super::OsError> {
-            unsafe { super::parts::FixedRegion::<0>::protect(start, size, access) }
-        }
-    }
-    type DonatedOnlyPal = TestPalWith<DonatedOnlyMemory>;
+    use crate::allocator::options::{OptionId, OptionOverrides, guarded_sample_rate};
 
     let mut options = OptionOverrides::<P>::lock();
     options.set(OptionId::GuardedSampleRate, 1);
-    options.set_enabled(OptionId::AllowLargeOsPages, true);
-    // With a page allocator, sampling is on and excludes large pages.
     assert_eq!(guarded_sample_rate::<P>(), 1);
-    assert!(!effective_allow_large_os_pages::<P>());
-    // Without one, nothing is sampled.
-    assert_eq!(guarded_sample_rate::<DonatedOnlyPal>(), 0);
-    assert!(effective_allow_large_os_pages::<DonatedOnlyPal>());
+    assert_eq!(
+        guarded_sample_rate::<TestPalWith<super::parts::FixedRegion>>(),
+        0
+    );
 }

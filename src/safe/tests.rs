@@ -192,7 +192,7 @@ fn config_setters_and_reserve_os_memory_bounds() {
 
     let prev_eager = Config::eager_commit();
     Config::set_eager_commit(!prev_eager);
-    if rimalloc_core::__raw::os::can_decommit::<P>() && <P as Pal>::Memory::HAS_VIRTUAL_RESERVE {
+    if rimalloc_core::__raw::os::can_decommit::<P>() && <P as Pal>::Memory::SOURCE.can_reserve() {
         assert_eq!(Config::eager_commit(), !prev_eager);
     } else {
         assert!(Config::eager_commit());
@@ -575,7 +575,7 @@ fn committed_bytes_and_purge_delay_regressions() {
 
     // 2. Direct over-aligned OS alloc + free (`align > 64 KiB` slice size)
     // and offset-aligned OS alloc + free must leave zero committed drift.
-    if <P as Pal>::Memory::OS_ALLOC_AVAILABLE {
+    if <P as Pal>::Memory::SOURCE.has_os_alloc() {
         let over_os = Layout::from_size_align(512 * 1024, 256 * 1024).unwrap();
         // Warm any immortal page-map submap and purge the initial small
         // warmup page before capturing the steady-state baseline.

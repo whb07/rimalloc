@@ -28,8 +28,8 @@ use rimalloc_core::parts::SpinLock;
 use rimalloc_core::parts::WaitLock;
 #[cfg(not(miri))]
 use rimalloc_core::{
-    CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
-    ProcessInfo,
+    CommitOutcome, DecommitOutcome, HostHooks, MemConfig, MemorySource, OsAlloc, OsAllocRequest,
+    OsError, PageAccess,
 };
 
 #[cfg(any(test, rimalloc_errno_get))]
@@ -56,6 +56,13 @@ unsafe impl rimalloc_core::Pal for HostPal {
     type Threads = Os;
     type Services = Os;
     const SIMD_ZERO: bool = true;
+    #[cfg(not(miri))]
+    const HOSTED: HostHooks = HostHooks {
+        remove_exit_hook: posix::remove_exit_hook,
+        process_info: posix::process_info_kib,
+        register_fork_handlers: posix::register_fork_handlers,
+        ..tls::HOOKS
+    };
 
     #[inline(always)]
     unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
@@ -70,9 +77,7 @@ pub(crate) struct Os;
 // SAFETY: anonymous `mmap` returns exclusively owned, page-aligned, zeroed
 // memory; `free`/`decommit`/`reset`/`protect` preserve `errno` and never unwind.
 unsafe impl rimalloc_core::Memory for Os {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = true;
-    const SUPPORTS_ALIGNED_HINT: bool = true;
+    const SOURCE: MemorySource = MemorySource::Reservable;
     const FOREIGN_POINTERS: bool = false;
     const ADDRESS_BASE: bool = false;
 
@@ -122,6 +127,8 @@ unsafe impl rimalloc_core::Memory for Os {
 
 // SAFETY: FreeBSD libc services never allocate from this allocator or unwind.
 unsafe impl rimalloc_core::Services for Os {
+    const HAS_FORK: bool = true;
+
     fn abort() -> ! {
         // SAFETY: `abort` has no preconditions.
         unsafe { sys::abort() }
@@ -146,23 +153,6 @@ unsafe impl rimalloc_core::Services for Os {
 
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
         posix::getenv(name, result)
-    }
-
-    #[cfg(not(miri))]
-    fn process_info(pinfo: ProcessInfo) -> ProcessInfo {
-        posix::process_info_kib(pinfo)
-    }
-
-    const HAS_FORK: bool = true;
-
-    #[cfg(not(miri))]
-    fn register_fork_handlers(
-        prepare: extern "C" fn(),
-        parent: extern "C" fn(),
-        child: extern "C" fn(),
-    ) {
-        // SAFETY: the handlers are plain functions that live for the whole process.
-        let _ = unsafe { sys::pthread_atfork(Some(prepare), Some(parent), Some(child)) };
     }
 }
 

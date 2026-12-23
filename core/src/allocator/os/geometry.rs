@@ -132,14 +132,14 @@ pub(super) enum OsCommitChargeMode {
     /// (virtual-reserve or partial-free backends).
     UsableSubrange,
     /// The full `backing_size` (`over_size`) was committed up front and could
-    /// not be partially unmapped (`!has_partial_free && !has_virtual_reserve`).
+    /// not be partially unmapped (neither partial free nor virtual reserve).
     FullBacking,
 }
 
 impl OsCommitChargeMode {
     #[inline]
     pub(super) fn from_config<P: Pal>(cfg: &MemConfig) -> Self {
-        if cfg.has_partial_free() || P::Memory::HAS_VIRTUAL_RESERVE {
+        if cfg.has_partial_free() || P::Memory::SOURCE.can_reserve() {
             Self::UsableSubrange
         } else {
             Self::FullBacking

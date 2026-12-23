@@ -125,7 +125,7 @@ impl Subproc {
             return Err(crate::AllocError);
         };
 
-        if !P::Memory::HAS_VIRTUAL_RESERVE {
+        if !P::Memory::SOURCE.can_reserve() {
             arena_reserve /= 4;
         }
         arena_reserve = align_up(arena_reserve, ARENA_SLICE_SIZE);
@@ -220,7 +220,7 @@ impl Subproc {
             return Err(crate::AllocError);
         }
         let effective_commit =
-            commit || !os::can_decommit::<P>() || !P::Memory::HAS_VIRTUAL_RESERVE;
+            commit || !os::can_decommit::<P>() || !P::Memory::SOURCE.can_reserve();
         let adjust = os::has_overcommit::<P>() && effective_commit;
         if adjust {
             // Pre-adjust before `os_alloc_aligned` so its initial commit charge
@@ -391,7 +391,7 @@ pub(crate) fn can_manage_region_span<P: Pal>(size: usize) -> bool {
 ///
 /// The OS configuration this reads is final once the process is initialized.
 pub fn eager_commit_enabled<P: Pal>() -> bool {
-    if !os::can_decommit::<P>() || !P::Memory::HAS_VIRTUAL_RESERVE {
+    if !os::can_decommit::<P>() || !P::Memory::SOURCE.can_reserve() {
         return true;
     }
     options::arena_eager_commit::<P>()

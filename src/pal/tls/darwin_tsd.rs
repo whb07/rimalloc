@@ -16,7 +16,7 @@ mod lazy_key;
 
 use lazy_key::LazyKey;
 
-use rimalloc_core::ThreadSlot;
+use rimalloc_core::{HostHooks, ThreadSlot};
 
 const TSD_SLOT_PTHREAD_SELF: usize = 0;
 const TSD_SLOT_THEAP_DEFAULT: usize = 108;
@@ -97,12 +97,19 @@ fn cold_key<const SLOT: usize>() -> &'static LazyKey {
 
 pub(crate) struct Tls;
 
+pub(crate) const HOOKS: HostHooks = HostHooks {
+    lazy_main_slot_exists: Some(|| THEAP_MAIN.exists()),
+    release_thread_slots: || {
+        THEAP_MAIN.delete();
+        THREAD_LOCALS.delete();
+        RECURSE.delete();
+    },
+    ..HostHooks::NONE
+};
+
 // SAFETY: Darwin TSD slots 108/109 and lazy pthread keys move raw words without
 // re-entering the allocator; `pthread_t` in TSD slot 0 is unique and aligned.
 unsafe impl rimalloc_core::Tls for Tls {
-    const INIT_AS_NULL: bool = true;
-    const LAZY_COLD_SLOTS: bool = true;
-
     #[inline(always)]
     fn get<const SLOT: usize>() -> *mut u8 {
         match SLOT {
@@ -119,20 +126,6 @@ unsafe impl rimalloc_core::Tls for Tls {
             ThreadSlot::THEAP_CACHED => tsd_set::<TSD_SLOT_THEAP_CACHED>(value),
             _ => cold_key::<SLOT>().set(value),
         }
-    }
-
-    #[inline(always)]
-    fn slot_exists<const SLOT: usize>() -> bool {
-        match SLOT {
-            ThreadSlot::THEAP_DEFAULT | ThreadSlot::THEAP_CACHED => true,
-            _ => cold_key::<SLOT>().exists(),
-        }
-    }
-
-    fn process_done() {
-        THEAP_MAIN.delete();
-        THREAD_LOCALS.delete();
-        RECURSE.delete();
     }
 
     /// The thread's `pthread_t`, which TSD entry 0 holds.

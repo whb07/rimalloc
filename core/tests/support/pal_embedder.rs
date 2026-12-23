@@ -15,8 +15,8 @@ use rimalloc_core::parts::{
     ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource, ThreadYield,
 };
 use rimalloc_core::{
-    Allocator, CommitOutcome, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError,
-    PageAccess, Pal, Services,
+    Allocator, CommitOutcome, DecommitOutcome, MemConfig, Memory, MemorySource, OptionDefaults,
+    OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, Services,
 };
 
 static ON_EXIT: OnceLock<unsafe fn()> = OnceLock::new();
@@ -182,12 +182,11 @@ pub struct PosixMemory;
 // SAFETY: `os_alloc` returns exclusively owned, page-aligned, zeroed mappings;
 // `os_free` unmaps them cleanly without unwinding or re-entering the allocator.
 unsafe impl Memory for PosixMemory {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = false;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const SOURCE: MemorySource = MemorySource::Committed;
     const FOREIGN_POINTERS: bool = true;
     const ADDRESS_BASE: bool = false;
-    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 2 * 1024 * 1024;
+    const OPTION_DEFAULTS: OptionDefaults =
+        OptionDefaults::DEFAULT.with_arena_reserve(2 * 1024 * 1024);
 
     fn mem_config() -> MemConfig {
         let page = page_size();

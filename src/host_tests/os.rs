@@ -199,7 +199,7 @@ fn arena_numa_bind_decides_whether_a_node_mapping_gets_a_placement_policy() {
         return;
     }
     let node = NumaNode::Node(
-        <P as Pal>::Services::numa_node_mask()
+        (<P as Pal>::Services::NUMA.nodes)()
             .nth(0)
             .expect("an allowed node"),
     );
@@ -244,7 +244,10 @@ fn allowing_thp_arms_huge_pages_on_real_arenas() {
                 unsafe { block.as_ptr().write_bytes(tag as u8, size) };
                 block
             });
-            assert_eq!(thp_armed(), <P as Pal>::Memory::TRANSPARENT_HUGE_PAGES);
+            assert_eq!(
+                thp_armed(),
+                <P as Pal>::Memory::TRANSPARENT_HUGE_PAGES.is_some()
+            );
             for (tag, block) in blocks.into_iter().enumerate() {
                 // SAFETY: the block is live, `size` bytes, and freed once.
                 unsafe {

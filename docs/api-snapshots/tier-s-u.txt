@@ -17,11 +17,15 @@
 - Config
 - DecommitOutcome
 - Heap
+- HugePageOps
 - LargePageRequest
 - LockWord
 - MemConfig
 - Memory
+- MemorySource
 - NumaNodeMask
+- NumaOps
+- OptionDefaults
 - OsAlloc
 - OsAllocRequest
 - OsError

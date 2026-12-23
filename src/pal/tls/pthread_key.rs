@@ -12,18 +12,21 @@ mod lazy_key;
 
 use lazy_key::LazyKey;
 
-use rimalloc_core::ThreadSlot;
+use rimalloc_core::{HostHooks, ThreadSlot};
 
 static KEYS: [LazyKey; ThreadSlot::COUNT] = [const { LazyKey::new() }; ThreadSlot::COUNT];
 
 pub(crate) struct Tls;
 
+pub(crate) const HOOKS: HostHooks = HostHooks {
+    lazy_main_slot_exists: Some(|| KEYS[ThreadSlot::THEAP_MAIN].exists()),
+    release_thread_slots: || KEYS.iter().for_each(LazyKey::delete),
+    ..HostHooks::NONE
+};
+
 // SAFETY: bionic keeps pthread key values in the TCB without allocating on
 // get/set; `tpidr_el0` is unique per live thread and pointer-aligned.
 unsafe impl rimalloc_core::Tls for Tls {
-    const INIT_AS_NULL: bool = true;
-    const LAZY_COLD_SLOTS: bool = true;
-
     #[inline(always)]
     fn get<const SLOT: usize>() -> *mut u8 {
         KEYS[SLOT].get()
@@ -32,17 +35,6 @@ unsafe impl rimalloc_core::Tls for Tls {
     #[inline(always)]
     fn set<const SLOT: usize>(value: *mut u8) {
         KEYS[SLOT].set(value);
-    }
-
-    #[inline(always)]
-    fn slot_exists<const SLOT: usize>() -> bool {
-        KEYS[SLOT].exists()
-    }
-
-    fn process_done() {
-        for key in &KEYS {
-            key.delete();
-        }
     }
 
     /// The thread pointer.

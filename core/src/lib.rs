@@ -69,11 +69,12 @@ mod test_pal;
 pub use api::{AllocError, Allocator, CAllocError, Config, Heap, Stats};
 pub use pal::{conformance, parts};
 pub use pal::{
-    CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, LockWord, MemConfig, Memory,
-    NumaNodeMask, OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, RawLock, Services, ThreadSlot, Threads, Tls,
+    CommitMode, CommitOutcome, DecommitOutcome, HugePageOps, LargePageRequest, LockWord, MemConfig,
+    Memory, MemorySource, NumaNodeMask, NumaOps, OptionDefaults, OsAlloc, OsAllocRequest, OsError,
+    PageAccess, Pal, RawLock, Services, ThreadSlot, Threads, Tls,
 };
 #[doc(hidden)]
-pub use pal::ProcessInfo;
+pub use pal::{HostHooks, ProcessInfo};
 
 /// Internal bridge consumed by the hosted `rimalloc` crate (`src/raw/`,
 /// `src/pal/`, `rimalloc-capi`, benchmarks, and hosted VM tests).

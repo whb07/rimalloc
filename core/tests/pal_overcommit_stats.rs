@@ -3,7 +3,9 @@
 
 #![cfg(all(unix, not(miri)))]
 
-use rimalloc_core::{Allocator, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError};
+use rimalloc_core::{
+    Allocator, MemConfig, Memory, MemorySource, OptionDefaults, OsAlloc, OsAllocRequest, OsError,
+};
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
@@ -12,12 +14,10 @@ struct OvercommitMemory;
 
 // SAFETY: forwards to `PosixMemory`; not claiming zeroed memory is always true.
 unsafe impl Memory for OvercommitMemory {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = false;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const SOURCE: MemorySource = MemorySource::Committed;
     const FOREIGN_POINTERS: bool = true;
     const ADDRESS_BASE: bool = false;
-    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 2 << 20;
+    const OPTION_DEFAULTS: OptionDefaults = OptionDefaults::DEFAULT.with_arena_reserve(2 << 20);
 
     fn mem_config() -> MemConfig {
         embedder::PosixMemory::mem_config().with_overcommit(true)

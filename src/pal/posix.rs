@@ -506,6 +506,22 @@ impl PthreadKey {
 /// The key whose destructor runs `on_exit` for an exiting thread.
 static THREAD_EXIT_KEY: PthreadKey = PthreadKey::uninit();
 
+#[cfg(not(miri))]
+pub(crate) fn remove_exit_hook() {
+    THREAD_EXIT_KEY.delete();
+}
+
+/// glibc registers through `__register_atfork` instead.
+#[cfg(not(any(miri, target_env = "gnu", rimalloc_osx_interpose)))]
+pub(crate) fn register_fork_handlers(
+    prepare: extern "C" fn(),
+    parent: extern "C" fn(),
+    child: extern "C" fn(),
+) {
+    // SAFETY: the handlers are plain functions that live for the whole process.
+    let _ = unsafe { sys::pthread_atfork(Some(prepare), Some(parent), Some(child)) };
+}
+
 // SAFETY: `pthread_key_create` invokes `on_exit` with the armed non-null token
 // on thread exit before TLS teardown completes, without unwinding.
 unsafe impl rimalloc_core::Threads for super::Os {
@@ -513,12 +529,6 @@ unsafe impl rimalloc_core::Threads for super::Os {
     unsafe fn exit_hook_install(on_exit: unsafe extern "C" fn(*mut c_void)) {
         debug_assert!(THREAD_EXIT_KEY.load().is_none());
         let _ = THREAD_EXIT_KEY.create_with(Some(on_exit));
-    }
-
-    #[cfg(not(miri))]
-    #[inline]
-    unsafe fn exit_hook_remove() {
-        THREAD_EXIT_KEY.delete();
     }
 
     #[inline]

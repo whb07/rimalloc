@@ -537,7 +537,7 @@ fn invalid_mem_config_aborts_at_first_use_naming_the_rule() {
     use crate::pal::contract::{
         CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, PageAccess,
     };
-    use crate::pal::{Memory, OsError};
+    use crate::pal::{Memory, MemorySource, OsError};
     use core::ptr::NonNull;
     use std::os::unix::process::ExitStatusExt;
 
@@ -546,9 +546,7 @@ fn invalid_mem_config_aborts_at_first_use_naming_the_rule() {
     // SAFETY: forwards every operation to the test platform's memory part;
     // only the reported geometry is wrong, which is what is under test.
     unsafe impl Memory for ZeroPageMemory {
-        const OS_ALLOC_AVAILABLE: bool = Inner::OS_ALLOC_AVAILABLE;
-        const HAS_VIRTUAL_RESERVE: bool = Inner::HAS_VIRTUAL_RESERVE;
-        const SUPPORTS_ALIGNED_HINT: bool = Inner::SUPPORTS_ALIGNED_HINT;
+        const SOURCE: MemorySource = Inner::SOURCE;
         const FOREIGN_POINTERS: bool = Inner::FOREIGN_POINTERS;
         const ADDRESS_BASE: bool = Inner::ADDRESS_BASE;
 
@@ -614,7 +612,7 @@ fn platform_decommit_refusal_and_donated_memory_are_tolerated() {
     use crate::pal::contract::{
         CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, PageAccess,
     };
-    use crate::pal::{Memory, OsError};
+    use crate::pal::{Memory, MemorySource, OptionDefaults, OsError};
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -627,12 +625,15 @@ fn platform_decommit_refusal_and_donated_memory_are_tolerated() {
     // SAFETY: allocations are fresh, aligned, exclusively owned and zeroed;
     // nothing is ever released or protected.
     unsafe impl<const OS_ALLOC: bool> Memory for RefusingMemory<OS_ALLOC> {
-        const OS_ALLOC_AVAILABLE: bool = OS_ALLOC;
-        const HAS_VIRTUAL_RESERVE: bool = false;
-        const SUPPORTS_ALIGNED_HINT: bool = false;
+        const SOURCE: MemorySource = if OS_ALLOC {
+            MemorySource::Committed
+        } else {
+            MemorySource::Donated
+        };
         const FOREIGN_POINTERS: bool = false;
         const ADDRESS_BASE: bool = false;
-        const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 64 * 1024 * 1024;
+        const OPTION_DEFAULTS: OptionDefaults =
+            OptionDefaults::DEFAULT.with_arena_reserve(64 * 1024 * 1024);
 
         fn mem_config() -> MemConfig {
             MemConfig::new(4096, 4096, crate::allocator::config::MAX_VA_BITS)
@@ -893,14 +894,13 @@ fn use_numa_nodes_env_caps_but_never_exceeds_host_topology() {
         } else {
             // Memory-only nodes are nobody's home, so the count can be lower
             // than the allowed nodes, but never higher.
-            let host_count = <P as Pal>::Services::numa_node_mask()
-                .count()
-                .clamp(1, usize::from(u8::MAX)) as u8;
+            let numa = <P as Pal>::Services::NUMA;
+            let host_count = (numa.nodes)().count().clamp(1, usize::from(u8::MAX)) as u8;
             let expected = super::NumaTopology::resolve(
-                <P as Pal>::Services::numa_node_mask(),
+                (numa.nodes)(),
                 Some(8),
-                <P as Pal>::Services::numa_cpu_node_mask,
-                <P as Pal>::Services::numa_nearest_node,
+                numa.cpu_nodes,
+                numa.nearest_node,
             )
             .count();
             assert_eq!(super::numa_node_count::<P>(), expected);

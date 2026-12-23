@@ -36,17 +36,18 @@ use crate::pal::cpu_nodes::CpuNodeCache;
 use rimalloc_core::__raw::config::MIB;
 #[cfg(all(target_os = "linux", not(miri)))]
 use rimalloc_core::__raw::stack_str::StackStr;
-#[cfg(all(target_os = "linux", not(miri)))]
-use rimalloc_core::NumaNodeMask;
+use rimalloc_core::HostHooks;
 #[cfg(miri)]
 use rimalloc_core::parts::SpinLock;
 #[cfg(not(miri))]
 use rimalloc_core::parts::WaitLock;
 #[cfg(not(miri))]
 use rimalloc_core::{
-    CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
-    ProcessInfo,
+    CommitOutcome, DecommitOutcome, HugePageOps, MemConfig, MemorySource, OptionDefaults, OsAlloc,
+    OsAllocRequest, OsError, PageAccess,
 };
+#[cfg(all(target_os = "linux", not(miri)))]
+use rimalloc_core::{NumaNodeMask, NumaOps};
 
 #[cfg(any(test, rimalloc_errno_get))]
 pub(crate) use posix::last_errno as get_errno;
@@ -72,6 +73,21 @@ unsafe impl rimalloc_core::Pal for HostPal {
     type Threads = Os;
     type Services = Os;
     const SIMD_ZERO: bool = true;
+    const HOSTED: HostHooks = HostHooks {
+        // bionic's `getenv` is not usable while the process is still loading.
+        getenv_after_load: cfg!(target_os = "android"),
+        #[cfg(all(target_arch = "aarch64", target_feature = "lse", not(miri)))]
+        missing_cpu_feature,
+        #[cfg(not(miri))]
+        remove_exit_hook: posix::remove_exit_hook,
+        #[cfg(not(miri))]
+        process_info: posix::process_info_kib,
+        #[cfg(all(target_env = "gnu", not(miri)))]
+        register_fork_handlers,
+        #[cfg(not(any(target_env = "gnu", miri)))]
+        register_fork_handlers: posix::register_fork_handlers,
+        ..tls::HOOKS
+    };
 
     #[inline(always)]
     unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
@@ -416,14 +432,15 @@ pub(crate) struct Os;
 // SAFETY: anonymous `mmap` returns exclusively owned, page-aligned, zeroed
 // memory; `free`/`decommit`/`reset`/`protect` preserve `errno` and never unwind.
 unsafe impl rimalloc_core::Memory for Os {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = true;
-    const SUPPORTS_ALIGNED_HINT: bool = true;
+    const SOURCE: MemorySource = MemorySource::Reservable;
     const FOREIGN_POINTERS: bool = false;
     const ADDRESS_BASE: bool = false;
-    const TRANSPARENT_HUGE_PAGES: bool = true;
-    const EXPLICIT_LARGE_OS_PAGES: bool = true;
-    const ALLOW_THP_BY_DEFAULT: bool = cfg!(not(target_os = "android"));
+    const TRANSPARENT_HUGE_PAGES: Option<HugePageOps> = Some(HugePageOps {
+        enable: thp_enable,
+        collapse: thp_collapse,
+    });
+    const OPTION_DEFAULTS: OptionDefaults =
+        OptionDefaults::DEFAULT.with_allow_thp(cfg!(not(target_os = "android")));
 
     fn mem_config() -> MemConfig {
         posix::mem_init_config()
@@ -504,25 +521,143 @@ unsafe impl rimalloc_core::Memory for Os {
     unsafe fn protect(start: NonNull<u8>, size: usize, access: PageAccess) -> Result<(), OsError> {
         unsafe { posix::protect(start, size, access) }
     }
+}
 
-    unsafe fn thp_enable(addr: NonNull<u8>, size: usize) {
-        THP_ARMED.store(true, Ordering::Relaxed);
-        // Best effort, invisible to the caller: a range that cannot take huge pages (memory the
-        // application handed to the allocator) leaves `errno` as it was, because
-        // `posix::madvise` restores it.
-        let _ = unsafe { posix::madvise(addr, size, sys::MADV_HUGEPAGE) };
-    }
+/// # Safety
+/// `addr..addr + size` must be memory this allocator manages.
+#[cfg(not(miri))]
+unsafe fn thp_enable(addr: NonNull<u8>, size: usize) {
+    THP_ARMED.store(true, Ordering::Relaxed);
+    // Best effort, invisible to the caller: a range that cannot take huge pages (memory the
+    // application handed to the allocator) leaves `errno` as it was, because
+    // `posix::madvise` restores it.
+    let _ = unsafe { posix::madvise(addr, size, sys::MADV_HUGEPAGE) };
+}
 
-    unsafe fn thp_collapse(addr: NonNull<u8>, size: usize) {
-        // Best effort, as above; `EINVAL` on a kernel before 6.1.
-        let _ = unsafe { posix::madvise(addr, size, sys::MADV_COLLAPSE) };
+/// # Safety
+/// `addr..addr + size` must be memory this allocator manages.
+#[cfg(not(miri))]
+unsafe fn thp_collapse(addr: NonNull<u8>, size: usize) {
+    // Best effort, as above; `EINVAL` on a kernel before 6.1.
+    let _ = unsafe { posix::madvise(addr, size, sys::MADV_COLLAPSE) };
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+fn numa_node() -> usize {
+    let _preserve = posix::PreserveErrno::enter();
+    // SAFETY: `sched_getcpu` takes no pointers and returns the CPU index or -1.
+    let cpu = unsafe { sys::sched_getcpu() };
+    if let Some(node) = usize::try_from(cpu)
+        .ok()
+        .and_then(|cpu| CPU_TO_NODE.get(cpu))
+    {
+        return node;
     }
+    let mut node: core::ffi::c_uint = 0;
+    let mut ncpu: core::ffi::c_uint = 0;
+    // SAFETY: Linux `getcpu(2)` writes two `unsigned int` values; the
+    // cache argument is unused.
+    let err = unsafe {
+        sys::syscall(
+            sys::SYS_getcpu,
+            &raw mut ncpu,
+            &raw mut node,
+            ptr::null_mut::<c_void>(),
+        )
+    };
+    if err != 0 {
+        return 0;
+    }
+    // The exact pair that `getcpu` returned: the thread may have moved since.
+    CPU_TO_NODE.set(ncpu as usize, node as usize);
+    node as usize
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+fn numa_nodes() -> NumaNodeMask {
+    let _preserve = posix::PreserveErrno::enter();
+    let mems_allowed = query_mempolicy_mems_allowed()
+        .or_else(read_proc_mems_allowed)
+        .or_else(|| read_sysfs_node_list(c"/sys/devices/system/node/has_memory"))
+        .unwrap_or(NumaNodeMask::SINGLE_ZERO);
+    if mems_allowed.count() <= 1 {
+        return mems_allowed;
+    }
+    match query_task_mempolicy() {
+        Some((sys::MPOL_BIND, Some(bind_mask))) => mems_allowed.intersect(bind_mask),
+        Some((
+            sys::MPOL_INTERLEAVE
+            | sys::MPOL_WEIGHTED_INTERLEAVE
+            | sys::MPOL_PREFERRED
+            | sys::MPOL_PREFERRED_MANY,
+            _,
+        )) => {
+            // Operator selected an explicit process-wide memory policy (e.g.,
+            // `numactl --interleave=all` or `--preferred=N`): do not split arenas
+            // per CPU. (`mbind_preferred` checks the policy itself, each time.)
+            NumaNodeMask::SINGLE_ZERO
+        }
+        _ => mems_allowed,
+    }
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+fn numa_cpu_nodes() -> Option<NumaNodeMask> {
+    let _preserve = posix::PreserveErrno::enter();
+    read_sysfs_node_list(c"/sys/devices/system/node/has_cpu")
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+fn numa_nearest_node(node: u8, candidates: NumaNodeMask) -> Option<u8> {
+    let _preserve = posix::PreserveErrno::enter();
+    let online = read_sysfs_node_list(c"/sys/devices/system/node/online")?;
+    let path = StackStr::<64>::format(format_args!(
+        "/sys/devices/system/node/node{node}/distance\0"
+    ));
+    // At most 256 distances of up to three digits each.
+    let mut row = [0u8; 2048];
+    let len = read_whole_file(CStr::from_bytes_with_nul(path.as_bytes()).ok()?, &mut row)?;
+    nearest_node_in_distance_row(node, &row[..len], online, candidates)
+}
+
+/// The repository's Cargo configuration builds Linux arm64 with LSE.
+#[cfg(all(target_arch = "aarch64", target_feature = "lse", not(miri)))]
+fn missing_cpu_feature() -> Option<&'static str> {
+    // SAFETY: `getauxval` has no preconditions.
+    let hwcap = unsafe { sys::getauxval(sys::AT_HWCAP) };
+    (hwcap & sys::HWCAP_ATOMICS == 0).then_some(
+        "rimalloc: this library was built for the ARMv8.1 atomic instructions (LSE), \
+         which this CPU lacks; rebuild it with RUSTFLAGS=\"-C target-feature=-lse\"\n",
+    )
+}
+
+#[cfg(all(target_env = "gnu", not(miri)))]
+fn register_fork_handlers(
+    prepare: extern "C" fn(),
+    parent: extern "C" fn(),
+    child: extern "C" fn(),
+) {
+    // SAFETY: the handlers are plain functions of this image, and
+    // `__dso_handle` is the image's handle that the C runtime start files
+    // define (null in an executable), so unloading the image removes them.
+    let _: c_int = unsafe {
+        sys::__register_atfork(Some(prepare), Some(parent), Some(child), sys::__dso_handle)
+    };
 }
 
 // SAFETY: Linux/Android services never allocate from this allocator or unwind.
 unsafe impl rimalloc_core::Services for Os {
-    /// bionic's `getenv` is not usable while the process is still loading.
-    const GETENV_DURING_PRELOAD: bool = cfg!(not(target_os = "android"));
+    // Android and Miri keep the default of one node: Android's sandbox need not
+    // allow the NUMA system calls (and upstream makes none there), and Miri has
+    // neither `getcpu` nor `/sys`.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    const NUMA: NumaOps = NumaOps {
+        current_node: numa_node,
+        nodes: numa_nodes,
+        cpu_nodes: numa_cpu_nodes,
+        nearest_node: numa_nearest_node,
+    };
+    const HAS_FORK: bool = true;
 
     fn abort() -> ! {
         // SAFETY: `abort` has no preconditions.
@@ -590,17 +725,6 @@ unsafe impl rimalloc_core::Services for Os {
         posix::write_stderr(msg);
     }
 
-    /// The repository's Cargo configuration builds Linux arm64 with LSE.
-    #[cfg(all(target_arch = "aarch64", target_feature = "lse", not(miri)))]
-    fn missing_cpu_feature() -> Option<&'static str> {
-        // SAFETY: `getauxval` has no preconditions.
-        let hwcap = unsafe { sys::getauxval(sys::AT_HWCAP) };
-        (hwcap & sys::HWCAP_ATOMICS == 0).then_some(
-            "rimalloc: this library was built for the ARMv8.1 atomic instructions (LSE), \
-             which this CPU lacks; rebuild it with RUSTFLAGS=\"-C target-feature=-lse\"\n",
-        )
-    }
-
     #[cfg(target_os = "linux")]
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
         posix::getenv(name, result)
@@ -635,112 +759,6 @@ unsafe impl rimalloc_core::Services for Os {
         }
         result[..val_bytes.len()].copy_from_slice(val_bytes);
         Ok(Some(val_bytes.len()))
-    }
-
-    // Android and Miri keep the one-node defaults: Android's sandbox need not
-    // allow the NUMA system calls (and upstream makes none there), and Miri has
-    // neither `getcpu` nor `/sys`.
-    #[cfg(all(target_os = "linux", not(miri)))]
-    fn numa_node() -> usize {
-        let _preserve = posix::PreserveErrno::enter();
-        // SAFETY: `sched_getcpu` takes no pointers and returns the CPU index or -1.
-        let cpu = unsafe { sys::sched_getcpu() };
-        if let Some(node) = usize::try_from(cpu)
-            .ok()
-            .and_then(|cpu| CPU_TO_NODE.get(cpu))
-        {
-            return node;
-        }
-        let mut node: core::ffi::c_uint = 0;
-        let mut ncpu: core::ffi::c_uint = 0;
-        // SAFETY: Linux `getcpu(2)` writes two `unsigned int` values; the
-        // cache argument is unused.
-        let err = unsafe {
-            sys::syscall(
-                sys::SYS_getcpu,
-                &raw mut ncpu,
-                &raw mut node,
-                ptr::null_mut::<c_void>(),
-            )
-        };
-        if err != 0 {
-            return 0;
-        }
-        // The exact pair that `getcpu` returned: the thread may have moved since.
-        CPU_TO_NODE.set(ncpu as usize, node as usize);
-        node as usize
-    }
-
-    #[cfg(all(target_os = "linux", not(miri)))]
-    fn numa_node_mask() -> NumaNodeMask {
-        let _preserve = posix::PreserveErrno::enter();
-        let mems_allowed = query_mempolicy_mems_allowed()
-            .or_else(read_proc_mems_allowed)
-            .or_else(|| read_sysfs_node_list(c"/sys/devices/system/node/has_memory"))
-            .unwrap_or(NumaNodeMask::SINGLE_ZERO);
-        if mems_allowed.count() <= 1 {
-            return mems_allowed;
-        }
-        match query_task_mempolicy() {
-            Some((sys::MPOL_BIND, Some(bind_mask))) => mems_allowed.intersect(bind_mask),
-            Some((
-                sys::MPOL_INTERLEAVE
-                | sys::MPOL_WEIGHTED_INTERLEAVE
-                | sys::MPOL_PREFERRED
-                | sys::MPOL_PREFERRED_MANY,
-                _,
-            )) => {
-                // Operator selected an explicit process-wide memory policy (e.g.,
-                // `numactl --interleave=all` or `--preferred=N`): do not split arenas
-                // per CPU. (`mbind_preferred` checks the policy itself, each time.)
-                NumaNodeMask::SINGLE_ZERO
-            }
-            _ => mems_allowed,
-        }
-    }
-
-    #[cfg(all(target_os = "linux", not(miri)))]
-    fn numa_cpu_node_mask() -> Option<NumaNodeMask> {
-        let _preserve = posix::PreserveErrno::enter();
-        read_sysfs_node_list(c"/sys/devices/system/node/has_cpu")
-    }
-
-    #[cfg(all(target_os = "linux", not(miri)))]
-    fn numa_nearest_node(node: u8, candidates: NumaNodeMask) -> Option<u8> {
-        let _preserve = posix::PreserveErrno::enter();
-        let online = read_sysfs_node_list(c"/sys/devices/system/node/online")?;
-        let path = StackStr::<64>::format(format_args!(
-            "/sys/devices/system/node/node{node}/distance\0"
-        ));
-        // At most 256 distances of up to three digits each.
-        let mut row = [0u8; 2048];
-        let len = read_whole_file(CStr::from_bytes_with_nul(path.as_bytes()).ok()?, &mut row)?;
-        nearest_node_in_distance_row(node, &row[..len], online, candidates)
-    }
-
-    #[cfg(not(miri))]
-    fn process_info(pinfo: ProcessInfo) -> ProcessInfo {
-        posix::process_info_kib(pinfo)
-    }
-
-    const HAS_FORK: bool = true;
-
-    #[cfg(not(miri))]
-    fn register_fork_handlers(
-        prepare: extern "C" fn(),
-        parent: extern "C" fn(),
-        child: extern "C" fn(),
-    ) {
-        #[cfg(target_env = "gnu")]
-        // SAFETY: the handlers are plain functions of this image, and
-        // `__dso_handle` is the image's handle that the C runtime start files
-        // define (null in an executable), so unloading the image removes them.
-        let _: c_int = unsafe {
-            sys::__register_atfork(Some(prepare), Some(parent), Some(child), sys::__dso_handle)
-        };
-        #[cfg(any(target_env = "musl", target_os = "android"))]
-        // SAFETY: the handlers are plain functions that live for the whole process.
-        let _: c_int = unsafe { sys::pthread_atfork(Some(prepare), Some(parent), Some(child)) };
     }
 }
 

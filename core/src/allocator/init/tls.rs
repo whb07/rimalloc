@@ -122,7 +122,7 @@ impl PagePtr {
 
 #[inline]
 pub fn main_theap_tls_peek<P: Pal>() -> Option<ThreadHeapPtr> {
-    if P::Tls::LAZY_COLD_SLOTS {
+    if P::HOSTED.lazy_main_slot_exists.is_some() {
         // The default slot is cheaper than a lazy cold slot and usually holds
         // the main heap's thread heap already.
         // SAFETY: reads the current thread's default-heap slot.
@@ -140,8 +140,8 @@ pub fn main_theap_tls_peek<P: Pal>() -> Option<ThreadHeapPtr> {
 #[inline]
 pub fn main_theap_tls_set<P: Pal>(theap: Option<ThreadHeapPtr>) {
     let theap = theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr);
-    if P::Tls::LAZY_COLD_SLOTS
-        && !P::Tls::slot_exists::<{ ThreadSlot::THEAP_MAIN }>()
+    if let Some(main_slot_exists) = P::HOSTED.lazy_main_slot_exists
+        && !main_slot_exists()
         // Nothing to clear, or `main_theap_tls_peek` finds it in the
         // default slot: leave the cold slot uncreated.
         // SAFETY: reads the current thread's default-heap slot.

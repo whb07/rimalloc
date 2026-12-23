@@ -17,7 +17,10 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use rimalloc_core::{Allocator, CAllocError, Config, Heap, MemConfig, Memory, OsError, Services};
+use rimalloc_core::{
+    Allocator, CAllocError, Config, Heap, MemConfig, Memory, MemorySource, OptionDefaults, OsError,
+    Services,
+};
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
@@ -58,12 +61,11 @@ struct CountingLibcMemory;
 // SAFETY: delegates all OS operations to `embedder::PosixMemory` while
 // configuring a 4 MiB arena object threshold and counting `free` calls.
 unsafe impl Memory for CountingLibcMemory {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = true;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const SOURCE: MemorySource = MemorySource::Reservable;
     const FOREIGN_POINTERS: bool = false;
     const ADDRESS_BASE: bool = false;
-    const ARENA_MAX_OBJECT_SIZE_BYTES_BY_DEFAULT: usize = 4 * 1024 * 1024;
+    const OPTION_DEFAULTS: OptionDefaults =
+        OptionDefaults::DEFAULT.with_arena_max_object_size(4 * 1024 * 1024);
 
     fn mem_config() -> MemConfig {
         embedder::PosixMemory::mem_config()
@@ -196,7 +198,7 @@ fn c_shaped_api_alignment_zero_size_shrink_realloc_and_errors() {
     );
     SECURE_EXEC.store(false, Ordering::Release);
 
-    // 6. Allocations above `ARENA_MAX_OBJECT_SIZE_BYTES_BY_DEFAULT` (4 MiB)
+    // 6. Allocations above the largest arena object size (4 MiB)
     // bypass arenas and call `Memory::free` immediately on free.
     assert_eq!(Config::<LibcPal>::arena_max_object_size(), 4 * 1024 * 1024);
     let big_size = 8 * 1024 * 1024;

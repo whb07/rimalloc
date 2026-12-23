@@ -15,7 +15,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::sys;
-use rimalloc_core::ThreadSlot;
+use rimalloc_core::{HostHooks, ThreadSlot};
 
 /// The `TlsAlloc` index of each slot; `TLS_OUT_OF_INDEXES` until first written.
 static INDEX: [AtomicU32; ThreadSlot::COUNT] =
@@ -86,37 +86,40 @@ unsafe fn teb_slot_ptr(index: u32) -> *mut *mut u8 {
 
 pub(crate) struct Tls;
 
+pub(crate) const HOOKS: HostHooks = HostHooks {
+    lazy_main_slot_exists: Some(|| slot_exists(ThreadSlot::THEAP_MAIN)),
+    release_thread_slots: free_indices,
+    ..HostHooks::NONE
+};
+
+#[inline(always)]
+fn slot_exists(slot: usize) -> bool {
+    INDEX[slot].load(Ordering::Acquire) != sys::TLS_OUT_OF_INDEXES
+}
+
+/// Allocates the hot-path TLS indices up front during process attach so first
+/// use and thread teardown never need `TlsAlloc` for them.
+pub(crate) fn allocate_hot_indices() {
+    for slot in [ThreadSlot::THEAP_DEFAULT, ThreadSlot::THEAP_CACHED] {
+        if !slot_exists(slot) {
+            let _ = allocate_index(slot);
+        }
+    }
+}
+
+fn free_indices() {
+    for index in &INDEX {
+        let index = index.swap(sys::TLS_OUT_OF_INDEXES, Ordering::AcqRel);
+        if index != sys::TLS_OUT_OF_INDEXES {
+            // SAFETY: `index` came from `TlsAlloc` and is freed once.
+            let _ = unsafe { sys::TlsFree(index) };
+        }
+    }
+}
+
 // SAFETY: direct TEB slot reads/writes move raw words without allocating or
 // locking; the TEB address is page-aligned and unique per live thread.
 unsafe impl rimalloc_core::Tls for Tls {
-    const INIT_AS_NULL: bool = true;
-    const LAZY_COLD_SLOTS: bool = true;
-
-    /// Allocates the hot-path TLS indices up front during process attach so
-    /// first use and thread teardown never need `TlsAlloc` for them.
-    fn process_init() {
-        for slot in [ThreadSlot::THEAP_DEFAULT, ThreadSlot::THEAP_CACHED] {
-            if INDEX[slot].load(Ordering::Acquire) == sys::TLS_OUT_OF_INDEXES {
-                let _ = allocate_index(slot);
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn slot_exists<const SLOT: usize>() -> bool {
-        INDEX[SLOT].load(Ordering::Acquire) != sys::TLS_OUT_OF_INDEXES
-    }
-
-    fn process_done() {
-        for index in &INDEX {
-            let index = index.swap(sys::TLS_OUT_OF_INDEXES, Ordering::AcqRel);
-            if index != sys::TLS_OUT_OF_INDEXES {
-                // SAFETY: `index` came from `TlsAlloc` and is freed once.
-                let _ = unsafe { sys::TlsFree(index) };
-            }
-        }
-    }
-
     #[inline(always)]
     fn get<const SLOT: usize>() -> *mut u8 {
         // Acquire pairs with `allocate_index`'s AcqRel CAS so any prior

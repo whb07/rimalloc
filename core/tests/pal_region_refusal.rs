@@ -4,7 +4,7 @@
 #![cfg(all(unix, not(miri)))]
 
 use rimalloc_core::parts::FixedRegion;
-use rimalloc_core::{Allocator, MemConfig, Memory};
+use rimalloc_core::{Allocator, MemConfig, Memory, MemorySource};
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
@@ -13,9 +13,7 @@ struct LargePageRegion;
 
 // SAFETY: forwards to `FixedRegion`, with a large page size.
 unsafe impl Memory for LargePageRegion {
-    const OS_ALLOC_AVAILABLE: bool = FixedRegion::<0>::OS_ALLOC_AVAILABLE;
-    const HAS_VIRTUAL_RESERVE: bool = FixedRegion::<0>::HAS_VIRTUAL_RESERVE;
-    const SUPPORTS_ALIGNED_HINT: bool = FixedRegion::<0>::SUPPORTS_ALIGNED_HINT;
+    const SOURCE: MemorySource = FixedRegion::<0>::SOURCE;
     const FOREIGN_POINTERS: bool = FixedRegion::<0>::FOREIGN_POINTERS;
     const ADDRESS_BASE: bool = false;
 

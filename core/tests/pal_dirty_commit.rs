@@ -12,8 +12,8 @@ use std::sync::Mutex;
 
 use rimalloc_core::conformance::check_memory;
 use rimalloc_core::{
-    Allocator, CommitMode, CommitOutcome, DecommitOutcome, MemConfig, Memory, OsAlloc,
-    OsAllocRequest, OsError, PageAccess,
+    Allocator, CommitMode, CommitOutcome, Config, DecommitOutcome, MemConfig, Memory, MemorySource,
+    OsAlloc, OsAllocRequest, OsError, PageAccess,
 };
 
 #[path = "support/pal_embedder.rs"]
@@ -69,9 +69,7 @@ struct DirtyMemory;
 // SAFETY: every range is a private mapping, inaccessible until committed; the
 // zero reports are truthful.
 unsafe impl Memory for DirtyMemory {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = true;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const SOURCE: MemorySource = MemorySource::Reservable;
     const FOREIGN_POINTERS: bool = true;
     const ADDRESS_BASE: bool = false;
 
@@ -124,7 +122,9 @@ unsafe impl Memory for DirtyMemory {
     }
 }
 
-static ALLOC: Allocator<embedder::PosixPal<DirtyMemory>> = Allocator::new();
+type DirtyPal = embedder::PosixPal<DirtyMemory>;
+
+static ALLOC: Allocator<DirtyPal> = Allocator::new();
 
 #[test]
 fn dirty_commits_never_show_through() {
@@ -162,4 +162,13 @@ fn dirty_commits_never_show_through() {
             }
         }
     }
+}
+
+/// Arenas are committed up front for explicit large pages. This platform has
+/// none (its `large_page_size` is zero), so allowing them changes nothing.
+#[test]
+fn allowing_large_pages_the_platform_lacks_commits_nothing_up_front() {
+    assert!(!Config::<DirtyPal>::eager_commit());
+    Config::<DirtyPal>::set_allow_large_os_pages(true);
+    assert!(!Config::<DirtyPal>::eager_commit());
 }

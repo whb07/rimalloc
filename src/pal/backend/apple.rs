@@ -24,12 +24,13 @@ use core::ffi::{c_int, c_void};
 #[cfg(not(miri))]
 use core::ptr::NonNull;
 
+use rimalloc_core::HostHooks;
 #[cfg(miri)]
 use rimalloc_core::parts::SpinLock;
 #[cfg(not(miri))]
 use rimalloc_core::{
-    CommitOutcome, DecommitOutcome, MemConfig, OsAlloc, OsAllocRequest, OsError, PageAccess,
-    ProcessInfo,
+    CommitOutcome, DecommitOutcome, MemConfig, MemorySource, OptionDefaults, OsAlloc,
+    OsAllocRequest, OsError, PageAccess, ProcessInfo,
 };
 
 #[cfg(any(test, rimalloc_errno_get))]
@@ -56,6 +57,17 @@ unsafe impl rimalloc_core::Pal for HostPal {
     type Threads = Os;
     type Services = Os;
     const SIMD_ZERO: bool = true;
+    const HOSTED: HostHooks = HostHooks {
+        random_after_init: true,
+        #[cfg(not(miri))]
+        remove_exit_hook: posix::remove_exit_hook,
+        #[cfg(not(miri))]
+        process_info,
+        // The interposed malloc zone coordinates `fork` itself.
+        #[cfg(not(any(miri, rimalloc_osx_interpose)))]
+        register_fork_handlers: posix::register_fork_handlers,
+        ..tls::HOOKS
+    };
 
     #[inline(always)]
     unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
@@ -83,12 +95,10 @@ pub(crate) struct Os;
 // SAFETY: anonymous `mmap` returns exclusively owned, page-aligned, zeroed
 // memory; `free`/`decommit`/`reset`/`protect` preserve `errno` and never unwind.
 unsafe impl rimalloc_core::Memory for Os {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = true;
-    const SUPPORTS_ALIGNED_HINT: bool = true;
+    const SOURCE: MemorySource = MemorySource::Reservable;
     const FOREIGN_POINTERS: bool = true;
     const ADDRESS_BASE: bool = false;
-    const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
+    const OPTION_DEFAULTS: OptionDefaults = OptionDefaults::DEFAULT.with_page_map_commit(true);
 
     fn mem_config() -> MemConfig {
         posix::mem_init_config()
@@ -147,9 +157,33 @@ unsafe impl rimalloc_core::Memory for Os {
     }
 }
 
+#[cfg(not(miri))]
+fn process_info(mut pinfo: ProcessInfo) -> ProcessInfo {
+    let Some(usage) = posix::process_info_rusage(&mut pinfo) else {
+        return pinfo;
+    };
+    let mut info = sys::mach_task_basic_info::default();
+    let mut count = sys::MACH_TASK_BASIC_INFO_COUNT;
+    // SAFETY: `info` has the exact layout and count for `MACH_TASK_BASIC_INFO`.
+    if unsafe {
+        sys::task_info(
+            sys::mach_task_self_,
+            sys::MACH_TASK_BASIC_INFO,
+            (&raw mut info).cast::<c_int>(),
+            &raw mut count,
+        )
+    } == 0
+    {
+        pinfo.current_rss = info.resident_size as usize;
+    }
+    // Darwin reports the peak resident size in bytes.
+    pinfo.peak_rss = usage.ru_maxrss as usize;
+    pinfo
+}
+
 // SAFETY: Darwin libSystem services never allocate from this allocator or unwind.
 unsafe impl rimalloc_core::Services for Os {
-    const RANDOM_BUF_DURING_HEAP_INIT: bool = false;
+    const HAS_FORK: bool = true;
 
     fn abort() -> ! {
         // SAFETY: `abort` has no preconditions.
@@ -176,42 +210,6 @@ unsafe impl rimalloc_core::Services for Os {
 
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
         posix::getenv(name, result)
-    }
-
-    #[cfg(not(miri))]
-    fn process_info(mut pinfo: ProcessInfo) -> ProcessInfo {
-        let Some(usage) = posix::process_info_rusage(&mut pinfo) else {
-            return pinfo;
-        };
-        let mut info = sys::mach_task_basic_info::default();
-        let mut count = sys::MACH_TASK_BASIC_INFO_COUNT;
-        // SAFETY: `info` has the exact layout and count for `MACH_TASK_BASIC_INFO`.
-        if unsafe {
-            sys::task_info(
-                sys::mach_task_self_,
-                sys::MACH_TASK_BASIC_INFO,
-                (&raw mut info).cast::<c_int>(),
-                &raw mut count,
-            )
-        } == 0
-        {
-            pinfo.current_rss = info.resident_size as usize;
-        }
-        // Darwin reports the peak resident size in bytes.
-        pinfo.peak_rss = usage.ru_maxrss as usize;
-        pinfo
-    }
-
-    const HAS_FORK: bool = true;
-
-    #[cfg(all(not(miri), not(rimalloc_osx_interpose)))]
-    fn register_fork_handlers(
-        prepare: extern "C" fn(),
-        parent: extern "C" fn(),
-        child: extern "C" fn(),
-    ) {
-        // SAFETY: the handlers are plain functions that live for the whole process.
-        let _ = unsafe { sys::pthread_atfork(Some(prepare), Some(parent), Some(child)) };
     }
 }
 

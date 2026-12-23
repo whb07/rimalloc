@@ -13,8 +13,8 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::contract::{
-    CommitOutcome, DecommitOutcome, LockWord, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError,
-    PageAccess, RawLock, ThreadSlot, Threads, Tls,
+    CommitOutcome, DecommitOutcome, LockWord, MemConfig, Memory, MemorySource, OptionDefaults,
+    OsAlloc, OsAllocRequest, OsError, PageAccess, RawLock, ThreadSlot, Threads, Tls,
 };
 
 // ---------------------------------------------------------------------------
@@ -361,17 +361,16 @@ pub struct FixedRegion<
     const MIN_ARENA_SIZE: usize = { crate::allocator::arena::ARENA_MIN_SIZE },
 >;
 
-// SAFETY: refuses `alloc` (`OS_ALLOC_AVAILABLE = false`) and `protect`
+// SAFETY: refuses `alloc` (its source is `Donated`) and `protect`
 // (`ENOSYS`) truthfully without allocating, mutating `errno`, or unwinding.
 unsafe impl<const ADDRESS_BASE: usize, const VA_BITS: usize, const MIN_ARENA_SIZE: usize> Memory
     for FixedRegion<ADDRESS_BASE, VA_BITS, MIN_ARENA_SIZE>
 {
-    const OS_ALLOC_AVAILABLE: bool = false;
-    const HAS_VIRTUAL_RESERVE: bool = false;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const SOURCE: MemorySource = MemorySource::Donated;
     const FOREIGN_POINTERS: bool = true;
     const ADDRESS_BASE: bool = ADDRESS_BASE != 0;
-    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 2 * 1024 * 1024;
+    const OPTION_DEFAULTS: OptionDefaults =
+        OptionDefaults::DEFAULT.with_arena_reserve(2 * 1024 * 1024);
 
     fn mem_config() -> MemConfig {
         const {

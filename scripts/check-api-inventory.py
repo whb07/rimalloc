@@ -30,11 +30,15 @@ CORE_CRATE_ROOT_ITEMS = {
     "Config",
     "DecommitOutcome",
     "Heap",
+    "HugePageOps",
     "LargePageRequest",
     "LockWord",
     "MemConfig",
     "Memory",
+    "MemorySource",
     "NumaNodeMask",
+    "NumaOps",
+    "OptionDefaults",
     "OsAlloc",
     "OsAllocRequest",
     "OsError",
@@ -50,7 +54,7 @@ CORE_CRATE_ROOT_ITEMS = {
     "parts",
 }
 # `__raw` is the unstable bridge to the hosted crate, not public API.
-CORE_CRATE_DOC_HIDDEN_ROOT_ITEMS = {"ProcessInfo", "__raw"}
+CORE_CRATE_DOC_HIDDEN_ROOT_ITEMS = {"HostHooks", "ProcessInfo", "__raw"}
 
 DOC_HIDDEN_ROOT_MODULES = {
     "__artifact",

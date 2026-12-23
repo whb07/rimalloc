@@ -13,7 +13,8 @@ use std::vec::Vec;
 
 use super::Os;
 use rimalloc_core::{
-    CommitOutcome, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError, PageAccess,
+    CommitOutcome, DecommitOutcome, MemConfig, Memory, MemorySource, OptionDefaults, OsAlloc,
+    OsAllocRequest, OsError, PageAccess,
 };
 
 const PAGE_SIZE: usize = 4096;
@@ -25,14 +26,13 @@ static LIVE: Mutex<Vec<(usize, Layout)>> = Mutex::new(Vec::new());
 // SAFETY: Miri allocations are exclusively owned, page-aligned, zeroed, and
 // tracked until `free` releases them.
 unsafe impl Memory for Os {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
-    const HAS_VIRTUAL_RESERVE: bool = false;
+    const SOURCE: MemorySource = MemorySource::Committed;
     const FOREIGN_POINTERS: bool = false;
     const ADDRESS_BASE: bool = false;
     // Keeps the interpreter's footprint small: an arena is one zeroed block.
-    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 64 * 1024 * 1024;
-    const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
+    const OPTION_DEFAULTS: OptionDefaults = OptionDefaults::DEFAULT
+        .with_arena_reserve(64 * 1024 * 1024)
+        .with_page_map_commit(true);
 
     fn mem_config() -> MemConfig {
         MemConfig::new(

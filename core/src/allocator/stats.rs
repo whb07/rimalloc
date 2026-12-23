@@ -258,5 +258,5 @@ pub(super) fn process_info<P: Pal>() -> ProcessInfo {
     pinfo.peak_commit = committed.peak().max(0) as usize;
     pinfo.current_rss = pinfo.current_commit;
     pinfo.peak_rss = pinfo.peak_commit;
-    P::Services::process_info(pinfo)
+    (P::HOSTED.process_info)(pinfo)
 }

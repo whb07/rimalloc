@@ -16,8 +16,8 @@ use rimalloc_core::parts::{
     ContextTls, FixedRegion, ManualExit, SpinLock, ThreadContext, ThreadContextSource,
 };
 use rimalloc_core::{
-    Allocator, CommitOutcome, DecommitOutcome, Heap, LockWord, MemConfig, Memory, OsAlloc,
-    OsAllocRequest, OsError, PageAccess, Pal, RawLock, Services, Stats,
+    Allocator, CommitOutcome, DecommitOutcome, Heap, LockWord, MemConfig, Memory, MemorySource,
+    OptionDefaults, OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, RawLock, Services, Stats,
 };
 
 #[path = "support/pal_embedder.rs"]
@@ -56,12 +56,10 @@ struct CountingMemory;
 
 // SAFETY: forwards to the shipped fixed-region part.
 unsafe impl Memory for CountingMemory {
-    const OS_ALLOC_AVAILABLE: bool = InnerMemory::OS_ALLOC_AVAILABLE;
-    const HAS_VIRTUAL_RESERVE: bool = InnerMemory::HAS_VIRTUAL_RESERVE;
-    const SUPPORTS_ALIGNED_HINT: bool = InnerMemory::SUPPORTS_ALIGNED_HINT;
+    const SOURCE: MemorySource = InnerMemory::SOURCE;
     const FOREIGN_POINTERS: bool = InnerMemory::FOREIGN_POINTERS;
     const ADDRESS_BASE: bool = InnerMemory::ADDRESS_BASE;
-    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = InnerMemory::ARENA_RESERVE_BYTES_BY_DEFAULT;
+    const OPTION_DEFAULTS: OptionDefaults = InnerMemory::OPTION_DEFAULTS;
 
     fn mem_config() -> MemConfig {
         MEMORY_CALLS.fetch_add(1, Ordering::Relaxed);

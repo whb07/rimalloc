@@ -252,21 +252,21 @@ fn linux_numa_node_mask_and_mbind_preferred_work_on_host() {
         CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, Services as _,
     };
     type Mem = <ActivePal as Pal>::Memory;
-    type Svc = <ActivePal as Pal>::Services;
+    let numa = <ActivePal as Pal>::Services::NUMA;
 
     // SAFETY: reads/restores thread-local `errno` and maps/frees one OS page.
     unsafe {
         *sys::errno_location() = 777;
-        let mask = Svc::numa_node_mask();
+        let mask = (numa.nodes)();
         assert_eq!(*sys::errno_location(), 777);
         assert!(!mask.is_empty());
         let first_node = mask.nth(0).expect("at least one allowed NUMA node");
 
-        // Exercise both cold-miss and cached vDSO `numa_node()` paths and verify
+        // Exercise both cold-miss and cached vDSO `current_node` paths and verify
         // `errno` stays untouched (critical for `free()` callers).
-        let current1 = Svc::numa_node();
+        let current1 = (numa.current_node)();
         assert_eq!(*sys::errno_location(), 777);
-        let current2 = Svc::numa_node();
+        let current2 = (numa.current_node)();
         assert_eq!(*sys::errno_location(), 777);
         assert!(current1 <= usize::from(u8::MAX) || current1 == current2);
 

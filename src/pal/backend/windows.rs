@@ -39,8 +39,8 @@ use rimalloc_core::__raw::config::MIB;
 use rimalloc_core::parts::SpinLock;
 #[cfg(not(miri))]
 use rimalloc_core::{
-    CommitMode, CommitOutcome, DecommitOutcome, MemConfig, NumaNodeMask, OsAlloc, OsAllocRequest,
-    OsError, PageAccess, ProcessInfo,
+    CommitMode, CommitOutcome, DecommitOutcome, HostHooks, MemConfig, MemorySource, NumaNodeMask,
+    NumaOps, OsAlloc, OsAllocRequest, OsError, PageAccess, ProcessInfo,
 };
 
 #[cfg(any(test, rimalloc_errno))]
@@ -82,6 +82,12 @@ unsafe impl rimalloc_core::Pal for HostPal {
     type Threads = Os;
     type Services = Os;
     const SIMD_ZERO: bool = true;
+    #[cfg(not(miri))]
+    const HOSTED: HostHooks = HostHooks {
+        is_in_threadpool,
+        process_info,
+        ..tls::HOOKS
+    };
 
     #[inline(always)]
     unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
@@ -144,9 +150,7 @@ pub(crate) struct Os;
 // SAFETY: Win32 `VirtualAlloc` returns exclusively owned, aligned, zeroed
 // memory; `free`/`decommit`/`reset`/`protect` preserve `LastError`.
 unsafe impl rimalloc_core::Memory for Os {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = true;
-    const SUPPORTS_ALIGNED_HINT: bool = true;
+    const SOURCE: MemorySource = MemorySource::Reservable;
     const FOREIGN_POINTERS: bool = false;
     const ADDRESS_BASE: bool = false;
 
@@ -335,7 +339,10 @@ unsafe impl rimalloc_core::Threads for Os {
     // The loader's thread-detach callback below tears a thread down; there is
     // no per-thread hook to arm.
 
-    unsafe fn exit_hook_install(_on_exit: unsafe extern "C" fn(*mut c_void)) {}
+    unsafe fn exit_hook_install(_on_exit: unsafe extern "C" fn(*mut c_void)) {
+        #[cfg(not(miri))]
+        tls::allocate_hot_indices();
+    }
 
     unsafe fn exit_hook_arm(_token: Option<NonNull<c_void>>) {}
 
@@ -343,16 +350,104 @@ unsafe impl rimalloc_core::Threads for Os {
         // SAFETY: `SwitchToThread` has no preconditions.
         let _ = unsafe { sys::SwitchToThread() };
     }
+}
 
-    #[cfg(not(miri))]
-    fn is_in_threadpool() -> bool {
-        // SAFETY: the TEB is live for the calling thread.
-        !unsafe { sys::teb_thread_pool_data() }.is_null()
+#[cfg(not(miri))]
+fn is_in_threadpool() -> bool {
+    // SAFETY: the TEB is live for the calling thread.
+    !unsafe { sys::teb_thread_pool_data() }.is_null()
+}
+
+#[cfg(not(miri))]
+fn numa_node() -> usize {
+    let mut processor = sys::PROCESSOR_NUMBER::default();
+    // SAFETY: `GetCurrentProcessorNumberEx` writes `processor` in userspace
+    // and does not alter `LastError`.
+    unsafe { sys::GetCurrentProcessorNumberEx(&raw mut processor) };
+    let idx = usize::from(processor.Group) * 64 + usize::from(processor.Number);
+    if let Some(node) = CPU_TO_NODE.get(idx) {
+        return node;
     }
+    let _preserve = PreserveLastError::enter();
+    let mut node = 0_u16;
+    // SAFETY: `GetNumaProcessorNodeEx` reads `processor` and writes `node`.
+    if unsafe { sys::GetNumaProcessorNodeEx(&raw const processor, &raw mut node) } == 0 {
+        return 0;
+    }
+    // The system reports an unknown node as 0xffff.
+    if node == u16::MAX {
+        return 0;
+    }
+    CPU_TO_NODE.set(idx, usize::from(node));
+    usize::from(node)
+}
+
+#[cfg(not(miri))]
+fn numa_nodes() -> NumaNodeMask {
+    let _preserve = PreserveLastError::enter();
+    let mut highest = 0_u32;
+    // SAFETY: the call writes the one `u32` it is given.
+    if unsafe { sys::GetNumaHighestNodeNumber(&raw mut highest) } == 0 || highest == 0 {
+        return NumaNodeMask::SINGLE_ZERO;
+    }
+    let max_node = highest.min(u32::from(u8::MAX)) as u16;
+    let mut mask = NumaNodeMask::EMPTY;
+    for node in 0..=max_node {
+        let mut affinity = sys::GROUP_AFFINITY::default();
+        // SAFETY: `affinity` is writable storage for one `GROUP_AFFINITY`.
+        if unsafe { sys::GetNumaNodeProcessorMaskEx(node, &raw mut affinity) } != 0
+            && affinity.Mask != 0
+        {
+            mask.set(node as u8);
+        }
+    }
+    mask
+}
+
+#[cfg(not(miri))]
+fn process_info(mut pinfo: ProcessInfo) -> ProcessInfo {
+    // SAFETY: the system fills in the structures it is given.
+    unsafe {
+        let process = sys::GetCurrentProcess();
+        let mut creation = sys::FILETIME::default();
+        let mut exit = sys::FILETIME::default();
+        let mut kernel = sys::FILETIME::default();
+        let mut user = sys::FILETIME::default();
+        if sys::GetProcessTimes(
+            process,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        ) != 0
+        {
+            pinfo.utime = filetime_ms(user);
+            pinfo.stime = filetime_ms(kernel);
+        }
+        let mut counters = sys::PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<sys::PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        if sys::K32GetProcessMemoryInfo(process, &raw mut counters, counters.cb) != 0 {
+            pinfo.current_rss = counters.WorkingSetSize;
+            pinfo.peak_rss = counters.PeakWorkingSetSize;
+            pinfo.current_commit = counters.PagefileUsage;
+            pinfo.peak_commit = counters.PeakPagefileUsage;
+            pinfo.page_faults = counters.PageFaultCount as usize;
+        }
+    }
+    pinfo
 }
 
 // SAFETY: Win32 services never allocate from this allocator or unwind.
 unsafe impl rimalloc_core::Services for Os {
+    #[cfg(not(miri))]
+    const NUMA: NumaOps = NumaOps {
+        current_node: numa_node,
+        nodes: numa_nodes,
+        ..NumaOps::SINGLE_NODE
+    };
+
     fn abort() -> ! {
         // SAFETY: ends the calling process.
         unsafe {
@@ -451,87 +546,6 @@ unsafe impl rimalloc_core::Services for Os {
         } else {
             Err(())
         }
-    }
-
-    #[cfg(not(miri))]
-    fn numa_node() -> usize {
-        let mut processor = sys::PROCESSOR_NUMBER::default();
-        // SAFETY: `GetCurrentProcessorNumberEx` writes `processor` in userspace
-        // and does not alter `LastError`.
-        unsafe { sys::GetCurrentProcessorNumberEx(&raw mut processor) };
-        let idx = usize::from(processor.Group) * 64 + usize::from(processor.Number);
-        if let Some(node) = CPU_TO_NODE.get(idx) {
-            return node;
-        }
-        let _preserve = PreserveLastError::enter();
-        let mut node = 0_u16;
-        // SAFETY: `GetNumaProcessorNodeEx` reads `processor` and writes `node`.
-        if unsafe { sys::GetNumaProcessorNodeEx(&raw const processor, &raw mut node) } == 0 {
-            return 0;
-        }
-        // The system reports an unknown node as 0xffff.
-        if node == u16::MAX {
-            return 0;
-        }
-        CPU_TO_NODE.set(idx, usize::from(node));
-        usize::from(node)
-    }
-
-    #[cfg(not(miri))]
-    fn numa_node_mask() -> NumaNodeMask {
-        let _preserve = PreserveLastError::enter();
-        let mut highest = 0_u32;
-        // SAFETY: the call writes the one `u32` it is given.
-        if unsafe { sys::GetNumaHighestNodeNumber(&raw mut highest) } == 0 || highest == 0 {
-            return NumaNodeMask::SINGLE_ZERO;
-        }
-        let max_node = highest.min(u32::from(u8::MAX)) as u16;
-        let mut mask = NumaNodeMask::EMPTY;
-        for node in 0..=max_node {
-            let mut affinity = sys::GROUP_AFFINITY::default();
-            // SAFETY: `affinity` is writable storage for one `GROUP_AFFINITY`.
-            if unsafe { sys::GetNumaNodeProcessorMaskEx(node, &raw mut affinity) } != 0
-                && affinity.Mask != 0
-            {
-                mask.set(node as u8);
-            }
-        }
-        mask
-    }
-
-    #[cfg(not(miri))]
-    fn process_info(mut pinfo: ProcessInfo) -> ProcessInfo {
-        // SAFETY: the system fills in the structures it is given.
-        unsafe {
-            let process = sys::GetCurrentProcess();
-            let mut creation = sys::FILETIME::default();
-            let mut exit = sys::FILETIME::default();
-            let mut kernel = sys::FILETIME::default();
-            let mut user = sys::FILETIME::default();
-            if sys::GetProcessTimes(
-                process,
-                &raw mut creation,
-                &raw mut exit,
-                &raw mut kernel,
-                &raw mut user,
-            ) != 0
-            {
-                pinfo.utime = filetime_ms(user);
-                pinfo.stime = filetime_ms(kernel);
-            }
-            let mut counters = sys::PROCESS_MEMORY_COUNTERS {
-                cb: size_of::<sys::PROCESS_MEMORY_COUNTERS>() as u32,
-                ..Default::default()
-            };
-            if sys::K32GetProcessMemoryInfo(process, &raw mut counters, counters.cb) != 0 {
-                pinfo.current_rss = counters.WorkingSetSize;
-                pinfo.peak_rss = counters.PeakWorkingSetSize;
-                pinfo.current_commit = counters.PagefileUsage;
-                pinfo.peak_commit = counters.PeakPagefileUsage;
-                pinfo.page_faults = counters.PageFaultCount as usize;
-            }
-        }
-        pinfo
     }
 }
 

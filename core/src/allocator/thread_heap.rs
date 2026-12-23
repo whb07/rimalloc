@@ -29,7 +29,7 @@ use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::intrusive::{IntrusiveLinks, IntrusiveList, Link};
 use crate::internal::random::RandomCtx;
-use crate::pal::{Pal, Services as _, Threads as _, Tls as _, memcpy_fast};
+use crate::pal::{Pal, Threads as _, Tls as _, memcpy_fast};
 
 /// Per-thread local data. Once a TLD is published only its thread-heap list
 /// (under its lock) and, for the main thread's, `thread_id` change, so a live
@@ -118,7 +118,7 @@ impl Tld {
             thread_seq,
             subproc: Some(NonNull::from(subproc)),
             theaps: AllocMutex::new(IntrusiveList::new()),
-            is_in_threadpool: P::Threads::is_in_threadpool(),
+            is_in_threadpool: (P::HOSTED.is_in_threadpool)(),
             memid,
         }
     }
@@ -1096,12 +1096,10 @@ impl ThreadHeapPtr {
     /// exclusively mutable.
     pub(crate) unsafe fn init_random_fresh<P: Pal>(self) {
         let random = unsafe { &mut *self.as_ref().random_ptr() };
-        if P::Services::RANDOM_BUF_DURING_HEAP_INIT {
-            if !random.init::<P>() {
-                warning_message::<P>(format_args!("unable to use secure randomness\n"));
-            }
-        } else {
+        if P::HOSTED.random_after_init {
             random.init_weak::<P>();
+        } else if !random.init::<P>() {
+            warning_message::<P>(format_args!("unable to use secure randomness\n"));
         }
     }
 

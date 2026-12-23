@@ -11,8 +11,8 @@ use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use rimalloc_core::{
-    Allocator, CommitOutcome, Config, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest,
-    OsError, PageAccess,
+    Allocator, CommitOutcome, Config, DecommitOutcome, MemConfig, Memory, MemorySource,
+    OptionDefaults, OsAlloc, OsAllocRequest, OsError, PageAccess,
 };
 
 #[path = "support/pal_embedder.rs"]
@@ -36,12 +36,11 @@ struct VmMemory;
 // SAFETY: `alloc`/`free`/`decommit`/`commit` maintain valid page-aligned POSIX
 // mappings, never allocate from this allocator, and report `is_zero` truthfully.
 unsafe impl Memory for VmMemory {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = false;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const SOURCE: MemorySource = MemorySource::Committed;
     const FOREIGN_POINTERS: bool = true;
     const ADDRESS_BASE: bool = false;
-    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 2 * 1024 * 1024;
+    const OPTION_DEFAULTS: OptionDefaults =
+        OptionDefaults::DEFAULT.with_arena_reserve(2 * 1024 * 1024);
 
     fn mem_config() -> MemConfig {
         let page = embedder::page_size();

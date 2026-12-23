@@ -35,7 +35,7 @@ use crate::allocator::thread_heap::{HeapToken, ThreadHeapLocal, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::atomic::ForkGateGuard;
 use crate::internal::{DEBUG_MODE, align_up, alloc_debug_assert, mem_is_zero};
-use crate::pal::{Memory as _, Pal};
+use crate::pal::{HugePageOps, Memory as _, Pal};
 
 pub use crate::allocator::config::{
     ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_MAX_CHUNK_OBJ_SIZE, ARENA_MIN_SIZE,
@@ -1092,7 +1092,8 @@ impl<'t> HeapToken<'t> {
         let alloc_size = size_of_slices(slice_count_usize);
         let arena_pending = if !options::disallow_arena_alloc::<P>()
             && !os_align
-            && (!P::Memory::OS_ALLOC_AVAILABLE || block_size.get() <= arena_max_object_size::<P>())
+            && (!P::Memory::SOURCE.has_os_alloc()
+                || block_size.get() <= arena_max_object_size::<P>())
         {
             let Some(heap_ptr) = self.heap() else {
                 alloc_debug_assert!(false);
@@ -1605,7 +1606,7 @@ impl HeapToken<'_> {
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
         let numa_node = os::effective_numa_node::<P>();
         let over_arena_max =
-            P::Memory::OS_ALLOC_AVAILABLE && block_size_raw > arena_max_object_size::<P>();
+            P::Memory::SOURCE.has_os_alloc() && block_size_raw > arena_max_object_size::<P>();
         let allocation = if block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN || over_arena_max {
             unsafe { self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node) }
         } else if block_size_raw <= SMALL_MAX_OBJ_SIZE {
@@ -1863,7 +1864,7 @@ impl ArenaRef {
     /// The kernel copies each region while the caller waits, so the budget is what
     /// was in use when huge pages were armed, not what the arena can hold. A region
     /// in partial use is left alone: collapsing it would make the rest resident.
-    fn collapse_dense_regions<P: Pal>(self, budget: &mut usize) {
+    fn collapse_dense_regions<P: Pal>(self, huge_pages: HugePageOps, budget: &mut usize) {
         let slices = self.slice_count().get() as usize;
         let start = self.start().as_non_null().addr().get();
         // An arena is slice-aligned, which need not be region-aligned.
@@ -1872,7 +1873,7 @@ impl ArenaRef {
             if self.slices_dirty().all_set(index, THP_REGION_SLICES) {
                 // SAFETY: the region lies in this live arena's mapping.
                 unsafe {
-                    P::Memory::thp_collapse(
+                    (huge_pages.collapse)(
                         self.slice_start::<P>(index).as_non_null(),
                         THP_REGION_SIZE,
                     );
@@ -1887,6 +1888,9 @@ impl ArenaRef {
 impl Subproc {
     /// Arm transparent huge pages on all existing arenas and future reservations.
     fn arm_thp_arenas<P: Pal>(&'static self) {
+        let Some(huge_pages) = P::Memory::TRANSPARENT_HUGE_PAGES else {
+            return;
+        };
         if self.arena_count(Ordering::Acquire) == 0 || THP_ARMED.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1899,14 +1903,14 @@ impl Subproc {
         unsafe {
             for arena in ArenaRingIter::for_subproc(self, count, 0) {
                 let slices = arena.slice_count().get() as usize;
-                P::Memory::thp_enable(arena.start().as_non_null(), size_of_slices(slices));
+                (huge_pages.enable)(arena.start().as_non_null(), size_of_slices(slices));
             }
         }
         // Only now, with every arena advised: other threads keep faulting memory in
         // meanwhile, and whatever they touch before the advice has to be copied.
         let mut budget = THP_ARENA_THRESHOLD / THP_REGION_SIZE;
         for arena in ArenaRingIter::for_subproc(self, count, 0) {
-            arena.collapse_dense_regions::<P>(&mut budget);
+            arena.collapse_dense_regions::<P>(huge_pages, &mut budget);
         }
         crate::pal::probe::huge_pages_end(count);
     }
@@ -1920,13 +1924,13 @@ impl Subproc {
     /// # Safety
     /// `start..start + size` must be the live mapping of published arenas.
     unsafe fn advise_published_arena<P: Pal>(start: NonNull<u8>, size: usize) {
-        if !P::Memory::TRANSPARENT_HUGE_PAGES {
+        let Some(huge_pages) = P::Memory::TRANSPARENT_HUGE_PAGES else {
             return;
-        }
+        };
         core::sync::atomic::fence(Ordering::SeqCst);
         if THP_ARMED.load(Ordering::Relaxed) {
             // SAFETY: the caller's live mapping. Advising it twice changes nothing.
-            unsafe { P::Memory::thp_enable(start, size) };
+            unsafe { (huge_pages.enable)(start, size) };
         }
     }
 
@@ -1958,7 +1962,7 @@ impl Subproc {
 impl ThreadHeapLocal<'_> {
     /// Count what `page` brings into use by growing from `before` blocks to its capacity.
     pub(crate) fn thp_page_extended<P: Pal>(self, page: HeldPage<'_>, before: PageCapacity) {
-        if !P::Memory::TRANSPARENT_HUGE_PAGES {
+        if P::Memory::TRANSPARENT_HUGE_PAGES.is_none() {
             return;
         }
         let memid = page.memid();
@@ -1977,7 +1981,7 @@ impl ThreadHeapLocal<'_> {
 /// Arm transparent huge pages immediately if THP is enabled after arena
 /// usage has already crossed [`THP_ARENA_THRESHOLD`].
 pub(crate) fn on_thp_enabled<P: Pal>() {
-    if !P::Memory::TRANSPARENT_HUGE_PAGES || THP_ARMED.load(Ordering::Relaxed) {
+    if P::Memory::TRANSPARENT_HUGE_PAGES.is_none() || THP_ARMED.load(Ordering::Relaxed) {
         return;
     }
     core::sync::atomic::fence(Ordering::SeqCst);
@@ -2261,7 +2265,7 @@ mod claim_tests {
     /// holds whatever other tests in the process have allocated).
     #[test]
     fn arena_pages_past_the_threshold_arm_huge_pages() {
-        const { assert!(<P as Pal>::Memory::TRANSPARENT_HUGE_PAGES) };
+        const { assert!(<P as Pal>::Memory::TRANSPARENT_HUGE_PAGES.is_some()) };
         let mut options = crate::allocator::options::OptionOverrides::<P>::lock();
         options.set_enabled(crate::allocator::options::OptionId::AllowThp, true);
         // SAFETY: each block is allocated and freed once on this thread.
@@ -2369,7 +2373,7 @@ mod claim_tests {
     #[cfg(not(miri))]
     #[test]
     fn thp_armed_waits_for_allow_thp_and_arms_when_enabled() {
-        const { assert!(<P as Pal>::Memory::TRANSPARENT_HUGE_PAGES) };
+        const { assert!(<P as Pal>::Memory::TRANSPARENT_HUGE_PAGES.is_some()) };
         const TEST: &str =
             "allocator::arena::claim_tests::thp_armed_waits_for_allow_thp_and_arms_when_enabled";
         if !is_child_running(
@@ -2385,7 +2389,7 @@ mod claim_tests {
         assert!(!THP_ARMED.load(Ordering::Acquire));
 
         // Ensure at least one real arena exists before crossing the threshold
-        // so `arm_thp_arenas()` invokes `P::Memory::thp_enable` on a live mapping.
+        // so `arm_thp_arenas()` asks for huge pages on a live mapping.
         let layout = core::alloc::Layout::from_size_align(64, 8).unwrap();
         let block = crate::Allocator::<P>::new().allocate(layout).unwrap();
         let subproc = crate::allocator::init::current_subproc();

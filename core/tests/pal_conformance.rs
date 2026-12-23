@@ -14,7 +14,7 @@ use rimalloc_core::parts::{
     WaitLock, WaitWord,
 };
 use rimalloc_core::{
-    CommitMode, CommitOutcome, DecommitOutcome, LockWord, MemConfig, Memory, OsAlloc,
+    CommitMode, CommitOutcome, DecommitOutcome, LockWord, MemConfig, Memory, MemorySource, OsAlloc,
     OsAllocRequest, OsError, PageAccess, RawLock, Tls,
 };
 
@@ -68,9 +68,7 @@ struct StdAllocMemory;
 
 // SAFETY: delegates to Rust's global allocator for page-aligned zeroed blocks.
 unsafe impl Memory for StdAllocMemory {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = false;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const SOURCE: MemorySource = MemorySource::Committed;
     const FOREIGN_POINTERS: bool = true;
     const ADDRESS_BASE: bool = false;
 
@@ -140,9 +138,7 @@ struct Broken<const ZERO: bool, const BITS: usize>;
 
 // SAFETY: not upheld on purpose; only `check_memory` uses it.
 unsafe impl<const ZERO: bool, const BITS: usize> Memory for Broken<ZERO, BITS> {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = true;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const SOURCE: MemorySource = MemorySource::Reservable;
     const FOREIGN_POINTERS: bool = true;
     const ADDRESS_BASE: bool = false;
 

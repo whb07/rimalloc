@@ -4,10 +4,7 @@ use core::ffi::{c_int, c_void};
 use core::num::NonZeroUsize;
 use core::ptr;
 
-use rimalloc_core::{
-    CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, ProcessInfo, Services as _,
-    ThreadSlot, Tls as _,
-};
+use rimalloc_core::{CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, ProcessInfo};
 
 use crate::pal::ActivePal as P;
 use crate::pal::backend::{mmap_tag_fd, sys};
@@ -29,7 +26,7 @@ fn darwin_process_peak_rss_is_reported_in_bytes() {
     // SAFETY: both rusage buffers are writable and have the required layout.
     unsafe {
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, before.as_mut_ptr()), 0);
-        let info = <P as Pal>::Services::process_info(ProcessInfo::default());
+        let info = (<P as Pal>::HOSTED.process_info)(ProcessInfo::default());
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, after.as_mut_ptr()), 0);
         assert!(info.current_rss > 0);
         assert!(info.peak_rss >= before.assume_init().ru_maxrss as usize);
@@ -142,9 +139,12 @@ fn thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key() {
     const CHILD_ENV: &str = "RIMALLOC_APPLE_LAZY_KEY_CHILD";
     const TEST: &str =
         "pal::tests::apple::thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key";
+    let main_slot_exists = <P as Pal>::HOSTED
+        .lazy_main_slot_exists
+        .expect("the cold slots are lazy keys");
     crate::host_tests::run_in_child(CHILD_ENV, TEST, || {
         assert!(
-            !<P as Pal>::Tls::slot_exists::<{ ThreadSlot::THEAP_MAIN }>(),
+            !main_slot_exists(),
             "THEAP_MAIN lazy key should start uncreated"
         );
         std::thread::spawn(|| unsafe {
@@ -155,7 +155,7 @@ fn thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key() {
         .join()
         .expect("worker thread");
         assert!(
-            !<P as Pal>::Tls::slot_exists::<{ ThreadSlot::THEAP_MAIN }>(),
+            !main_slot_exists(),
             "worker thread exit must not allocate THEAP_MAIN lazy pthread key"
         );
     });

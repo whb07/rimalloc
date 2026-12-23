@@ -7,6 +7,7 @@
 //! meaning back, not a number.
 
 use super::OptionId;
+use crate::allocator::os;
 use crate::allocator::policy::{
     CompatPolicy, GenericMaintenanceInterval, ReclaimContext, ThreadHeapPolicy,
 };
@@ -45,11 +46,11 @@ pub(crate) fn allow_large_os_pages<P: Pal>() -> bool {
     OptionId::AllowLargeOsPages.is_enabled::<P>()
 }
 
-/// Whether explicit large OS pages (`MAP_HUGETLB`) are supported by the
-/// backend, permitted by active guarded sampling, and enabled by options.
+/// Whether explicit large OS pages (`MAP_HUGETLB`) exist on this platform, are
+/// permitted by active guarded sampling, and are enabled by options.
 #[inline]
 pub(crate) fn effective_allow_large_os_pages<P: Pal>() -> bool {
-    P::Memory::EXPLICIT_LARGE_OS_PAGES
+    os::has_large_pages::<P>()
         && !super::guarded_sampling_enabled::<P>()
         && allow_large_os_pages::<P>()
 }
@@ -69,7 +70,7 @@ pub(crate) fn os_tag<P: Pal>() -> i64 {
 /// the platform has no OS page allocator or `disallow_os_alloc` is set).
 #[inline]
 pub(crate) fn disallow_os_alloc<P: Pal>() -> bool {
-    !P::Memory::OS_ALLOC_AVAILABLE || OptionId::DisallowOsAlloc.is_enabled::<P>()
+    !P::Memory::SOURCE.has_os_alloc() || OptionId::DisallowOsAlloc.is_enabled::<P>()
 }
 
 /// A configured NUMA node count (`1..=u8::MAX`), or `None` to ask the OS.
@@ -224,7 +225,7 @@ pub(crate) fn guarded_precise<P: Pal>() -> bool {
 #[cfg(feature = "guarded")]
 #[inline]
 pub(crate) fn guarded_sample_rate<P: Pal>() -> usize {
-    if !P::Memory::OS_ALLOC_AVAILABLE {
+    if !P::Memory::SOURCE.has_os_alloc() {
         return 0;
     }
     OptionId::GuardedSampleRate.get_clamp::<P>(0, i64::MAX) as usize

@@ -7,9 +7,10 @@ pub mod parts;
 pub(crate) mod probe;
 
 pub use contract::{
-    CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, LockWord, MemConfig, Memory,
-    NumaNodeMask, OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, ProcessInfo, RawLock,
-    Services, ThreadSlot, Threads, Tls,
+    CommitMode, CommitOutcome, DecommitOutcome, HostHooks, HugePageOps, LargePageRequest, LockWord,
+    MemConfig, Memory, MemorySource, NumaNodeMask, NumaOps, OptionDefaults, OsAlloc,
+    OsAllocRequest, OsError, PageAccess, Pal, ProcessInfo, RawLock, Services, ThreadSlot, Threads,
+    Tls,
 };
 
 pub(crate) use arch::static_addr;

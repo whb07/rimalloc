@@ -6,22 +6,14 @@
 //! defaults so a backend missing an operation or capability choice fails to
 //! compile instead of silently falling back.
 //!
-//! ## Hosted-Only Items (Out of Embedder Stability Promise)
+//! What a platform may lack is one constant with a default, never a flag next
+//! to the functions it governs: [`Memory::TRANSPARENT_HUGE_PAGES`],
+//! [`Services::NUMA`], and `Pal::HOSTED` for what only the backends of the
+//! hosted `rimalloc` crate need. A platform that leaves them alone has nothing
+//! more to implement.
 //!
-//! The items below serve hosted OS backends (`rimalloc`) and are marked
-//! `#[doc(hidden)]` with harmless defaults so external embedders never need to
-//! implement or rely on them:
-//!
-//! - [`Tls::LAZY_COLD_SLOTS`] — Darwin/Windows/Android lazy cold TLS keys.
-//! - [`Tls::process_done`] — releases OS TLS keys on library unload.
-//! - [`Threads::exit_hook_remove`] — deletes POSIX exit key on process detach.
-//! - [`Threads::is_in_threadpool`] — Windows threadpool heuristic.
-//! - [`Services::GETENV_DURING_PRELOAD`] — Android bionic early-init guard.
-//! - [`Services::RANDOM_BUF_DURING_HEAP_INIT`] — macOS early-init PRNG guard.
-//! - [`Services::process_info`] — hosted OS RSS / CPU time statistics.
-//! - [`Services::register_fork_handlers`] — hosted `pthread_atfork` hook.
-//! - `errno` access (`get_errno` / `set_errno`) never enters the core contract;
-//!   it lives solely in the hosted crate's `src/raw/` C interposition shims.
+//! `errno` access (`get_errno` / `set_errno`) never enters the contract; it
+//! lives in the hosted crate's `src/raw/` C interposition shims.
 
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_int, c_void};
@@ -155,6 +147,194 @@ impl fmt::Debug for LockWord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LockWord").finish_non_exhaustive()
     }
+}
+
+/// Where the allocator's memory comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemorySource {
+    /// Only from regions donated via `add_region`: [`Memory::alloc`] can never
+    /// succeed.
+    Donated,
+    /// From [`Memory::alloc`], which always returns committed memory.
+    Committed,
+    /// From [`Memory::alloc`], which can also reserve address space
+    /// ([`CommitMode::ReserveOnly`]) for [`Memory::commit`] to back later.
+    Reservable,
+}
+
+impl MemorySource {
+    /// Whether [`Memory::alloc`] can succeed.
+    #[inline(always)]
+    pub const fn has_os_alloc(self) -> bool {
+        !matches!(self, Self::Donated)
+    }
+
+    /// Whether address space can be reserved separately from committing it.
+    #[inline(always)]
+    pub const fn can_reserve(self) -> bool {
+        matches!(self, Self::Reservable)
+    }
+}
+
+/// Platform defaults of the options whose best value depends on the platform.
+/// An environment variable or a `Config` setter still overrides them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptionDefaults {
+    arena_reserve: usize,
+    arena_max_object_size: usize,
+    allow_thp: bool,
+    page_map_commit: bool,
+}
+
+impl OptionDefaults {
+    /// Defaults for a hosted process: 1 GiB arenas, objects of up to 2 GiB in
+    /// them, no transparent huge pages, and a page map committed on demand.
+    pub const DEFAULT: Self = Self {
+        arena_reserve: 1024 * 1024 * 1024,
+        arena_max_object_size: 2 * 1024 * 1024 * 1024,
+        allow_thp: false,
+        page_map_commit: false,
+    };
+
+    /// Sets how much address space an arena reserves at a time, in bytes (`0`
+    /// never reserves an arena).
+    #[must_use]
+    pub const fn with_arena_reserve(mut self, bytes: usize) -> Self {
+        self.arena_reserve = bytes;
+        self
+    }
+
+    /// Sets the largest object served from an arena, in bytes. A larger one is
+    /// mapped directly and goes back through [`Memory::free`] when it is freed.
+    #[must_use]
+    pub const fn with_arena_max_object_size(mut self, bytes: usize) -> Self {
+        self.arena_max_object_size = bytes;
+        self
+    }
+
+    /// Sets whether transparent huge pages are used where the platform has them.
+    #[must_use]
+    pub const fn with_allow_thp(mut self, allow: bool) -> Self {
+        self.allow_thp = allow;
+        self
+    }
+
+    /// Sets whether the whole page map is committed at start-up.
+    #[must_use]
+    pub const fn with_page_map_commit(mut self, commit: bool) -> Self {
+        self.page_map_commit = commit;
+        self
+    }
+
+    /// Returns how much address space an arena reserves at a time, in bytes.
+    #[inline(always)]
+    pub const fn arena_reserve(self) -> usize {
+        self.arena_reserve
+    }
+
+    /// Returns the largest object served from an arena, in bytes.
+    #[inline(always)]
+    pub const fn arena_max_object_size(self) -> usize {
+        self.arena_max_object_size
+    }
+
+    /// Returns `true` if transparent huge pages are used where available.
+    #[inline(always)]
+    pub const fn allow_thp(self) -> bool {
+        self.allow_thp
+    }
+
+    /// Returns `true` if the whole page map is committed at start-up.
+    #[inline(always)]
+    pub const fn page_map_commit(self) -> bool {
+        self.page_map_commit
+    }
+}
+
+/// Transparent huge page requests, all best effort. Both take a range of memory
+/// this allocator manages.
+#[derive(Clone, Copy, Debug)]
+pub struct HugePageOps {
+    /// Asks for huge pages on an existing mapping.
+    pub enable: unsafe fn(NonNull<u8>, usize),
+    /// Turns the resident memory of a range into huge pages now. The caller
+    /// waits while the kernel copies it, so the range should be small.
+    pub collapse: unsafe fn(NonNull<u8>, usize),
+}
+
+/// What a platform knows about NUMA nodes.
+///
+/// Every function must preserve `errno` / `LastError`: abandoned-page reclaim
+/// and lazy initialization reach them from `free()`.
+#[derive(Clone, Copy, Debug)]
+pub struct NumaOps {
+    /// The calling thread's current node.
+    pub current_node: fn() -> usize,
+    /// The nodes this process may allocate memory on. One node, or none, means
+    /// that memory is not split by node.
+    pub nodes: fn() -> NumaNodeMask,
+    /// The nodes that have CPUs, or `None` when the platform cannot tell; every
+    /// allowed memory node is then taken to have some.
+    pub cpu_nodes: fn() -> Option<NumaNodeMask>,
+    /// The node of the mask nearest to the given node, or `None` when the
+    /// platform has no distances for it.
+    pub nearest_node: fn(u8, NumaNodeMask) -> Option<u8>,
+}
+
+impl NumaOps {
+    /// A machine whose memory is not split by node.
+    pub const SINGLE_NODE: Self = Self {
+        current_node: || 0,
+        nodes: || NumaNodeMask::SINGLE_ZERO,
+        cpu_nodes: || None,
+        nearest_node: |_, _| None,
+    };
+}
+
+/// What only the backends of the hosted `rimalloc` crate need from the core, or
+/// tell it. Not for embedders: [`Self::NONE`] is right for them.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct HostHooks {
+    /// Set when the cold thread slots (`THEAP_MAIN`, `THREAD_LOCALS`,
+    /// `RECURSE`) are keys created on first non-null write (Darwin, Windows,
+    /// Android): whether the one of `THEAP_MAIN` exists yet.
+    pub lazy_main_slot_exists: Option<fn() -> bool>,
+    /// Releases the OS keys behind the thread slots, at destructive teardown.
+    pub release_thread_slots: fn(),
+    /// Removes the thread exit hook, at destructive teardown.
+    pub remove_exit_hook: fn(),
+    /// Whether the calling thread is a Windows thread-pool worker.
+    pub is_in_threadpool: fn() -> bool,
+    /// True if [`Services::random_buf`] cannot run while the first thread heap
+    /// is initialized (macOS): it is seeded weakly, and again afterwards.
+    pub random_after_init: bool,
+    /// True if [`Services::getenv`] must not be called while the process is
+    /// still loading (Android).
+    pub getenv_after_load: bool,
+    /// A message naming an instruction-set extension this build requires that
+    /// the CPU lacks, or `None`. Asked before the first atomic operation.
+    pub missing_cpu_feature: fn() -> Option<&'static str>,
+    /// Fills in the resident-set and CPU-time counters the OS reports.
+    pub process_info: fn(ProcessInfo) -> ProcessInfo,
+    /// Registers `pthread_atfork`-style `prepare`, `parent` and `child`
+    /// handlers.
+    pub register_fork_handlers: fn(extern "C" fn(), extern "C" fn(), extern "C" fn()),
+}
+
+impl HostHooks {
+    /// No hook, and nothing to work around.
+    pub const NONE: Self = Self {
+        lazy_main_slot_exists: None,
+        release_thread_slots: || {},
+        remove_exit_hook: || {},
+        is_in_threadpool: || false,
+        random_after_init: false,
+        getenv_after_load: false,
+        missing_cpu_feature: || None,
+        process_info: |pinfo| pinfo,
+        register_fork_handlers: |_, _, _| {},
+    };
 }
 
 /// Runtime memory geometry and virtual-memory capabilities reported by
@@ -589,35 +769,19 @@ pub unsafe trait Tls: 'static {
     /// `THEAP_CACHED` and `THREAD_LOCALS` start as their sentinels and the
     /// core never stores null in them. The sentinels are not public, so only
     /// the hosted crate can choose false.
-    const INIT_AS_NULL: bool;
-
-    /// Hosted-only: true if cold slots (`THEAP_MAIN`, `THREAD_LOCALS`,
-    /// `RECURSE`) are backed by a key created on first non-null `set`.
     #[doc(hidden)]
-    const LAZY_COLD_SLOTS: bool = false;
+    const INIT_AS_NULL: bool = true;
 
     /// Reads word `SLOT` of the calling thread's TLS state.
-    fn get<const SLOT: usize>() -> *mut u8;
-    /// Writes word `SLOT` of the calling thread's TLS state.
-    fn set<const SLOT: usize>(value: *mut u8);
-
-    /// False only while a lazy cold slot has never been set on any thread.
-    fn slot_exists<const SLOT: usize>() -> bool {
-        true
-    }
-
-    /// Performs any one-time TLS slot setup during process initialization.
     ///
-    /// The allocator calls [`Self::get`] and [`Self::thread_id`] before this
-    /// (the first allocation reads the thread's heap slot to find that
-    /// nothing is initialized), so both must already work: a slot that needs
-    /// setup reads as its initial value until then. A warning about an invalid
-    /// option also calls [`Self::set`] on [`ThreadSlot::RECURSE`] before this.
-    fn process_init() {}
-
-    /// Hosted-only: releases OS TLS keys at process exit.
-    #[doc(hidden)]
-    fn process_done() {}
+    /// The allocator calls this and [`Self::thread_id`] before anything of the
+    /// platform is initialized (the first allocation reads the thread's heap
+    /// slot to find that nothing is). A slot that needs setup, for example in
+    /// [`Threads::exit_hook_install`], reads as null until then.
+    fn get<const SLOT: usize>() -> *mut u8;
+    /// Writes word `SLOT` of the calling thread's TLS state. A warning about an
+    /// invalid option writes [`ThreadSlot::RECURSE`] before that setup.
+    fn set<const SLOT: usize>(value: *mut u8);
 
     /// Unique among live threads, stable for the thread's life, greater than
     /// one, with its low two bits clear, and never `4`.
@@ -641,17 +805,9 @@ pub unsafe trait Tls: 'static {
 ///   leave `errno` / `LastError` unchanged.
 /// - No method allocates from this allocator or unwinds.
 pub unsafe trait Memory: 'static {
-    /// False if `alloc` can never succeed and the allocator serves only
-    /// regions donated via `add_region`.
-    const OS_ALLOC_AVAILABLE: bool;
-
-    /// True if the backend can reserve uncommitted virtual address space
-    /// separately from committing it.
-    const HAS_VIRTUAL_RESERVE: bool;
-
-    /// True if the backend honors virtual address placement hints passed to
-    /// [`Memory::alloc`].
-    const SUPPORTS_ALIGNED_HINT: bool;
+    /// Whether memory comes from [`Self::alloc`] or only from donated regions,
+    /// and whether it can be reserved before it is committed.
+    const SOURCE: MemorySource;
 
     /// True if pointers this allocator did not allocate can reach it.
     /// Pointer-to-page lookups then validate against the page map.
@@ -661,39 +817,26 @@ pub unsafe trait Memory: 'static {
     /// address_base + address_span)` instead of `[0, 2^va_bits)`.
     const ADDRESS_BASE: bool;
 
-    /// True if [`Memory::thp_enable`] can enable transparent huge pages.
-    const TRANSPARENT_HUGE_PAGES: bool = false;
+    /// How to ask for transparent huge pages, if the platform has them.
+    /// [`MemConfig::has_transparent_huge_pages`] tells whether this host does.
+    const TRANSPARENT_HUGE_PAGES: Option<HugePageOps> = None;
 
-    /// True if [`Memory::alloc`] supports explicit OS large pages (e.g.
-    /// `MAP_HUGETLB`).
-    const EXPLICIT_LARGE_OS_PAGES: bool = false;
-
-    /// Default of the `arena_reserve` option, in bytes: how much address space
-    /// an arena reserves at a time.
-    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 1024 * 1024 * 1024;
-
-    /// Default of the `arena_max_object_size` option, in bytes.
-    ///
-    /// Allocations whose slice footprint exceeds this threshold bypass arenas
-    /// and use direct OS mappings that are immediately released via
-    /// [`Memory::free`] when freed.
-    const ARENA_MAX_OBJECT_SIZE_BYTES_BY_DEFAULT: usize = 2 * 1024 * 1024 * 1024;
-
-    /// Default of the `allow_thp` option.
-    const ALLOW_THP_BY_DEFAULT: bool = false;
-
-    /// Default of the `pagemap_commit` option.
-    const PAGEMAP_COMMIT_BY_DEFAULT: bool = false;
+    /// Platform defaults of the allocator's options.
+    const OPTION_DEFAULTS: OptionDefaults = OptionDefaults::DEFAULT;
 
     /// Queries host/embedder memory geometry and capabilities.
     fn mem_config() -> MemConfig;
 
+    /// Maps `req.size` bytes. The hint, the alignment and the large-page and
+    /// NUMA requests are wishes a platform may ignore.
+    ///
     /// # Safety
     /// Called only by the allocator core according to [`Pal`] obligations.
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError>;
 
     /// Releases a range [`Self::alloc`] returned. Never called when
-    /// [`Self::OS_ALLOC_AVAILABLE`] is false: donated regions are not freed.
+    /// [`Self::SOURCE`] is [`MemorySource::Donated`]: donated regions are not
+    /// freed.
     ///
     /// # Safety
     /// `addr..addr + size` must be a live range returned by [`Self::alloc`].
@@ -727,20 +870,6 @@ pub unsafe trait Memory: 'static {
     /// # Safety
     /// `start..start + size` must lie inside a range returned by [`Self::alloc`].
     unsafe fn protect(start: NonNull<u8>, size: usize, access: PageAccess) -> Result<(), OsError>;
-
-    /// Best-effort transparent huge page hint on an existing mapping.
-    ///
-    /// # Safety
-    /// `addr..addr + size` must be memory this allocator manages.
-    unsafe fn thp_enable(_addr: NonNull<u8>, _size: usize) {}
-
-    /// Turns the resident memory of a range into huge pages now. The caller
-    /// waits while the kernel copies it, so the range should be small. Best
-    /// effort.
-    ///
-    /// # Safety
-    /// `addr..addr + size` must be memory this allocator manages.
-    unsafe fn thp_collapse(_addr: NonNull<u8>, _size: usize) {}
 }
 
 /// Stateless mutual-exclusion lock operating on [`LockWord`].
@@ -776,15 +905,12 @@ pub unsafe trait RawLock: 'static {
 /// - No method allocates from this allocator or unwinds.
 pub unsafe trait Threads: 'static {
     /// Installs `on_exit` to be invoked with the opaque armed token when an
-    /// initialized thread exits.
+    /// initialized thread exits. A platform whose thread slots need setup does
+    /// it here too.
     ///
     /// # Safety
     /// Called once during process initialization.
     unsafe fn exit_hook_install(on_exit: unsafe extern "C" fn(*mut c_void));
-
-    /// Hosted-only: removes the exit hook during process detach.
-    #[doc(hidden)]
-    unsafe fn exit_hook_remove() {}
 
     /// Arms (`Some(token)`) or disarms (`None`) the calling thread's exit hook.
     ///
@@ -795,12 +921,6 @@ pub unsafe trait Threads: 'static {
 
     /// Hints the scheduler to let another runnable thread proceed.
     fn yield_now();
-
-    /// Hosted-only: true when executing inside a Windows threadpool worker.
-    #[doc(hidden)]
-    fn is_in_threadpool() -> bool {
-        false
-    }
 }
 
 /// Process abort and optional platform services.
@@ -812,14 +932,13 @@ pub unsafe trait Threads: 'static {
 /// - `getenv` returns `Ok(None)` when the process runs with elevated privilege
 ///   (`AT_SECURE`, `issetugid`).
 pub unsafe trait Services: 'static {
-    /// Hosted-only: false if `random_buf` cannot run while initializing a
-    /// thread heap.
-    #[doc(hidden)]
-    const RANDOM_BUF_DURING_HEAP_INIT: bool = true;
+    /// What the platform knows about NUMA nodes; by default, that there is one.
+    const NUMA: NumaOps = NumaOps::SINGLE_NODE;
 
-    /// Hosted-only: false if `getenv` must not be called while preloading.
-    #[doc(hidden)]
-    const GETENV_DURING_PRELOAD: bool = true;
+    /// Whether a process here can `fork`. If not, nothing enters the fork gate,
+    /// and [`Allocator::fork_prepare`](crate::Allocator::fork_prepare) does not
+    /// compile.
+    const HAS_FORK: bool = false;
 
     /// Aborts execution abnormally without unwinding.
     fn abort() -> !;
@@ -838,12 +957,6 @@ pub unsafe trait Services: 'static {
     /// Writes a diagnostic message slice to the platform diagnostic sink.
     fn write_stderr(_msg: &[u8]) {}
 
-    /// A message naming an instruction-set extension this build requires that
-    /// the current CPU lacks, or `None`.
-    fn missing_cpu_feature() -> Option<&'static str> {
-        None
-    }
-
     /// Looks up environment variable `name` and copies its value into `result`
     /// without a trailing NUL. The allocator passes option names in lower case
     /// (`rimalloc_purge_delay`), so the lookup must ignore ASCII case to find
@@ -858,54 +971,6 @@ pub unsafe trait Services: 'static {
     #[allow(clippy::result_unit_err)]
     fn getenv(_name: &CStr, _result: &mut [u8]) -> Result<Option<usize>, ()> {
         Ok(None)
-    }
-
-    /// The calling thread's current NUMA node (`0` when single-node). Must
-    /// preserve `errno` / `LastError` because abandoned-page reclaim reaches it
-    /// from `free()`.
-    fn numa_node() -> usize {
-        0
-    }
-
-    /// Allowed NUMA memory nodes for this process; one node, or none, means that
-    /// memory is not split by node. Must preserve `errno` /
-    /// `LastError` because lazy initialization can be reached from `free()`.
-    fn numa_node_mask() -> NumaNodeMask {
-        NumaNodeMask::SINGLE_ZERO
-    }
-
-    /// NUMA nodes that have CPUs, or `None` when the platform cannot tell;
-    /// every allowed memory node is then taken to have some. Must preserve
-    /// `errno` / `LastError`, as for [`Self::numa_node_mask`].
-    fn numa_cpu_node_mask() -> Option<NumaNodeMask> {
-        None
-    }
-
-    /// The node of `candidates` nearest to `node`, or `None` when the platform
-    /// has no distances for it. Must preserve `errno` / `LastError`, as for
-    /// [`Self::numa_node_mask`].
-    fn numa_nearest_node(_node: u8, _candidates: NumaNodeMask) -> Option<u8> {
-        None
-    }
-
-    /// Hosted-only: fills OS-reported RSS and CPU timing counters.
-    #[doc(hidden)]
-    fn process_info(pinfo: ProcessInfo) -> ProcessInfo {
-        pinfo
-    }
-
-    /// Whether a process here can `fork`. If not, nothing enters the fork gate,
-    /// and [`Allocator::fork_prepare`](crate::Allocator::fork_prepare) does not
-    /// compile.
-    const HAS_FORK: bool = false;
-
-    /// Hosted-only: registers `pthread_atfork`-style handlers.
-    #[doc(hidden)]
-    fn register_fork_handlers(
-        _prepare: extern "C" fn(),
-        _parent: extern "C" fn(),
-        _child: extern "C" fn(),
-    ) {
     }
 }
 
@@ -957,6 +1022,10 @@ pub unsafe trait Pal: Sized + 'static {
     /// off, and heap memory that is normal and cacheable. `false` selects the
     /// compiler's `memset` on every architecture.
     const SIMD_ZERO: bool = false;
+
+    /// Hosted-only: what the backends of the `rimalloc` crate need besides.
+    #[doc(hidden)]
+    const HOSTED: HostHooks = HostHooks::NONE;
 
     /// Copies `n` bytes from `src` to `dst`, for a reallocation that moves.
     ///

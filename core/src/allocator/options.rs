@@ -116,7 +116,6 @@ pub(crate) fn post_init<P: crate::pal::Pal>() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pal::{Memory as _, Pal};
     use std::process::Command;
 
     #[cfg(unix)]
@@ -161,8 +160,6 @@ mod tests {
         let mut options = OptionOverrides::<P>::lock();
         options.set_enabled(OptionId::AllowLargeOsPages, true);
         assert!(allow_large_os_pages::<P>());
-
-        const { assert!(<P as Pal>::Memory::EXPLICIT_LARGE_OS_PAGES) };
 
         #[cfg(feature = "guarded")]
         {

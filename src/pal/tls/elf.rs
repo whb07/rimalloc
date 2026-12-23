@@ -8,7 +8,7 @@
 use core::arch::{asm, global_asm};
 use core::num::NonZeroUsize;
 
-use rimalloc_core::ThreadSlot;
+use rimalloc_core::{HostHooks, ThreadSlot};
 
 const _: () = assert!(ThreadSlot::COUNT <= 8 && size_of::<usize>() == 8);
 const _: () = assert!(ThreadSlot::THEAP_DEFAULT == 0 && ThreadSlot::THEAP_CACHED == 1);
@@ -43,6 +43,8 @@ global_asm!(
 );
 
 pub(crate) struct Tls;
+
+pub(crate) const HOOKS: HostHooks = HostHooks::NONE;
 
 // SAFETY: initial-exec ELF TLS moves raw words without allocating, locking,
 // or unwinding; the thread pointer is unique per live thread and pointer-aligned.

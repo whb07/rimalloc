@@ -221,11 +221,11 @@ pub fn check_lock<L: RawLock>() -> Result<(), ConformanceError> {
 /// obligations.
 ///
 /// - Always checks [`Memory::mem_config`] against [`MemConfig::validate`](crate::MemConfig::validate).
-/// - When [`Memory::OS_ALLOC_AVAILABLE`] is `false`, verifies `alloc` fails
-///   rather than returning an allocation.
-/// - When [`Memory::OS_ALLOC_AVAILABLE`] is `true`, exercises `alloc`,
-///   alignment, `is_zero` truthfulness, read/write access, `reset`, `decommit`
-///   / `commit`, optional `protect` round-trip, and `free`.
+/// - When [`Memory::SOURCE`] is [`MemorySource::Donated`](crate::MemorySource::Donated),
+///   verifies `alloc` fails rather than returning an allocation.
+/// - Otherwise exercises `alloc`, alignment, `is_zero` truthfulness, read/write
+///   access, `reset`, `decommit` / `commit`, optional `protect` round-trip, and
+///   `free`, then the same on reserved memory if it can be reserved.
 pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
     let cfg = M::mem_config();
     let page = cfg.page_size();
@@ -248,13 +248,13 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
         numa_node: None,
     };
 
-    if !M::OS_ALLOC_AVAILABLE {
+    if !M::SOURCE.has_os_alloc() {
         // SAFETY: probing a disabled OS allocator must fail cleanly.
         if let Ok(alloc) = unsafe { M::alloc(req) } {
             let _ = unsafe { M::free(alloc.ptr, gran) };
             return Err(ConformanceError::new(
                 "check_memory",
-                "OS_ALLOC_AVAILABLE is false but Memory::alloc succeeded",
+                "SOURCE is Donated but Memory::alloc succeeded",
             ));
         }
         return Ok(());
@@ -361,7 +361,7 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
     check_result?;
     free_res.map_err(|_| ConformanceError::new("check_memory", "Memory::free failed"))?;
 
-    if M::HAS_VIRTUAL_RESERVE {
+    if M::SOURCE.can_reserve() {
         let reserve_req = OsAllocRequest {
             commit: CommitMode::ReserveOnly,
             ..req

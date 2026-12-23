@@ -133,7 +133,7 @@ impl MetaPage {
                 META_PAGE_SIZE,
                 ARENA_SLICE_ALIGN,
                 true,
-                !SECURE_MODE || !P::Memory::OS_ALLOC_AVAILABLE,
+                !SECURE_MODE || !P::Memory::SOURCE.has_os_alloc(),
                 numa_node,
             )?;
             let base = alloc.as_ptr();

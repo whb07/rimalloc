@@ -19,8 +19,8 @@ use std::time::Instant;
 use std::vec::Vec;
 
 use crate::pal::contract::{
-    CommitOutcome, DecommitOutcome, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError,
-    PageAccess, Pal, Services,
+    CommitOutcome, DecommitOutcome, HugePageOps, MemConfig, Memory, MemorySource, OptionDefaults,
+    OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, Services,
 };
 use crate::pal::parts::{
     ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource, ThreadYield,
@@ -84,27 +84,34 @@ static LIVE: Mutex<Vec<(usize, Layout)>> = Mutex::new(Vec::new());
 /// The large page size [`StdMemory`] reports.
 pub(crate) const LARGE_PAGE_SIZE: usize = 2 << 20;
 
-/// Number of [`Memory::thp_enable`] calls [`StdMemory`] has received.
+/// Number of [`HugePageOps::enable`] calls [`StdMemory`] has received.
 pub(crate) static THP_ENABLE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn count_thp_enable(_addr: NonNull<u8>, size: usize) {
+    assert!(size > 0, "huge pages are requested for a real range");
+    THP_ENABLE_CALLS.fetch_add(1, Ordering::Relaxed);
+}
 
 pub(crate) struct StdMemory;
 
 // SAFETY: `std::alloc::alloc_zeroed` allocations are exclusively owned,
 // page-aligned, zeroed, and tracked until `free` releases them.
 unsafe impl Memory for StdMemory {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = false;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const SOURCE: MemorySource = MemorySource::Committed;
     const FOREIGN_POINTERS: bool = false;
     const ADDRESS_BASE: bool = false;
-    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 64 * 1024 * 1024;
-    const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
-    // Both capabilities are claimed so that the core's huge-page policy
-    // (arming, purge sizing, the guarded exclusion) is tested on every host
-    // and not only where the host happens to have them. `alloc` ignores the
-    // large-page request, `thp_enable` only counts and `thp_collapse` does nothing.
-    const TRANSPARENT_HUGE_PAGES: bool = true;
-    const EXPLICIT_LARGE_OS_PAGES: bool = true;
+    const OPTION_DEFAULTS: OptionDefaults = OptionDefaults::DEFAULT
+        .with_arena_reserve(64 * 1024 * 1024)
+        .with_page_map_commit(true);
+    // Transparent huge pages and a large page size are claimed so that the
+    // core's huge-page policy (arming, purge sizing, the guarded exclusion) is
+    // tested on every host and not only where the host happens to have them.
+    // `alloc` ignores the large-page request, `enable` only counts and
+    // `collapse` does nothing.
+    const TRANSPARENT_HUGE_PAGES: Option<HugePageOps> = Some(HugePageOps {
+        enable: count_thp_enable,
+        collapse: |_, _| {},
+    });
 
     fn mem_config() -> MemConfig {
         MemConfig::new(PAGE_SIZE, PAGE_SIZE, crate::allocator::config::MAX_VA_BITS)
@@ -166,11 +173,6 @@ unsafe impl Memory for StdMemory {
         _access: PageAccess,
     ) -> Result<(), OsError> {
         Ok(())
-    }
-
-    unsafe fn thp_enable(_addr: NonNull<u8>, size: usize) {
-        assert!(size > 0, "huge pages are requested for a real range");
-        THP_ENABLE_CALLS.fetch_add(1, Ordering::Relaxed);
     }
 }
 

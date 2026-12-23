@@ -19,7 +19,7 @@ use crate::allocator::thread_heap::{StaticThreadHeap, ThreadHeap, ThreadHeapPtr,
 use crate::allocator::thread_local;
 use crate::internal::atomic::{ReentrantOnce, SyncCell, SyncSentinel};
 use crate::internal::random::RandomCtx;
-use crate::pal::{Memory as _, Pal, Services as _, Threads as _, Tls as _};
+use crate::pal::{Memory as _, Pal, Services as _, Threads as _};
 pub(crate) use subproc::{
     current as current_subproc, heap_main, heap_main_ptr, heap_main_stats, subproc_stats,
     visit_heaps,
@@ -211,10 +211,9 @@ unsafe fn process_init_inner<P: Pal>() {
             init_main_heap::<P>();
             // With no page allocator the page map is carved from the first
             // donated region, when one arrives.
-            if P::Memory::OS_ALLOC_AVAILABLE {
+            if P::Memory::SOURCE.has_os_alloc() {
                 let _ = page_map::init::<P>();
             }
-            P::Tls::process_init();
             unsafe extern "C" fn thread_done_cb<P: Pal>(token: *mut core::ffi::c_void) {
                 if !token.is_null() {
                     // SAFETY: `token` was armed by `ThreadHeapPtr::set_as_default`.
@@ -236,7 +235,7 @@ static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
 
 /// Reseeds `theap_main.random` once using the platform's cryptographic entropy
 /// source after process initialization finishes (needed on platforms where
-/// `RANDOM_BUF_DURING_HEAP_INIT` is false).
+/// `HostHooks::random_after_init` is set).
 ///
 /// Only the main thread reseeds, since it alone uses `theap_main.random`.
 ///
@@ -270,7 +269,7 @@ unsafe fn reinit_main_random_if_weak<P: Pal>() {
 pub unsafe fn process_init<P: Pal>() {
     // Before the first atomic read-modify-write: a build that uses an
     // instruction this CPU lacks stops here with a message, not on a fault.
-    if let Some(message) = P::Services::missing_cpu_feature() {
+    if let Some(message) = (P::HOSTED.missing_cpu_feature)() {
         P::Services::write_stderr(message.as_bytes());
         P::Services::abort();
     }
@@ -290,7 +289,7 @@ pub unsafe fn process_init<P: Pal>() {
     // interposition) or have no fork (Miri, bare-metal) leave the default no-op.
     static FORK_HANDLERS_REGISTERED: AtomicBool = AtomicBool::new(false);
     if !FORK_HANDLERS_REGISTERED.swap(true, Ordering::AcqRel) {
-        P::Services::register_fork_handlers(
+        (P::HOSTED.register_fork_handlers)(
             crate::internal::atomic::fork_prepare::<P>,
             crate::internal::atomic::fork_reopen,
             crate::internal::atomic::fork_reopen,
@@ -345,7 +344,7 @@ pub unsafe fn process_done<P: Pal>() {
         let destroy_on_exit = options::destroy_on_exit::<P>();
         if destroy_on_exit {
             thread_local::done::<P>();
-            P::Threads::exit_hook_remove();
+            (P::HOSTED.remove_exit_hook)();
             subproc::unsafe_destroy_all::<P>();
         }
         // Destroying the heaps folds their counters into the static main
@@ -359,7 +358,7 @@ pub unsafe fn process_done<P: Pal>() {
         // destructive teardown; during normal exit detached threads and later
         // destructors may still invoke the allocator.
         if destroy_on_exit {
-            P::Tls::process_done();
+            (P::HOSTED.release_thread_slots)();
         }
         OS_PRELOADING.store(true, Ordering::Release);
     }

@@ -5,7 +5,10 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rimalloc_core::{Allocator, Config, MemConfig, Memory, OsAlloc, OsAllocRequest, OsError};
+use rimalloc_core::{
+    Allocator, Config, MemConfig, Memory, MemorySource, OptionDefaults, OsAlloc, OsAllocRequest,
+    OsError,
+};
 
 #[path = "support/pal_embedder.rs"]
 mod embedder;
@@ -22,14 +25,12 @@ struct LowVmMemory;
 // SAFETY: delegates to `embedder::PosixMemory` with a deterministic 64 KiB
 // size cap when `TIGHT_VM_64K_ONLY` is set.
 unsafe impl Memory for LowVmMemory {
-    const OS_ALLOC_AVAILABLE: bool = true;
-    const HAS_VIRTUAL_RESERVE: bool = true;
-    const SUPPORTS_ALIGNED_HINT: bool = false;
+    const SOURCE: MemorySource = MemorySource::Reservable;
     const FOREIGN_POINTERS: bool = false;
     const ADDRESS_BASE: bool = false;
     // Disable arena reservation so every fresh page goes directly through
     // `os::alloc_aligned` and exercises the 64 KiB low-VM fallback cleanly.
-    const ARENA_RESERVE_BYTES_BY_DEFAULT: usize = 0;
+    const OPTION_DEFAULTS: OptionDefaults = OptionDefaults::DEFAULT.with_arena_reserve(0);
 
     fn mem_config() -> MemConfig {
         embedder::PosixMemory::mem_config()
@@ -105,7 +106,7 @@ fn low_vm_direct_fallback_and_config_arena_max_object_size() {
     unsafe { ALLOC.free_raw(Some(warmup)) };
 
     // A 10_000-byte allocation needs a new 64 KiB page for its size class.
-    // With `ARENA_RESERVE_BYTES_BY_DEFAULT = 0`, `os::alloc_aligned(64 KiB, 64 KiB)`
+    // Without arena reservation, `os::alloc_aligned(64 KiB, 64 KiB)`
     // tries 128 KiB over-reserve (rejected), then succeeds via the exact-64 KiB
     // low-address-space direct fallback.
     TIGHT_VM_64K_ONLY.store(true, Ordering::Release);

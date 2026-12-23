@@ -1,6 +1,6 @@
 //! Required types for page typestate signatures referenced in freelist_wrappers.
 
-use super::{FreePathKind, ThreadId};
+use super::{FreePathKind, ThreadId, note_other_thread};
 use crate::allocator::block::atomic::{PublishedRemoteHead, RemotePushResult};
 use crate::allocator::block::{AtomicThreadFree, AvailableFreeList, BlockPtr, LocalFreeList};
 use crate::allocator::block::{DetachedRemoteList, set_block_next_with_keys};
@@ -697,6 +697,7 @@ impl ForeignPage {
             }
         } else {
             published.leave_published();
+            note_other_thread();
             RemoteFreeTransition::Published
         }
     }
@@ -741,6 +742,7 @@ impl ForeignPage {
             RemotePushResult::Published { previous, head } => {
                 alloc_debug_assert!(previous.is_owned());
                 head.leave_published();
+                note_other_thread();
                 true
             }
             RemotePushResult::Retry { .. } => false,

@@ -30,7 +30,7 @@ use crate::allocator::os;
 use crate::allocator::page::OwnedAbandonedPage;
 use crate::allocator::page::{
     ForeignPage, FreeRouteSnapshot, HeldPage, LocalClass, LocalPage, Page, PagePtr, PageRef,
-    RemoteFreeTransition, bin_from_usable, note_other_thread,
+    RemoteFreeTransition, bin_from_usable,
 };
 use crate::allocator::page_map;
 use crate::allocator::ptr::UserPtr;
@@ -371,7 +371,7 @@ impl ForeignPage {
 
         // SAFETY: the block is this page's and no longer in use.
         match unsafe { self.push_remote_free(bp) } {
-            RemoteFreeTransition::Published => note_other_thread(),
+            RemoteFreeTransition::Published => {}
             RemoteFreeTransition::ClaimedAbandoned { page: owned, head } => {
                 // The push ended this thread's use of the page as a remote
                 // freer; it now reads the page through the claim it won.

@@ -111,9 +111,7 @@ pub(crate) struct BinnedBitmap {
     chunkmap_bins: [BitChunk; ChunkBin::COUNT],
 }
 
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(Bitmap { chunk_count });
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(BinnedBitmap { chunk_count });
 
 const _: () = {

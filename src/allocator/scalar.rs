@@ -18,20 +18,20 @@ pub(crate) enum AllocSizeError {
     Overflow,
 }
 
-/// Severity/category for internal allocator diagnostic error messages.
+/// Severity/category for internal allocator diagnostic error messages. The probe `pal::probe::error`
+/// passes on the numbers, so scripts rely on them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-// In the order that `pal::probe::error` documents.
 pub(crate) enum DiagnosticError {
     /// Memory corruption, double-free, or broken invariant (aborts in debug/secure).
-    Corruption,
+    Corruption = 0,
     /// Invalid caller pointer or argument.
-    InvalidInput,
+    InvalidInput = 1,
     /// Allocation size or alignment overflow.
-    Overflow,
+    Overflow = 2,
     /// Out of memory.
-    OutOfMemory,
+    OutOfMemory = 3,
     /// Recoverable diagnostic condition (e.g. double-free skip, arena mismatch).
-    Recoverable,
+    Recoverable = 4,
 }
 
 /// User-requested allocation size (may be zero).

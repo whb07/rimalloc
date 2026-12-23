@@ -114,9 +114,7 @@ pub struct Arena {
     pub(in crate::allocator::arena) pages_main: ArenaPages,
 }
 
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(ArenaPages { pages });
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(Arena {
     slice_count,
     numa_node,

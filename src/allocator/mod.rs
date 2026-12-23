@@ -9,6 +9,14 @@ pub(crate) mod heap;
 pub(crate) mod init;
 #[cfg(rimalloc_inspect)]
 pub(crate) mod inspect;
+/// This build has no layout table.
+#[cfg(not(rimalloc_inspect))]
+pub(crate) mod inspect {
+    macro_rules! fields {
+        ($($unused:tt)*) => {};
+    }
+    pub(crate) use fields;
+}
 pub(crate) mod layout;
 pub(crate) mod memid;
 pub(crate) mod model_trace;

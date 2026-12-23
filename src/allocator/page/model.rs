@@ -174,7 +174,6 @@ impl Page {
     }
 }
 
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(Page {
     xthread_id,
     free,

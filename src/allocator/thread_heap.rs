@@ -76,14 +76,12 @@ pub struct ThreadHeap {
     stats: ThreadStats,
 }
 
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(ThreadHeap {
     tld,
     hnext,
     pages,
     stats,
 });
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(Tld {
     thread_id,
     thread_seq,

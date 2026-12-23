@@ -182,7 +182,6 @@ impl Subproc {
     }
 }
 
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(Subproc {
     arena_count,
     arenas,
@@ -213,7 +212,6 @@ impl HeapMeta {
     }
 }
 
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(HeapMeta {
     heap_seq,
     next,

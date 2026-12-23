@@ -63,7 +63,6 @@ pub struct PageQueue {
     kind: PageQueueKind,
 }
 
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(PageQueue { first });
 
 impl PageQueue {

@@ -489,7 +489,6 @@ macro_rules! define_stats_fields {
 #[cfg(rimalloc_inspect)]
 for_each_stat_field!(define_stats_fields);
 
-#[cfg(rimalloc_inspect)]
 crate::allocator::inspect::fields!(StatCount { total, current });
 
 // The reader uses the offsets of `StatCount` for both.

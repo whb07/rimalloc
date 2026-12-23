@@ -5,7 +5,7 @@ use crate::pal::ActivePal as P;
 #[test]
 fn process_init_initializes_large_page_config() {
     unsafe { rimalloc_core::__raw::init::process_init::<P>() };
-    assert!(rimalloc_core::__raw::os::can_use_large_page(
+    assert!(rimalloc_core::__raw::testing::os::can_use_large_page(
         1 << 30,
         2 << 20
     ));
@@ -21,8 +21,8 @@ fn interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown() {
         "host_tests::init::interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown",
         || unsafe {
             rimalloc_core::__raw::init::process_init::<P>();
-            let mut options = rimalloc_core::__raw::options::OptionOverrides::<P>::lock();
-            options.set_enabled(rimalloc_core::__raw::options::OptionId::DestroyOnExit, true);
+            let mut options = rimalloc_core::__raw::testing::OptionOverrides::<P>::lock();
+            options.set_enabled(rimalloc_core::__raw::testing::OptionId::DestroyOnExit, true);
             rimalloc_core::__raw::init::process_done::<P>();
             let state = interposed_alloc();
             libc::_exit(if state == InterposedAlloc::AfterDestroy {
@@ -37,7 +37,7 @@ fn interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_theap_main_tls_is_thread_local() {
-    use rimalloc_core::__raw::init::{empty_theap, main_theap_tls_peek, main_theap_tls_set};
+    use rimalloc_core::__raw::testing::{empty_theap, main_theap_tls_peek, main_theap_tls_set};
     use rimalloc_core::__raw::thread_heap::{ThreadHeap, ThreadHeapPtr};
 
     let previous = main_theap_tls_peek::<P>();

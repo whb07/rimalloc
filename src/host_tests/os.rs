@@ -1,9 +1,9 @@
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
-use rimalloc_core::__raw::os::{alloc_aligned, free, has_overcommit, page_size};
-use rimalloc_core::__raw::ptr::OsMemPtr;
-use rimalloc_core::__raw::scalar::NumaNode;
+use rimalloc_core::__raw::testing::NumaNode;
+use rimalloc_core::__raw::testing::OsMemPtr;
+use rimalloc_core::__raw::testing::os::{alloc_aligned, free, has_overcommit, page_size};
 use rimalloc_core::{
     CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, ProcessInfo, Services as _,
 };
@@ -51,7 +51,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
             // Warm process-global OS configuration before measuring.
             free_os(alloc_and_check());
 
-            let baseline = rimalloc_core::__raw::stats::summary::<P>();
+            let baseline = rimalloc_core::__raw::testing::summary::<P>();
 
             // Repeating 16 rounds would leak 16 * 256 * page_size if over-aligned
             // prefix/suffix trimming forgot to deduct trimmed bytes from stats.
@@ -60,7 +60,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
                 free_os(p);
             }
 
-            let after = rimalloc_core::__raw::stats::summary::<P>();
+            let after = rimalloc_core::__raw::testing::summary::<P>();
             assert_eq!(
                 after.reserved_current, baseline.reserved_current,
                 "reserved bytes drifted across aligned OS trim rounds",
@@ -114,8 +114,10 @@ fn unix_prim_decommit_and_recommit_round_trip() {
 fn prop_secure_guard_page_set_and_reset_fallback() {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
-    use rimalloc_core::__raw::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned};
-    use rimalloc_core::__raw::os::{commit, secure_guard_page_size, set_secure_guard_at, zalloc};
+    use rimalloc_core::__raw::testing::os::{
+        commit, secure_guard_page_size, set_secure_guard_at, zalloc,
+    };
+    use rimalloc_core::__raw::testing::{InitiallyCommitted, InitiallyZero, MemId, Pinned};
 
     /// Writing to a pipe makes the kernel read the byte at `addr`, so the
     /// write fails with `EFAULT` exactly when that page is inaccessible.
@@ -190,7 +192,7 @@ fn arena_numa_bind_decides_whether_a_node_mapping_gets_a_placement_policy() {
     use libc::{MPOL_DEFAULT, MPOL_LOCAL, MPOL_PREFERRED};
 
     use crate::pal::tests::sys_linux::mempolicy_mode;
-    use rimalloc_core::__raw::options::{OptionId, OptionOverrides};
+    use rimalloc_core::__raw::testing::{OptionId, OptionOverrides};
     use rimalloc_core::Services as _;
 
     // Under a seccomp filter, or an explicit policy such as `numactl`, the
@@ -232,7 +234,7 @@ fn allowing_thp_arms_huge_pages_on_real_arenas() {
         "host_tests::os::allowing_thp_arms_huge_pages_on_real_arenas",
         || {
             use core::alloc::Layout;
-            use rimalloc_core::__raw::arena::{THP_ARENA_THRESHOLD, thp_armed};
+            use rimalloc_core::__raw::testing::{THP_ARENA_THRESHOLD, thp_armed};
 
             crate::Config::set_allow_thp(true);
             assert!(crate::Config::allow_thp());

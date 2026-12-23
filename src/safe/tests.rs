@@ -87,7 +87,7 @@ fn isolated_heap_bulk_destroy() {
 
 #[test]
 fn stats_and_config_smoke() {
-    let _options = rimalloc_core::__raw::options::OptionOverrides::<P>::lock();
+    let _options = rimalloc_core::__raw::testing::OptionOverrides::<P>::lock();
     let probe_layout = Layout::from_size_align(32, 8).unwrap();
     let probe = Rimalloc.allocate(probe_layout).unwrap();
     let stats = Stats::capture();
@@ -157,11 +157,11 @@ fn stats_capture_does_not_initialize_fresh_thread() {
         // tear down the thread's allocator state so we always test the
         // uninitialized -> `Stats::capture()` -> still uninitialized path.
         unsafe { rimalloc_core::__raw::init::thread_done::<P>(core::ptr::null_mut()) };
-        assert!(!unsafe { rimalloc_core::__raw::init::thread_is_initialized::<P>() });
+        assert!(!unsafe { rimalloc_core::__raw::testing::thread_is_initialized::<P>() });
         let stats = Stats::capture();
         assert!(stats.peak_reserved_bytes >= stats.reserved_bytes);
         assert!(stats.peak_committed_bytes >= stats.committed_bytes);
-        assert!(!unsafe { rimalloc_core::__raw::init::thread_is_initialized::<P>() });
+        assert!(!unsafe { rimalloc_core::__raw::testing::thread_is_initialized::<P>() });
     })
     .join()
     .unwrap();
@@ -169,7 +169,7 @@ fn stats_capture_does_not_initialize_fresh_thread() {
 
 #[test]
 fn config_setters_and_reserve_os_memory_bounds() {
-    let _options = rimalloc_core::__raw::options::OptionOverrides::<P>::lock();
+    let _options = rimalloc_core::__raw::testing::OptionOverrides::<P>::lock();
     // Reserve rejects zero and overflow without panicking.
     assert_eq!(Config::reserve_os_memory(0, false, false), Err(AllocError));
     assert_eq!(
@@ -192,12 +192,13 @@ fn config_setters_and_reserve_os_memory_bounds() {
 
     let prev_eager = Config::eager_commit();
     Config::set_eager_commit(!prev_eager);
-    if rimalloc_core::__raw::os::can_decommit() && <P as Pal>::Memory::SOURCE.can_reserve() {
+    if rimalloc_core::__raw::testing::os::can_decommit() && <P as Pal>::Memory::SOURCE.can_reserve()
+    {
         assert_eq!(Config::eager_commit(), !prev_eager);
     } else {
         assert!(Config::eager_commit());
         assert_eq!(
-            rimalloc_core::__raw::options::arena_eager_commit().is_enabled(|| false),
+            rimalloc_core::__raw::testing::arena_eager_commit().is_enabled(|| false),
             !prev_eager
         );
     }
@@ -584,29 +585,33 @@ fn committed_bytes_and_purge_delay_regressions() {
         Rimalloc.collect(true);
 
         let baseline = Stats::capture().committed_bytes;
-        let page_map_baseline = rimalloc_core::__raw::page_map::committed_bytes();
+        let page_map_baseline = rimalloc_core::__raw::testing::committed_bytes();
         for _ in 0..4 {
             let block = Rimalloc.allocate_zeroed(over_os).unwrap();
             assert_eq!((block.as_ptr().cast::<u8>() as usize) % (256 * 1024), 0);
             unsafe { Rimalloc.deallocate(block.cast(), over_os) };
         }
         unsafe {
-            let alloc = rimalloc_core::__raw::os::alloc_aligned_at_offset::<P>(
+            let alloc = rimalloc_core::__raw::testing::os::alloc_aligned_at_offset::<P>(
                 256 * 1024,
                 128 * 1024,
                 64 * 1024,
                 true,
                 false,
-                rimalloc_core::__raw::scalar::NumaNode::Any,
+                rimalloc_core::__raw::testing::NumaNode::Any,
             )
             .expect("offset OS allocation should succeed");
-            rimalloc_core::__raw::os::free::<P>(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
+            rimalloc_core::__raw::testing::os::free::<P>(
+                alloc.ptr.as_ptr(),
+                256 * 1024,
+                alloc.memid,
+            );
         }
         Rimalloc.collect(true);
         // A fresh OS mapping in a 512 MiB region the page map has not covered
         // yet adds page-map metadata, which is kept.
         let page_map_growth =
-            (rimalloc_core::__raw::page_map::committed_bytes() - page_map_baseline) as u64;
+            (rimalloc_core::__raw::testing::committed_bytes() - page_map_baseline) as u64;
         assert_eq!(Stats::capture().committed_bytes, baseline + page_map_growth);
     }
 
@@ -625,15 +630,15 @@ fn committed_bytes_and_purge_delay_regressions() {
     // and tightens its deadline when `purge_delay_ms` is lowered.
     // The block's range mixes a slice purged above with slices never used
     // before, which are counted on first use.
-    if rimalloc_core::__raw::os::can_decommit() {
+    if rimalloc_core::__raw::testing::os::can_decommit() {
         let purged_bytes = || {
-            rimalloc_core::__raw::stats::subproc_snapshot::<P>()
+            rimalloc_core::__raw::testing::subproc_snapshot::<P>()
                 .purged
                 .total
         };
         Rimalloc.collect(true);
         let idle = Stats::capture().committed_bytes;
-        let page_map_idle = rimalloc_core::__raw::page_map::committed_bytes();
+        let page_map_idle = rimalloc_core::__raw::testing::committed_bytes();
         Config::set_purge_delay_ms(60_000);
         let big = Layout::from_size_align(8 << 20, 4096).unwrap();
         let block = Rimalloc.allocate(big).unwrap();
@@ -657,7 +662,7 @@ fn committed_bytes_and_purge_delay_regressions() {
         // commits a submap for it, which stays committed.
         let committed = Stats::capture().committed_bytes;
         let page_map_growth =
-            (rimalloc_core::__raw::page_map::committed_bytes() - page_map_idle) as u64;
+            (rimalloc_core::__raw::testing::committed_bytes() - page_map_idle) as u64;
         if rimalloc_core::__raw::internal::DEBUG_MODE || rimalloc_core::__raw::internal::SECURE_MODE
         {
             assert!(

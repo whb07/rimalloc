@@ -84,10 +84,8 @@ pub use pal::{HostHooks, ProcessInfo};
 #[allow(missing_docs, missing_debug_implementations)]
 pub mod __raw {
     pub mod alloc {
-        #[cfg(feature = "guarded")]
-        pub use crate::allocator::alloc::GuardedSampler;
         pub use crate::allocator::alloc::{
-            AllocResult, alloc_with_usable, calloc, malloc, realloc, realloc_with_usable, recalloc,
+            AllocResult, alloc_with_usable, malloc, realloc, realloc_with_usable, recalloc,
             report_calloc_mul_overflow, try_expand_in_place, zalloc,
         };
         pub use crate::api::{alloc_routed, realloc_in};
@@ -95,14 +93,13 @@ pub mod __raw {
         pub mod aligned {
             pub use crate::allocator::alloc::aligned::{
                 alloc_aligned, alloc_aligned_at, malloc_satisfies_alignment, realloc_aligned,
-                realloc_aligned_at, realloc_aligned_with_usable, recalloc_aligned_at,
-                zalloc_aligned,
+                realloc_aligned_at, recalloc_aligned_at, zalloc_aligned,
             };
         }
     }
 
     pub mod arena {
-        pub use crate::allocator::arena::{ARENA_SLICE_SHIFT, THP_ARENA_THRESHOLD, thp_armed};
+        pub use crate::allocator::arena::ARENA_SLICE_SHIFT;
     }
 
     pub mod atomic {
@@ -112,8 +109,7 @@ pub mod __raw {
     #[cfg(feature = "bench-diagnostics")]
     pub mod bench_diagnostics {
         pub use crate::allocator::bench_diagnostics::{
-            COUNTER_COUNT, PageBatchBenchFixture, PageBatchKind, page_occupancy, reset_counters,
-            write_diagnostics_json,
+            PageBatchBenchFixture, page_occupancy, reset_counters, write_diagnostics_json,
         };
     }
 
@@ -124,7 +120,7 @@ pub mod __raw {
     pub mod config {
         pub use crate::allocator::config::{
             ENCODE_FREELIST, INTPTR_SIZE, MAX_VA_BITS, MIB, PADDING_ENABLED, PAGE_FLAG_MASK,
-            SMALL_SIZE_MAX, STATS_ENABLED, THREADID_ABANDONED_MAPPED,
+            SMALL_SIZE_MAX, STATS_ENABLED,
         };
     }
 
@@ -137,14 +133,14 @@ pub mod __raw {
     }
 
     pub mod heap {
-        pub use crate::allocator::heap::{HeapMeta, HeapPtr, HeapRef, check_owned, create, destroy};
+        pub use crate::allocator::heap::{
+            HeapMeta, HeapPtr, HeapRef, check_owned, create, destroy,
+        };
     }
 
     pub mod init {
         pub use crate::allocator::init::{
-            InterposedAlloc, THEAP_EMPTY, current_thread_id, default_theap,
-            empty_theap, interposed_alloc, is_preloading, main_theap_tls_peek, main_theap_tls_set,
-            process_done, process_init, thread_done, thread_init, thread_is_initialized,
+            InterposedAlloc, THEAP_EMPTY, interposed_alloc, process_done, process_init, thread_done,
         };
     }
 
@@ -153,13 +149,7 @@ pub mod __raw {
     }
 
     pub mod layout {
-        pub use crate::allocator::layout::{
-            AllocatedBlock, ReallocOutcome, ShrinkPolicy, Zeroed,
-        };
-    }
-
-    pub mod memid {
-        pub use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned};
+        pub use crate::allocator::layout::{AllocatedBlock, ReallocOutcome, ShrinkPolicy, Zeroed};
     }
 
     #[cfg(rimalloc_model_trace)]
@@ -168,16 +158,11 @@ pub mod __raw {
     }
 
     pub mod options {
-        pub use crate::allocator::options::{
-            OptionId, OptionOverrides, arena_eager_commit, assert_fail, error_message,
-        };
+        pub use crate::allocator::options::{assert_fail, error_message};
     }
 
     pub mod os {
-        pub use crate::allocator::os::{
-            alloc_aligned, alloc_aligned_at_offset, can_decommit, can_use_large_page, commit, free,
-            has_overcommit, load_mem_config, page_size, secure_guard_page_size, set_secure_guard_at, zalloc,
-        };
+        pub use crate::allocator::os::load_mem_config;
     }
 
     pub mod page {
@@ -189,13 +174,12 @@ pub mod __raw {
 
     pub mod page_map {
         pub use crate::allocator::page_map::{
-            PAGE_MAP, PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot, committed_bytes, is_in_heap_region,
-            lookup, lookup_registered,
+            PAGE_MAP, PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot, is_in_heap_region, lookup_registered,
         };
     }
 
     pub mod ptr {
-        pub use crate::allocator::ptr::{OsMemPtr, ptr_is_aligned};
+        pub use crate::allocator::ptr::ptr_is_aligned;
     }
 
     pub mod stack_str {
@@ -203,11 +187,11 @@ pub mod __raw {
     }
 
     pub mod scalar {
-        pub use crate::allocator::scalar::{Alignment, DiagnosticError, DirectBin, NumaNode};
+        pub use crate::allocator::scalar::{Alignment, DiagnosticError};
     }
 
     pub mod stats {
-        pub use crate::allocator::stats::{print_subproc, subproc_snapshot, summary};
+        pub use crate::allocator::stats::print_subproc;
     }
 
     pub mod thread_heap {
@@ -216,6 +200,37 @@ pub mod __raw {
 
     pub mod thread_local {
         pub use crate::allocator::thread_local::THREAD_LOCALS_EMPTY;
+    }
+
+    /// What only the hosted crate's own tests use.
+    /// `scripts/check-layer-boundaries.py` keeps its production code off it.
+    pub mod testing {
+        #[cfg(feature = "guarded")]
+        pub use crate::allocator::alloc::GuardedSampler;
+        pub use crate::allocator::alloc::aligned::realloc_aligned_with_usable;
+        pub use crate::allocator::alloc::calloc;
+        pub use crate::allocator::arena::{THP_ARENA_THRESHOLD, thp_armed};
+        #[cfg(feature = "bench-diagnostics")]
+        pub use crate::allocator::bench_diagnostics::{COUNTER_COUNT, PageBatchKind};
+        pub use crate::allocator::config::THREADID_ABANDONED_MAPPED;
+        pub use crate::allocator::init::{
+            current_thread_id, default_theap, empty_theap, is_preloading, main_theap_tls_peek,
+            main_theap_tls_set, thread_init, thread_is_initialized,
+        };
+        pub use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned};
+        pub use crate::allocator::options::{OptionId, OptionOverrides, arena_eager_commit};
+        pub use crate::allocator::page_map::{committed_bytes, lookup};
+        pub use crate::allocator::ptr::OsMemPtr;
+        pub use crate::allocator::scalar::{DirectBin, NumaNode};
+        pub use crate::allocator::stats::{subproc_snapshot, summary};
+
+        pub mod os {
+            pub use crate::allocator::os::{
+                alloc_aligned, alloc_aligned_at_offset, can_decommit, can_use_large_page, commit,
+                free, has_overcommit, page_size, secure_guard_page_size, set_secure_guard_at,
+                zalloc,
+            };
+        }
     }
 }
 

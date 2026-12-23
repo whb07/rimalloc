@@ -14,7 +14,7 @@ mod sys_windows;
 use core::ptr;
 
 use super::ActivePal as P;
-use rimalloc_core::__raw::config::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
+use rimalloc_core::__raw::{config::PAGE_FLAG_MASK, testing::THREADID_ABANDONED_MAPPED};
 #[cfg(all(unix, not(miri)))]
 use rimalloc_core::Memory as _;
 #[cfg(not(miri))]
@@ -54,7 +54,7 @@ fn run_in_new_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'stati
 fn thread_id_meets_the_contract() {
     let tid = ActiveTls::thread_id().get();
     assert_eq!(tid, ActiveTls::thread_id().get());
-    assert_eq!(tid, rimalloc_core::__raw::init::current_thread_id::<P>());
+    assert_eq!(tid, rimalloc_core::__raw::testing::current_thread_id::<P>());
     assert!(tid > 1);
     assert_eq!(tid & PAGE_FLAG_MASK, 0);
     assert_ne!(tid, THREADID_ABANDONED_MAPPED);
@@ -96,7 +96,7 @@ fn slots_start_at_their_initial_values_on_a_new_thread() {
         assert_eq!(libc::pthread_join(thread, ptr::null_mut()), 0);
     }
 
-    let theap_empty = rimalloc_core::__raw::init::empty_theap().as_ptr() as usize;
+    let theap_empty = rimalloc_core::__raw::testing::empty_theap().as_ptr() as usize;
     let locals_empty =
         ptr::from_ref(&rimalloc_core::__raw::thread_local::THREAD_LOCALS_EMPTY) as usize;
     let expected = if ActiveTls::INIT_AS_NULL {
@@ -128,7 +128,7 @@ fn a_slot_is_private_to_its_thread() {
 #[cfg(all(unix, not(miri)))]
 #[test]
 fn explicit_thread_done_disarms_the_exit_hook() {
-    use rimalloc_core::__raw::init::{thread_done, thread_init};
+    use rimalloc_core::__raw::{init::thread_done, testing::thread_init};
 
     let key = super::backend::thread_exit_key();
     let cleared = run_in_new_thread(move || {
@@ -158,7 +158,7 @@ fn explicit_thread_done_disarms_the_exit_hook() {
 #[test]
 fn process_hooks_are_registered_with_the_loader() {
     // The attach hook is what ends preloading.
-    assert!(!rimalloc_core::__raw::init::is_preloading());
+    assert!(!rimalloc_core::__raw::testing::is_preloading());
 }
 
 #[cfg(all(unix, not(miri)))]

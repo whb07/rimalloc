@@ -2,7 +2,7 @@ use core::ffi::c_char;
 use core::ptr;
 use std::sync::Mutex;
 
-use rimalloc_core::__raw::bench_diagnostics::{COUNTER_COUNT, PageBatchKind};
+use rimalloc_core::__raw::testing::{COUNTER_COUNT, PageBatchKind};
 
 use super::{
     rimalloc_bench_diagnostics_json, rimalloc_bench_diagnostics_reset,

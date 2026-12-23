@@ -123,6 +123,15 @@ def uses_core_raw_bridge(text: str) -> bool:
     return re.search(r"\b__raw\b", strip_strings_and_comments(text)) is not None
 
 
+def uses_core_testing_bridge(text: str) -> bool:
+    """True when `text` names `rimalloc_core::__raw::testing`, on its own or in an import group."""
+    code = strip_strings_and_comments(text)
+    for match in re.finditer(r"\b__raw\b[^;]*", code):
+        if re.search(r"\btesting\b", match.group(0)):
+            return True
+    return False
+
+
 # Where target predicates may appear.
 PLATFORM_LAYER = ("src/pal/", "core/src/pal/")
 # Tier C: C ABI symbol aliases and fast-override assembly. `src/lib.rs` and
@@ -401,6 +410,22 @@ def check_test_option_setters() -> None:
     print("ok: tests change process-global options only through OptionOverrides")
 
 
+def check_testing_bridge(files: list[tuple[str, str]]) -> None:
+    """What the core exports for tests alone stays out of production code."""
+    require(
+        uses_core_testing_bridge("use rimalloc_core::__raw::testing::MemId;")
+        and uses_core_testing_bridge("use rimalloc_core::__raw::{free::free, testing::os::zalloc};")
+        and not uses_core_testing_bridge("use rimalloc_core::__raw::free::free; mod testing;"),
+        "testing-bridge detector regressed on synthetic code",
+    )
+    offenders = [rel for rel, text in files if uses_core_testing_bridge(text)]
+    require(
+        not offenders,
+        "production code uses `rimalloc_core::__raw::testing`: " + ", ".join(offenders),
+    )
+    print("ok: production code does not use the core's testing exports")
+
+
 def main() -> int:
     src_files = production_files()
     capi_files = production_files(("capi/src",))
@@ -449,6 +474,8 @@ def main() -> int:
     check_core_pal_genericity(src_files)
     check_dead_code_suppressions([*src_files, *capi_files])
     check_test_option_setters()
+    hosted = [(rel, text) for rel, text in src_files if not rel.startswith("core/")]
+    check_testing_bridge([*hosted, *capi_files])
     return 0
 
 

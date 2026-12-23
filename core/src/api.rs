@@ -1140,7 +1140,6 @@ impl<P: Pal> Config<P> {
         commit: bool,
         allow_large: bool,
     ) -> Result<(), AllocError> {
-        init::prepare::<P>();
         arena::reserve_os_memory::<P>(bytes, commit, allow_large)
     }
 

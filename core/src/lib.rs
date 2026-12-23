@@ -140,7 +140,8 @@ pub mod __raw {
 
     pub mod init {
         pub use crate::allocator::init::{
-            InterposedAlloc, THEAP_EMPTY, interposed_alloc, process_done, process_init, thread_done,
+            InterposedAlloc, THEAP_EMPTY, interposed_alloc, is_preloading, process_done,
+            process_init, thread_done,
         };
     }
 
@@ -214,8 +215,8 @@ pub mod __raw {
         pub use crate::allocator::bench_diagnostics::{COUNTER_COUNT, PageBatchKind};
         pub use crate::allocator::config::THREADID_ABANDONED_MAPPED;
         pub use crate::allocator::init::{
-            current_thread_id, default_theap, empty_theap, is_preloading, main_theap_tls_peek,
-            main_theap_tls_set, thread_init, thread_is_initialized,
+            current_thread_id, default_theap, empty_theap, main_theap_tls_peek, main_theap_tls_set,
+            thread_init, thread_is_initialized,
         };
         pub use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned};
         pub use crate::allocator::options::{OptionId, OptionOverrides, arena_eager_commit};

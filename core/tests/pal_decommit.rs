@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 
 use rimalloc_core::{
     Allocator, CommitOutcome, Config, DecommitOutcome, MemConfig, Memory, MemorySource,
-    OptionDefaults, OsAlloc, OsAllocRequest, OsError, PageAccess,
+    OptionDefaults, OsAlloc, OsAllocRequest, OsError,
 };
 
 #[path = "support/pal_embedder.rs"]
@@ -39,12 +39,10 @@ unsafe impl Memory for VmMemory {
     const SOURCE: MemorySource = MemorySource::Committed;
     const FOREIGN_POINTERS: bool = true;
     const ADDRESS_BASE: bool = false;
-    const OPTION_DEFAULTS: OptionDefaults =
-        OptionDefaults::DEFAULT.with_arena_reserve(2 * 1024 * 1024);
+    const OPTION_DEFAULTS: OptionDefaults = embedder::PosixMemory::OPTION_DEFAULTS;
 
     fn mem_config() -> MemConfig {
-        let page = embedder::page_size();
-        MemConfig::new(page, page, MemConfig::DEFAULT.virtual_address_bits())
+        embedder::PosixMemory::mem_config()
             .with_min_arena_size(MIN_ARENA_SIZE)
             .with_can_decommit(true)
     }
@@ -54,13 +52,8 @@ unsafe impl Memory for VmMemory {
         if size >= MIN_ARENA_SIZE {
             MIN_ARENA_ALLOC_BYTES.fetch_min(size, Ordering::Relaxed);
         }
-        let align = req.try_alignment.get().max(4096);
-        let ptr = embedder::os_alloc(size, align).ok_or(OsError::ENOMEM)?;
-        Ok(OsAlloc {
-            ptr,
-            is_large: false,
-            is_zero: true,
-        })
+        // SAFETY: forwarded.
+        unsafe { embedder::PosixMemory::alloc(req) }
     }
 
     unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
@@ -120,17 +113,7 @@ unsafe impl Memory for VmMemory {
         Ok(CommitOutcome { is_zero: false })
     }
 
-    unsafe fn reset(_start: NonNull<u8>, _size: usize) -> Result<(), OsError> {
-        Ok(())
-    }
-
-    unsafe fn protect(
-        _start: NonNull<u8>,
-        _size: usize,
-        _access: PageAccess,
-    ) -> Result<(), OsError> {
-        Err(OsError::ENOSYS)
-    }
+    embedder::forward_memory!(embedder::PosixMemory: reset, protect);
 }
 
 type VmPal = embedder::PosixPal<VmMemory>;

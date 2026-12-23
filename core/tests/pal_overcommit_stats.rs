@@ -17,7 +17,7 @@ unsafe impl Memory for OvercommitMemory {
     const SOURCE: MemorySource = MemorySource::Committed;
     const FOREIGN_POINTERS: bool = true;
     const ADDRESS_BASE: bool = false;
-    const OPTION_DEFAULTS: OptionDefaults = OptionDefaults::DEFAULT.with_arena_reserve(2 << 20);
+    const OPTION_DEFAULTS: OptionDefaults = embedder::PosixMemory::OPTION_DEFAULTS;
 
     fn mem_config() -> MemConfig {
         embedder::PosixMemory::mem_config().with_overcommit(true)

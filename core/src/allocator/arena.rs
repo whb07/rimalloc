@@ -88,6 +88,13 @@ pub(crate) fn arena_max_object_size() -> usize {
     clamp_arena_max_object_size(options::arena_max_object_size())
 }
 
+/// Whether a page for blocks of `size` bytes may come from an arena. Without a
+/// page allocator there is nowhere else for it to come from.
+#[inline]
+fn fits_arena<P: Pal>(size: usize) -> bool {
+    !P::Memory::SOURCE.has_os_alloc() || size <= arena_max_object_size()
+}
+
 pub(crate) fn set_arena_max_object_size<P: Pal>(bytes: usize) {
     let clamped = clamp_arena_max_object_size(bytes);
     options::OptionId::ArenaMaxObjectSize.set::<P>(clamped as i64);
@@ -1091,10 +1098,9 @@ impl<'t> HeapToken<'t> {
 
         let slice_count_usize = slice_count.get() as usize;
         let alloc_size = size_of_slices(slice_count_usize);
-        let arena_pending = if !options::disallow_arena_alloc()
-            && !os_align
-            && (!P::Memory::SOURCE.has_os_alloc() || block_size.get() <= arena_max_object_size())
-        {
+        let try_arena =
+            !options::disallow_arena_alloc() && !os_align && fits_arena::<P>(block_size.get());
+        let arena_pending = if try_arena {
             let Some(heap_ptr) = self.heap() else {
                 alloc_debug_assert!(false);
                 return None;
@@ -1606,9 +1612,9 @@ impl HeapToken<'_> {
         let block_size_raw = block_size.get();
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
         let numa_node = os::effective_numa_node::<P>();
-        let over_arena_max =
-            P::Memory::SOURCE.has_os_alloc() && block_size_raw > arena_max_object_size();
-        let allocation = if block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN || over_arena_max {
+        let allocation = if block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN
+            || !fits_arena::<P>(block_size_raw)
+        {
             unsafe { self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node) }
         } else if block_size_raw <= SMALL_MAX_OBJ_SIZE {
             unsafe { self.alloc_regular_page::<P>(SMALL_PAGE_SLICE_COUNT, block_size, numa_node) }
@@ -2408,6 +2414,11 @@ mod claim_tests {
         crate::Config::<P>::set_allow_thp(true);
         assert!(THP_ARMED.load(Ordering::Acquire));
         assert!(crate::test_pal::THP_ENABLE_CALLS.load(Ordering::Relaxed) > 0);
+
+        // From then on a new mapping asks for them itself.
+        assert_eq!(crate::test_pal::THP_MAPPINGS.load(Ordering::Relaxed), 0);
+        crate::Config::<P>::reserve_os_memory(64 * MIB, true, true).unwrap();
+        assert_eq!(crate::test_pal::THP_MAPPINGS.load(Ordering::Relaxed), 1);
 
         // SAFETY: `block` was allocated above with `layout`.
         unsafe { crate::Allocator::<P>::new().deallocate(block.cast(), layout) };

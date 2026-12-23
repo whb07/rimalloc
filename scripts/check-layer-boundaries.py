@@ -125,11 +125,7 @@ def uses_core_raw_bridge(text: str) -> bool:
 
 def uses_core_testing_bridge(text: str) -> bool:
     """True when `text` names `rimalloc_core::__raw::testing`, on its own or in an import group."""
-    code = strip_strings_and_comments(text)
-    for match in re.finditer(r"\b__raw\b[^;]*", code):
-        if re.search(r"\btesting\b", match.group(0)):
-            return True
-    return False
+    return re.search(r"\b__raw\b[^;]*\btesting\b", strip_strings_and_comments(text)) is not None
 
 
 # Where target predicates may appear.

@@ -294,6 +294,13 @@ pub fn can_decommit() -> bool {
     mem_config().can_decommit()
 }
 
+/// Whether memory is committed whatever is asked: the platform cannot decommit
+/// it, or cannot reserve it uncommitted.
+#[inline]
+pub(crate) fn always_commits<P: Pal>() -> bool {
+    !can_decommit() || !P::Memory::SOURCE.can_reserve()
+}
+
 /// Whether the OS has explicit large pages. A donated region has none.
 #[inline]
 pub(crate) fn has_large_pages() -> bool {
@@ -386,7 +393,6 @@ pub(crate) fn round_up_alloc_size(size: usize) -> usize {
 
 #[inline]
 pub fn init<P: Pal>() {
-    load_mem_config::<P>();
     // Read the NUMA topology now, from the process's own memory policy (what
     // `numactl` set before `exec`). At the first allocation it could instead be
     // one that a thread has set for itself for a while.
@@ -901,11 +907,8 @@ unsafe fn alloc_raw<P: Pal>(
             } else {
                 None
             };
-            let large_page_eligible = commit
-                && allow_large
-                && large_page_size != 0
-                && size.is_multiple_of(large_page_size)
-                && try_alignment.is_multiple_of(large_page_size);
+            let large_page_eligible =
+                commit && allow_large && can_use_large_page(size, try_alignment);
             P::Memory::alloc(OsAllocRequest {
                 size: NonZeroUsize::new(size)?,
                 try_alignment: NonZeroUsize::new(try_alignment)?,
@@ -920,7 +923,8 @@ unsafe fn alloc_raw<P: Pal>(
                     explicit_hugetlb: large_page_eligible
                         && options::effective_allow_large_os_pages::<P>(),
                     transparent_huge_pages: large_page_eligible
-                        && options::thp_policy().is_enabled(),
+                        && options::thp_policy().is_enabled()
+                        && crate::allocator::arena::thp_armed(),
                 },
                 os_tag: options::os_tag(),
                 numa_node: numa_node.node().filter(|_| options::arena_numa_bind()),
@@ -1148,11 +1152,11 @@ pub unsafe fn alloc_aligned<P: Pal>(
         return None;
     }
     let cfg = mem_config();
-    // Where memory cannot be decommitted or reserved uncommitted, it is
-    // committed whatever was asked. Record that, so a caller zeroes memory the
-    // platform did not report as zero instead of expecting a later commit to
-    // produce zeroes, and `os::commit` is only called after a real decommit.
-    let commit = commit || !cfg.can_decommit() || !P::Memory::SOURCE.can_reserve();
+    // Record memory that is committed whatever was asked, so a caller zeroes
+    // memory the platform did not report as zero instead of expecting a later
+    // commit to produce zeroes, and `os::commit` is only called after a real
+    // decommit.
+    let commit = commit || always_commits::<P>();
 
     let size = good_alloc_size_for_page_size(size, cfg.page_size());
     alloc_debug_assert!(cfg.page_size() > 0);

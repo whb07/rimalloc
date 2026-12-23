@@ -175,20 +175,17 @@ pub(crate) fn thread_heap_policy() -> ThreadHeapPolicy {
     CompatPolicy::thread_heap_policy_from_raw(OptionId::PageFullRetain.get())
 }
 
-/// How many pages a queue search inspects. Read with a plain load: the page
-/// search runs on the allocation slow path.
+/// How many pages a queue search inspects.
 #[inline(always)]
 pub(crate) fn page_candidate_limit() -> usize {
     CompatPolicy::page_candidate_limit_from_raw(OptionId::PageMaxCandidates.get())
 }
 
-/// Read with a plain load: it runs on the free slow path.
 #[inline(always)]
 pub(crate) fn reclaim_on_free_mode() -> PageReclaimOnFree {
     PageReclaimOnFree::from_raw(OptionId::PageReclaimOnFree.get())
 }
 
-/// Read with a plain load: it runs on the free slow path.
 #[inline(always)]
 pub(crate) fn reclaim_limit(context: ReclaimContext) -> PageReclaimLimit {
     let option = match context {

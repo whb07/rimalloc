@@ -8,7 +8,6 @@
 use core::ffi::CStr;
 use core::ptr::NonNull;
 use std::os::unix::ffi::OsStrExt as _;
-use std::process::Command;
 
 use rimalloc_core::{
     __raw, Allocator, Config, MemConfig, Memory, MemorySource, OptionDefaults, OsAlloc,
@@ -90,26 +89,20 @@ fn aligned(size: usize, align: usize) {
     }
 }
 
+/// Set in the processes that [`first_call`] starts.
+const CHILD: &str = "PAL_EARLY_READS_CHILD";
+
 /// Runs `first` as the first use of the allocator in a new process, on its main
 /// test thread, and returns what that process wrote to stderr.
 fn first_call(name: &str, env: &[(&str, &str)], first: fn()) -> String {
-    const CHILD: &str = "PAL_EARLY_READS_CHILD";
     if std::env::var_os(CHILD).is_some() {
         first();
         // The allocator works after it.
         aligned(100, 64);
         return String::new();
     }
-    let mut command = Command::new(std::env::current_exe().expect("test binary"));
-    for (key, _) in std::env::vars_os() {
-        if key.as_bytes().starts_with(b"RIMALLOC_") {
-            command.env_remove(key);
-        }
-    }
-    let output = command
-        .env(CHILD, "1")
+    let output = embedder::child_command(CHILD, name)
         .envs(env.iter().copied())
-        .args(["--exact", name, "--nocapture"])
         .output()
         .expect("spawn child");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -229,7 +222,7 @@ fn an_invalid_value_is_reported_once() {
             .count()
     };
     let shown = first_call(NAME, &[invalid, ("RIMALLOC_SHOW_ERRORS", "1")], first);
-    if std::env::var_os("PAL_EARLY_READS_CHILD").is_some() {
+    if std::env::var_os(CHILD).is_some() {
         return;
     }
     assert_eq!(warnings(&shown), 1, "{shown}");

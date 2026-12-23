@@ -219,7 +219,7 @@ impl Subproc {
         if size < os::arena_min_size() || size > size_of_slices(max_slice_count()) {
             return Err(crate::AllocError);
         }
-        let effective_commit = commit || !os::can_decommit() || !P::Memory::SOURCE.can_reserve();
+        let effective_commit = commit || os::always_commits::<P>();
         let adjust = os::has_overcommit() && effective_commit;
         if adjust {
             // Pre-adjust before `os_alloc_aligned` so its initial commit charge
@@ -390,7 +390,7 @@ pub(crate) fn can_manage_region_span(size: usize) -> bool {
 ///
 /// The OS configuration this reads is final once the process is initialized.
 pub fn eager_commit_enabled<P: Pal>() -> bool {
-    if !os::can_decommit() || !P::Memory::SOURCE.can_reserve() {
+    if os::always_commits::<P>() {
         return true;
     }
     options::arena_eager_commit()

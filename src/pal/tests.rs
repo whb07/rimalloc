@@ -158,7 +158,7 @@ fn explicit_thread_done_disarms_the_exit_hook() {
 #[test]
 fn process_hooks_are_registered_with_the_loader() {
     // The attach hook is what ends preloading.
-    assert!(!rimalloc_core::__raw::testing::is_preloading());
+    assert!(!rimalloc_core::__raw::init::is_preloading());
 }
 
 #[cfg(all(unix, not(miri)))]

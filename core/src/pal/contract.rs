@@ -309,9 +309,6 @@ pub struct HostHooks {
     /// True if [`Services::random_buf`] cannot run while the first thread heap
     /// is initialized (macOS): it is seeded weakly, and again afterwards.
     pub random_after_init: bool,
-    /// True if [`Services::getenv`] must not be called while the process is
-    /// still loading (Android).
-    pub getenv_after_load: bool,
     /// A message naming an instruction-set extension this build requires that
     /// the CPU lacks, or `None`. Asked before the first atomic operation.
     pub missing_cpu_feature: fn() -> Option<&'static str>,
@@ -330,7 +327,6 @@ impl HostHooks {
         remove_exit_hook: || {},
         is_in_threadpool: || false,
         random_after_init: false,
-        getenv_after_load: false,
         missing_cpu_feature: || None,
         process_info: |pinfo| pinfo,
         register_fork_handlers: |_, _, _| {},
@@ -575,7 +571,8 @@ pub enum CommitMode {
 pub struct LargePageRequest {
     /// Request explicit OS large pages (e.g. `MAP_HUGETLB`).
     pub explicit_hugetlb: bool,
-    /// Request transparent huge pages on the new mapping.
+    /// Request transparent huge pages on the new mapping. Set only once the
+    /// allocator has started to use [`HugePageOps::enable`].
     pub transparent_huge_pages: bool,
 }
 

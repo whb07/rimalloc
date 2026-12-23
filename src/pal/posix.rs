@@ -377,13 +377,11 @@ pub(crate) fn is_secure_execution() -> bool {
 }
 
 /// Looks `name` up in the environment block directly, case-insensitively: the
-/// C library's `getenv` may allocate or not be ready this early.
+/// C library's `getenv` may allocate or not be ready this early. A privileged
+/// process ignores the variable.
 #[cfg(not(target_os = "android"))]
 #[inline]
 pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
-    if is_secure_execution() {
-        return Ok(None);
-    }
     let name_bytes = name.to_bytes();
     if name_bytes.is_empty() {
         return Ok(None);
@@ -403,6 +401,9 @@ pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()
             && entry[name_bytes.len()] == b'='
             && entry[..name_bytes.len()].eq_ignore_ascii_case(name_bytes)
         {
+            if is_secure_execution() {
+                return Ok(None);
+            }
             let value = &entry[name_bytes.len() + 1..];
             if value.len() > result.len() {
                 return Err(());

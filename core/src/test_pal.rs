@@ -87,6 +87,9 @@ pub(crate) const LARGE_PAGE_SIZE: usize = 2 << 20;
 /// Number of [`HugePageOps::enable`] calls [`StdMemory`] has received.
 pub(crate) static THP_ENABLE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+/// Number of mappings [`StdMemory`] was asked to back with huge pages.
+pub(crate) static THP_MAPPINGS: AtomicUsize = AtomicUsize::new(0);
+
 fn count_thp_enable(_addr: NonNull<u8>, size: usize) {
     assert!(size > 0, "huge pages are requested for a real range");
     THP_ENABLE_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -106,8 +109,8 @@ unsafe impl Memory for StdMemory {
     // Transparent huge pages and a large page size are claimed so that the
     // core's huge-page policy (arming, purge sizing, the guarded exclusion) is
     // tested on every host and not only where the host happens to have them.
-    // `alloc` ignores the large-page request, `enable` only counts and
-    // `collapse` does nothing.
+    // `alloc` and `enable` only count what they are asked and `collapse` does
+    // nothing.
     const TRANSPARENT_HUGE_PAGES: Option<HugePageOps> = Some(HugePageOps {
         enable: count_thp_enable,
         collapse: |_, _| {},
@@ -121,6 +124,13 @@ unsafe impl Memory for StdMemory {
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+        if req.large_pages.transparent_huge_pages {
+            assert!(
+                crate::allocator::arena::thp_armed(),
+                "a mapping asks for huge pages before the allocator uses them"
+            );
+            THP_MAPPINGS.fetch_add(1, Ordering::Relaxed);
+        }
         let align = req.try_alignment.get().max(PAGE_SIZE);
         let layout = Layout::from_size_align(req.size.get(), align).map_err(|_| OsError::ENOMEM)?;
         // SAFETY: `req.size` is nonzero.

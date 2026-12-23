@@ -233,7 +233,7 @@ fn remote_collection_switches_at_the_compatibility_boundary() {
 
 #[cfg(feature = "bench-diagnostics")]
 #[test]
-fn option_dependent_policy_calls_preserve_fast_read_counts() {
+fn option_dependent_policy_calls_count_their_reads() {
     let _guard = crate::allocator::bench_diagnostics::test_support::lock();
     crate::allocator::init::prepare::<crate::test_pal::TestPal>();
     crate::allocator::bench_diagnostics::reset_counters();

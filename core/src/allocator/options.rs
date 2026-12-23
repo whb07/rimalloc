@@ -68,6 +68,12 @@ impl OptionId {
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
+
+    /// The option's bit in a set of options.
+    #[inline(always)]
+    const fn bit(self) -> u64 {
+        1 << self.index()
+    }
 }
 
 /// Whether this build includes guarded allocations and sampling is active.
@@ -143,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_allow_large_os_pages_enforces_platform_and_guarded_capability() {
+    fn guarded_sampling_disables_large_os_pages() {
         let mut options = OptionOverrides::<P>::lock();
         options.set_enabled(OptionId::AllowLargeOsPages, true);
         assert!(allow_large_os_pages());

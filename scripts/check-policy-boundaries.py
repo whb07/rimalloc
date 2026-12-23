@@ -22,13 +22,11 @@ SCOPED_OPTIONS = (
     "PageCrossThreadMaxReclaim",
 )
 # The `OptionId::` path is optional so a glob import (`use OptionId::*`) and a
-# bare variant name cannot slip a scoped read past the check. The readers that
-# initialize an option from the environment take the platform as a turbofish
-# (`.get::<P>()`), so that is optional too.
+# bare variant name cannot slip a scoped read past the check.
 OPTION_READ_RE = re.compile(
     r"\b(?:OptionId::)?(?:"
     + "|".join(SCOPED_OPTIONS)
-    + r")\s*\.\s*(?:get_fast|get|get_clamp|get_size|is_enabled)\s*(?:::\s*<[^()]*?>\s*)?\(",
+    + r")\s*\.\s*(?:get|get_clamp|get_size|is_enabled)\s*\(",
     re.DOTALL,
 )
 OLD_CONSTANT_RE = re.compile(r"\b(?:MI_MAX_EXTEND_SIZE|MI_MIN_EXTEND|MI_RETIRE_CYCLES)\b")
@@ -37,16 +35,13 @@ OLD_CONSTANT_RE = re.compile(r"\b(?:MI_MAX_EXTEND_SIZE|MI_MIN_EXTEND|MI_RETIRE_C
 def check_self_test() -> None:
     for sample in (
         "let x = OptionId::PageFullRetain.get();",
-        "let y = PageMaxCandidates.get_fast();",
+        "let y = PageMaxCandidates.get();",
         "let z = OptionId::PageReclaimOnFree.is_enabled();",
-        "let a = OptionId::GenericCollect.get::<P>();",
-        "let b = OptionId::PageReclaimOnFree.is_enabled::<P>();",
-        "let c = PageMaxReclaim\n    .get_clamp::<crate::test_pal::TestPal>(0, 8);",
-        "let d = OptionId::PageFullRetain.get_size :: < P > ();",
+        "let a = PageMaxReclaim\n    .get_clamp(0, 8);",
+        "let b = OptionId::GenericCollect.get_size ();",
     ):
         assert OPTION_READ_RE.search(sample), f"policy boundary regex missed synthetic violation: {sample}"
     assert not OPTION_READ_RE.search("let x = OptionId::Verbose.is_enabled();")
-    assert not OPTION_READ_RE.search("let x = OptionId::Verbose.is_enabled::<P>();")
     assert not OPTION_READ_RE.search("PageReclaimOnFree::from_raw(raw).is_enabled()")
 
 

@@ -18,9 +18,7 @@ static ALLOC: Allocator<embedder::PosixPal> = Allocator::new();
 fn check_reuse(name: &str, free: unsafe fn(NonNull<u8>)) {
     const CHILD: &str = "RIMALLOC_FREE_ONLY_THREAD_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .env(CHILD, "1")
-            .args(["--exact", name, "--nocapture"])
+        let status = embedder::child_command(CHILD, name)
             .status()
             .expect("spawn child");
         assert!(status.success(), "{name} child failed: {status}");

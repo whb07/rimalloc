@@ -5,7 +5,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::allocator::heap::{self, MainHeap};
 use crate::allocator::heap::{HeapPtr, HeapRef, Subproc};
-use crate::allocator::options;
 use crate::allocator::page_map;
 use crate::allocator::stats::AtomicStats;
 use crate::allocator::thread_heap::ThreadHeapPtr;
@@ -27,7 +26,6 @@ pub(super) fn main_init<P: Pal>() {
         // SAFETY: serialized one-time process initialization for main subproc metadata.
         unsafe {
             let main = current();
-            options::load::<P>();
             let _ = main
                 .heaps_list()
                 .lock::<P>()

@@ -26,9 +26,11 @@ use core::ffi::{CStr, c_int, c_long, c_void};
 use core::ptr;
 #[cfg(not(miri))]
 use core::ptr::NonNull;
+#[cfg(target_os = "linux")]
+use core::sync::atomic::AtomicBool;
 #[cfg(not(miri))]
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 #[cfg(all(target_os = "linux", not(miri)))]
 use crate::pal::cpu_nodes::CpuNodeCache;
@@ -74,8 +76,6 @@ unsafe impl rimalloc_core::Pal for HostPal {
     type Services = Os;
     const SIMD_ZERO: bool = true;
     const HOSTED: HostHooks = HostHooks {
-        // bionic's `getenv` is not usable while the process is still loading.
-        getenv_after_load: cfg!(target_os = "android"),
         #[cfg(all(target_arch = "aarch64", target_feature = "lse", not(miri)))]
         missing_cpu_feature,
         #[cfg(not(miri))]
@@ -108,9 +108,6 @@ static NO_MBIND: AtomicBool = AtomicBool::new(false);
 /// With the vDSO's `sched_getcpu()`, this avoids a `SYS_getcpu` kernel trap.
 #[cfg(all(target_os = "linux", not(miri)))]
 static CPU_TO_NODE: CpuNodeCache = CpuNodeCache::new();
-/// Set by the first `thp_enable`: from then on new mappings ask for huge pages.
-#[cfg(not(miri))]
-static THP_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// RAII wrapper around a Linux file descriptor closed on drop.
 struct OwnedFd(c_int);
@@ -489,7 +486,7 @@ unsafe impl rimalloc_core::Memory for Os {
             // `MADV_HUGEPAGE` and first touch keeps both regular and huge faults local.
             unsafe { mbind_preferred(ptr, size, node) };
         }
-        if req.large_pages.transparent_huge_pages && THP_ARMED.load(Ordering::Relaxed) {
+        if req.large_pages.transparent_huge_pages {
             let _ = unsafe { posix::madvise(ptr, size, sys::MADV_HUGEPAGE) };
         }
         Ok(OsAlloc {
@@ -527,7 +524,6 @@ unsafe impl rimalloc_core::Memory for Os {
 /// `addr..addr + size` must be memory this allocator manages.
 #[cfg(not(miri))]
 unsafe fn thp_enable(addr: NonNull<u8>, size: usize) {
-    THP_ARMED.store(true, Ordering::Relaxed);
     // Best effort, invisible to the caller: a range that cannot take huge pages (memory the
     // application handed to the allocator) leaves `errno` as it was, because
     // `posix::madvise` restores it.
@@ -731,10 +727,10 @@ unsafe impl rimalloc_core::Services for Os {
     }
 
     /// bionic guards `environ`, so ask its `getenv`, also for the upper-case
-    /// spelling of the name.
+    /// spelling of the name. It is not usable while the process is loading.
     #[cfg(target_os = "android")]
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
-        if posix::is_secure_execution() {
+        if rimalloc_core::__raw::init::is_preloading() || posix::is_secure_execution() {
             return Ok(None);
         }
         // SAFETY: `name` is nul-terminated.

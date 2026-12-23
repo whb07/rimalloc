@@ -4,21 +4,9 @@ use core::ptr::NonNull;
 use rimalloc_core::__raw::testing::NumaNode;
 use rimalloc_core::__raw::testing::OsMemPtr;
 use rimalloc_core::__raw::testing::os::{alloc_aligned, free, has_overcommit, page_size};
-use rimalloc_core::{
-    CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, ProcessInfo, Services as _,
-};
+use rimalloc_core::{CommitMode, LargePageRequest, Memory as _, OsAllocRequest, Pal, ProcessInfo};
 
 use crate::pal::ActivePal as P;
-
-#[test]
-fn page_faults_include_memory_touched_for_the_first_time() {
-    let page_faults = || <P as Pal>::Services::process_info(ProcessInfo::default()).page_faults;
-    let before = page_faults();
-    let touched = std::hint::black_box(vec![1u8; 4 << 20]);
-    let after = page_faults();
-    assert!(after > before, "{before} faults before, {after} after");
-    drop(touched);
-}
 
 #[test]
 fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
@@ -71,6 +59,16 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
             );
         },
     );
+}
+
+#[test]
+fn page_faults_include_memory_touched_for_the_first_time() {
+    let page_faults = || (P::HOSTED.process_info)(ProcessInfo::default()).page_faults;
+    let before = page_faults();
+    let touched = std::hint::black_box(vec![1u8; 4 << 20]);
+    let after = page_faults();
+    assert!(after > before, "{before} faults before, {after} after");
+    drop(touched);
 }
 
 #[test]

@@ -70,6 +70,21 @@ pub fn thread_context(on_exit: unsafe fn()) -> NonNull<ThreadContext> {
     }
 }
 
+/// Reruns only the test `name`, in a new process with `marker` set and no
+/// `RIMALLOC_*` option inherited.
+pub fn child_command(marker: &str, name: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("RIMALLOC_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env(marker, "1")
+        .args(["--exact", name, "--nocapture"]);
+    command
+}
+
 pub fn page_size() -> usize {
     // SAFETY: `sysconf` takes a scalar query identifier.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }

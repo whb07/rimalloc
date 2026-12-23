@@ -535,14 +535,14 @@ fn option_value_store(option: OptionId, value: i64) {
 
 #[inline]
 fn option_is_set(option: OptionId) -> bool {
-    OPTIONS_SET.load(Ordering::Relaxed) & (1 << option.index()) != 0
+    OPTIONS_SET.load(Ordering::Relaxed) & option.bit() != 0
 }
 
 /// Must be called with `OPTIONS_LOCK` held.
 #[inline]
 fn mark_option_set(option: OptionId) {
     let set = OPTIONS_SET.load(Ordering::Relaxed);
-    OPTIONS_SET.store(set | (1 << option.index()), Ordering::Relaxed);
+    OPTIONS_SET.store(set | option.bit(), Ordering::Relaxed);
 }
 
 #[inline]
@@ -692,34 +692,28 @@ pub(crate) fn load<P: Pal>() {
 fn load_slow<P: Pal>() {
     let early = is_preloading();
     // Read outside the lock, which the platform's `getenv` must not run under.
-    let mut values = [None; OptionId::COUNT];
-    let mut invalid = 0u64;
-    if !(early && P::HOSTED.getenv_after_load) {
-        for (spec, value) in OPTION_SPECS.iter().zip(&mut values) {
-            match option_from_env::<P>(spec) {
-                Ok(found) => *value = found,
-                Err(()) => invalid |= 1 << spec.option.index(),
-            }
-        }
+    let mut from_env = [Ok(None); OptionId::COUNT];
+    for (spec, value) in OPTION_SPECS.iter().zip(&mut from_env) {
+        *value = option_from_env::<P>(spec);
     }
     {
         let _lock = OPTIONS_LOCK.lock::<P>();
         if LOAD_STATE.load(Ordering::Relaxed) == LOADED {
             return;
         }
-        for (spec, value) in OPTION_SPECS.iter().zip(values) {
+        for (spec, value) in OPTION_SPECS.iter().zip(from_env) {
             let default = spec.default_for::<P>();
             #[cfg(rimalloc_inspect)]
             OPTION_ENTRIES[spec.option.index()].set_default(default);
-            load_option_locked(spec.option, value, default);
+            load_option_locked(spec.option, value.unwrap_or(None), default);
         }
         LOAD_STATE.store(if early { LOADED_EARLY } else { LOADED }, Ordering::Release);
     }
     super::diagnostics::configure_limits();
     // Reported once, by the load that is final.
     if !early {
-        for spec in OPTION_SPECS {
-            if invalid & (1 << spec.option.index()) != 0 {
+        for (spec, value) in OPTION_SPECS.iter().zip(from_env) {
+            if value.is_err() {
                 warning_message::<P>(format_args!(
                     "environment option rimalloc_{} has an invalid value.\n",
                     spec.name,
@@ -737,7 +731,7 @@ fn load_option_locked(option: OptionId, from_env: Option<i64>, default: i64) {
         return;
     }
     if let Some(value) = from_env {
-        set_option_locked(option, value, false);
+        set_option_locked(option, value);
         return;
     }
     let value = match option {
@@ -754,9 +748,9 @@ fn load_option_locked(option: OptionId, from_env: Option<i64>, default: i64) {
 /// paired `GuardedMin`/`GuardedMax` bound inline under the same lock so no
 /// concurrent reader or writer observes an inverted range.
 ///
-/// `mark_peer` is `false` while the environment is loaded: a peer that is only
-/// clamped does not count as set, so its own variable still applies.
-fn set_option_locked(option: OptionId, value: i64, mark_peer: bool) {
+/// A peer that is only clamped does not count as set, so its own environment
+/// variable still applies.
+fn set_option_locked(option: OptionId, value: i64) {
     option_value_store(option, value);
     mark_option_set(option);
 
@@ -764,21 +758,12 @@ fn set_option_locked(option: OptionId, value: i64, mark_peer: bool) {
     match option {
         OptionId::GuardedMin if option_value_load(OptionId::GuardedMax) < value => {
             option_value_store(OptionId::GuardedMax, value);
-            if mark_peer {
-                mark_option_set(OptionId::GuardedMax);
-            }
         }
         OptionId::GuardedMax if option_value_load(OptionId::GuardedMin) > value => {
             option_value_store(OptionId::GuardedMin, value);
-            if mark_peer {
-                mark_option_set(OptionId::GuardedMin);
-            }
         }
         _ => {}
     }
-
-    #[cfg(not(feature = "guarded"))]
-    let _ = mark_peer;
 }
 
 impl OptionId {
@@ -815,7 +800,7 @@ impl OptionId {
             "cannot mutate InitOnce option after process initialization"
         );
         let _lock = OPTIONS_LOCK.lock::<P>();
-        set_option_locked(self, value, true);
+        set_option_locked(self, value);
     }
 
     #[inline]
@@ -864,11 +849,11 @@ impl<P: Pal> OptionOverrides<P> {
     }
 
     pub fn set(&mut self, option: OptionId, value: i64) {
-        let bit = 1 << option.index();
+        let bit = option.bit();
         #[cfg(feature = "guarded")]
         {
             // Setting one guarded bound can move the other (`set_option_locked`).
-            let peers = (1 << OptionId::GuardedMin.index()) | (1 << OptionId::GuardedMax.index());
+            let peers = OptionId::GuardedMin.bit() | OptionId::GuardedMax.bit();
             self.changed |= if bit & peers != 0 { peers } else { bit };
         }
         #[cfg(not(feature = "guarded"))]
@@ -878,7 +863,7 @@ impl<P: Pal> OptionOverrides<P> {
         // Call `set_option_locked` directly so tests may override `InitOnce`
         // options without tripping the production post-init assertion.
         let _lock = OPTIONS_LOCK.lock::<P>();
-        set_option_locked(option, value, true);
+        set_option_locked(option, value);
     }
 
     pub fn set_enabled(&mut self, option: OptionId, enable: bool) {
@@ -1067,7 +1052,7 @@ mod tests {
         let bounds = [(OptionId::GuardedMin, min), (OptionId::GuardedMax, max)];
         for (option, _) in bounds {
             let set = OPTIONS_SET.load(Ordering::Relaxed);
-            OPTIONS_SET.store(set & !(1 << option.index()), Ordering::Relaxed);
+            OPTIONS_SET.store(set & !option.bit(), Ordering::Relaxed);
             option_value_store(option, option_spec(option).default);
         }
         for (option, from_env) in bounds {

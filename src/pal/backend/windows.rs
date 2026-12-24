@@ -118,12 +118,13 @@ fn win32_ok(ok: sys::BOOL) -> Result<(), OsError> {
 }
 
 /// Saves and restores the calling thread's Win32 `LastError` across operations
-/// reachable from `free()` (`free`, `decommit`, `reset`, `protect`, `write_stderr`).
-struct PreserveLastError(sys::DWORD);
+/// reachable from `free()` (`free`, `decommit`, `reset`, `protect`, `write_stderr`,
+/// `clock_now_ms`, and lazy TLS allocation).
+pub(super) struct PreserveLastError(sys::DWORD);
 
 impl PreserveLastError {
     #[inline]
-    fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         // SAFETY: `GetLastError` has no preconditions.
         Self(unsafe { sys::GetLastError() })
     }
@@ -459,9 +460,10 @@ unsafe impl rimalloc_core::Services for Os {
     }
 
     #[cfg(not(miri))]
-    fn clock_now_ms() -> Option<i64> {
+    fn clock_now_ms() -> Option<u64> {
         use core::sync::atomic::AtomicI64;
         static FREQUENCY: AtomicI64 = AtomicI64::new(0);
+        let _preserve = PreserveLastError::enter();
         // SAFETY: both calls write the one `i64` they are given.
         unsafe {
             let mut frequency = FREQUENCY.load(Ordering::Relaxed);
@@ -475,7 +477,13 @@ unsafe impl rimalloc_core::Services for Os {
             if sys::QueryPerformanceCounter(&raw mut count) == 0 {
                 return None;
             }
-            Some((count / frequency) * 1000 + (count % frequency) * 1000 / frequency)
+            let count = u64::try_from(count).ok()?;
+            let freq = frequency as u64;
+            Some(
+                (count / freq)
+                    .saturating_mul(1000)
+                    .saturating_add((count % freq) * 1000 / freq),
+            )
         }
     }
 

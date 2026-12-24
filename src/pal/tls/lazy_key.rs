@@ -18,11 +18,6 @@ impl LazyKey {
     }
 
     #[inline]
-    pub(super) fn exists(&self) -> bool {
-        self.0.load().is_some()
-    }
-
-    #[inline]
     pub(super) fn get(&self) -> *mut u8 {
         let Some(key) = self.0.load() else {
             return ptr::null_mut();

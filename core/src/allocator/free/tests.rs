@@ -211,7 +211,8 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     unsafe {
         let validated = LivePtr::new_unchecked(local.page(), local.user(0))
             .locate_for_free()
-            .prepare_free::<P>();
+            .prepare_free::<P>()
+            .expect("unguarded local block");
         assert_eq!(validated.block().block().as_ptr(), local.block(0).as_ptr());
         assert!(matches!(
             local
@@ -237,7 +238,8 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     unsafe {
         let validated = LivePtr::new_unchecked(remote.page(), remote.user(0))
             .locate_for_free()
-            .prepare_free::<P>();
+            .prepare_free::<P>()
+            .expect("unguarded remote block");
         assert_eq!(validated.block().block().as_ptr(), remote.block(0).as_ptr());
         assert!(matches!(
             remote
@@ -257,7 +259,8 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     unsafe {
         let validated = LivePtr::new_unchecked(abandoned.page(), abandoned.user(0))
             .locate_for_free()
-            .prepare_free::<P>();
+            .prepare_free::<P>()
+            .expect("unguarded abandoned block");
         assert_eq!(
             validated.block().block().as_ptr(),
             abandoned.block(0).as_ptr()
@@ -612,5 +615,182 @@ fn atomic_paths_fail_closed_on_a_corrupt_free_list_link() {
 
         alloc.deallocate(a, layout);
         alloc.deallocate(d, layout);
+    }
+}
+
+/// Regression (2.1): if `Memory::protect(ReadWrite)` fails while freeing a
+/// guarded block or destroying a heap with live guarded blocks, the still-
+/// protected block / arena slices must be quarantined rather than recycled
+/// onto free lists where the next write would SIGSEGV.
+#[cfg(all(unix, not(miri), feature = "guarded"))]
+#[test]
+fn failed_unprotect_quarantines_guarded_block_and_destroyed_heap_slices() {
+    use core::alloc::Layout;
+    use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::allocator::init::tests::is_child_running;
+    use crate::pal::{
+        CommitOutcome, DecommitOutcome, MemConfig, Memory, MemorySource, OptionDefaults, OsAlloc,
+        OsAllocRequest, OsError, PageAccess, Pal,
+    };
+    use crate::test_pal::{StdServices, TestCtx, TestThreads};
+    use crate::{Allocator, Heap};
+
+    static FAIL_UNPROTECT: AtomicBool = AtomicBool::new(false);
+    static UNPROTECT_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+    fn host_page_size() -> usize {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    }
+
+    struct RealProtectMemory;
+    // SAFETY: uses real `mmap`/`munmap`/`mprotect` so an unguarded failure
+    // genuinely leaves a `PROT_NONE` page that would SIGSEGV if recycled.
+    unsafe impl Memory for RealProtectMemory {
+        const SOURCE: MemorySource = MemorySource::Committed;
+        const FOREIGN_POINTERS: bool = true;
+        const ADDRESS_BASE: bool = false;
+        const OPTION_DEFAULTS: OptionDefaults = OptionDefaults::DEFAULT
+            .with_arena_reserve(4 * 1024 * 1024)
+            .with_page_map_commit(true);
+
+        fn mem_config() -> MemConfig {
+            let page = host_page_size();
+            MemConfig::new(page, page, crate::allocator::config::MAX_VA_BITS)
+        }
+
+        unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+            let p = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    req.size.get(),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(OsError::ENOMEM);
+            }
+            Ok(OsAlloc {
+                ptr: NonNull::new(p.cast::<u8>()).ok_or(OsError::ENOMEM)?,
+                is_large: false,
+                is_zero: true,
+            })
+        }
+
+        unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
+            let rc = unsafe { libc::munmap(addr.as_ptr().cast(), size) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(OsError::ENOMEM)
+            }
+        }
+
+        unsafe fn commit(_: NonNull<u8>, _: usize) -> Result<CommitOutcome, OsError> {
+            Ok(CommitOutcome { is_zero: false })
+        }
+
+        unsafe fn decommit(_: NonNull<u8>, _: usize) -> Result<DecommitOutcome, OsError> {
+            Ok(DecommitOutcome {
+                needs_recommit: false,
+            })
+        }
+
+        unsafe fn reset(_: NonNull<u8>, _: usize) -> Result<(), OsError> {
+            Ok(())
+        }
+
+        unsafe fn protect(
+            start: NonNull<u8>,
+            size: usize,
+            access: PageAccess,
+        ) -> Result<(), OsError> {
+            if access == PageAccess::ReadWrite && FAIL_UNPROTECT.load(Ordering::Acquire) {
+                UNPROTECT_FAILURES.fetch_add(1, Ordering::Relaxed);
+                return Err(OsError::ENOMEM);
+            }
+            let prot = match access {
+                PageAccess::NoAccess => libc::PROT_NONE,
+                PageAccess::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+            };
+            let rc = unsafe { libc::mprotect(start.as_ptr().cast(), size, prot) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(OsError::ENOMEM)
+            }
+        }
+    }
+
+    struct GuardPal;
+    // SAFETY: isolated child process testing `Memory::protect` failure recovery.
+    unsafe impl Pal for GuardPal {
+        type Tls = crate::parts::ContextTls<TestCtx>;
+        type Memory = RealProtectMemory;
+        type Lock = crate::parts::SpinLock<TestThreads>;
+        type Threads = TestThreads;
+        type Services = StdServices;
+    }
+
+    const TEST: &str = "allocator::free::tests::failed_unprotect_quarantines_guarded_block_and_destroyed_heap_slices";
+    if !is_child_running(
+        "RIMALLOC_TEST_FAIL_UNPROTECT_CHILD",
+        TEST,
+        &[
+            ("RIMALLOC_GUARDED_SAMPLE_RATE", "1"),
+            ("RIMALLOC_SHOW_ERRORS", "0"),
+        ],
+    ) {
+        return;
+    }
+
+    let alloc = Allocator::<GuardPal>::new();
+    alloc.init();
+    let layout = Layout::from_size_align(64, 8).unwrap();
+
+    // 1. Free a guarded block while `protect(ReadWrite)` fails: must quarantine
+    //    the block rather than pushing its `PROT_NONE` trailing page onto the free list.
+    let guarded = alloc.allocate(layout).expect("guarded alloc");
+    let guarded_addr = guarded.as_ptr().cast::<u8>() as usize;
+    FAIL_UNPROTECT.store(true, Ordering::Release);
+    unsafe { alloc.deallocate(guarded.cast(), layout) };
+    FAIL_UNPROTECT.store(false, Ordering::Release);
+    assert!(UNPROTECT_FAILURES.load(Ordering::Relaxed) >= 1);
+
+    // Subsequent allocations and full zeroing must not reuse the quarantined block or fault.
+    let mut fresh = std::vec::Vec::new();
+    for _ in 0..32 {
+        let s = alloc.allocate_zeroed(layout).expect("fresh zeroed alloc");
+        assert_ne!(s.as_ptr().cast::<u8>() as usize, guarded_addr);
+        fresh.push(s);
+    }
+    for s in fresh {
+        unsafe { alloc.deallocate(s.cast(), layout) };
+    }
+
+    // 2. Destroy a heap holding a live guarded block while `protect(ReadWrite)` fails:
+    //    arena slices must stay quarantined so later allocations never fault on them.
+    let failures_before = UNPROTECT_FAILURES.load(Ordering::Relaxed);
+    let heap = Heap::<GuardPal>::new().expect("heap");
+    let _leaked_guarded = heap.allocate(layout).expect("heap guarded alloc");
+    FAIL_UNPROTECT.store(true, Ordering::Release);
+    drop(heap);
+    FAIL_UNPROTECT.store(false, Ordering::Release);
+    assert!(UNPROTECT_FAILURES.load(Ordering::Relaxed) > failures_before);
+
+    let big_layout = Layout::from_size_align(4096, 16).unwrap();
+    let mut post = std::vec::Vec::new();
+    for _ in 0..16 {
+        let s = alloc.allocate_zeroed(big_layout).expect("post-drop alloc");
+        unsafe { s.as_ptr().cast::<u8>().write_bytes(0x5A, 4096) };
+        post.push(s);
+    }
+    for s in post {
+        unsafe { alloc.deallocate(s.cast(), big_layout) };
     }
 }

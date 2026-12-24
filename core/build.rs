@@ -165,7 +165,21 @@ fn main() {
     }
     // `rimalloc_elf`: ELF object format where hidden-visibility statics and
     // RIP-relative addressing avoid GOT indirection in shared libraries.
-    if !miri && matches!(target_os.as_str(), "linux" | "freebsd") {
+    // `target_os = "none"` stays excluded so `-C code-model=large` bare-metal
+    // kernels never emit 32-bit RIP-relative `lea` relocations.
+    if !miri
+        && matches!(
+            target_os.as_str(),
+            "linux"
+                | "android"
+                | "freebsd"
+                | "openbsd"
+                | "netbsd"
+                | "dragonfly"
+                | "fuchsia"
+                | "redox"
+        )
+    {
         println!("cargo:rustc-cfg=rimalloc_elf");
     }
     // `rimalloc_inspect`: carry the layout table with which `benchmarks/heapview.py` reads

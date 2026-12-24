@@ -15,9 +15,10 @@ A `Pal` names five providers: `Tls`, `Memory`, `Lock` (a `RawLock`), `Threads`
 and `Services`. Implement the traits yourself, or use the ready-made pieces in
 `rimalloc_core::parts` (`ContextTls`, `SingleThreaded`, `ManualExit`,
 `SpinLock`, `WaitLock`, `FixedRegion`). `rimalloc_core::conformance`
-(`check_tls`, `check_lock`, `check_memory`) checks an implementation against
-the single-threaded parts of the contract. `Pal` and its part traits are
-`unsafe` to implement; their documentation states the contract.
+(`check_tls`, `check_lock`, `check_memory`, `check_services`, `check_pal`,
+`check_error_preserved`) checks an implementation against the single-threaded
+parts of the contract. `Pal` and its part traits are `unsafe` to implement;
+their documentation states the contract.
 
 ## Usage
 

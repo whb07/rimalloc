@@ -296,18 +296,19 @@ impl NumaOps {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct HostHooks {
-    /// Set when the cold thread slots (`THEAP_MAIN`, `THREAD_LOCALS`,
-    /// `RECURSE`) are keys created on first non-null write (Darwin, Windows,
-    /// Android): whether the one of `THEAP_MAIN` exists yet.
-    pub lazy_main_slot_exists: Option<fn() -> bool>,
+    /// True when the cold thread slots (`THREAD_LOCALS`, `RECURSE`) are keys
+    /// created on first non-null write (Darwin, Windows, Android) and must not
+    /// be touched while the process is still preloading.
+    pub lazy_cold_slots: bool,
     /// Releases the OS keys behind the thread slots, at destructive teardown.
     pub release_thread_slots: fn(),
     /// Removes the thread exit hook, at destructive teardown.
     pub remove_exit_hook: fn(),
     /// Whether the calling thread is a Windows thread-pool worker.
     pub is_in_threadpool: fn() -> bool,
-    /// True if [`Services::random_buf`] cannot run while the first thread heap
-    /// is initialized (macOS): it is seeded weakly, and again afterwards.
+    /// True if [`Services::random_buf`] cannot run while a thread heap is
+    /// being initialized (macOS): it is seeded weakly, and the main thread's
+    /// heap is reseeded afterwards.
     pub random_after_init: bool,
     /// A message naming an instruction-set extension this build requires that
     /// the CPU lacks, or `None`. Asked before the first atomic operation.
@@ -322,7 +323,7 @@ pub struct HostHooks {
 impl HostHooks {
     /// No hook, and nothing to work around.
     pub const NONE: Self = Self {
-        lazy_main_slot_exists: None,
+        lazy_cold_slots: false,
         release_thread_slots: || {},
         remove_exit_hook: || {},
         is_in_threadpool: || false,
@@ -377,13 +378,18 @@ impl MemConfig {
         alloc_granularity: usize,
         virtual_address_bits: usize,
     ) -> Self {
+        let address_span = if virtual_address_bits < usize::BITS as usize {
+            1usize << virtual_address_bits
+        } else {
+            usize::MAX
+        };
         Self {
             page_size,
             large_page_size: 0,
             alloc_granularity,
             virtual_address_bits,
             address_base: 0,
-            address_span: usize::MAX,
+            address_span,
             min_arena_size: crate::allocator::arena::ARENA_MIN_SIZE,
             flags: 0,
         }
@@ -444,7 +450,8 @@ impl MemConfig {
     /// - `large_page_size` is zero or a power of two, at least `page_size`;
     /// - `virtual_address_bits` is from 16 to the architecture's maximum (47 on
     ///   x86-64, otherwise 48);
-    /// - `address_base` is a multiple of 64 KiB and `address_span` is not zero;
+    /// - `address_base` is a multiple of 64 KiB and `address_span` is from `1`
+    ///   to `2^virtual_address_bits`;
     /// - `min_arena_size` is a multiple of 64 KiB, at least 128 KiB, and above
     ///   32 MiB a multiple of 32 MiB.
     ///
@@ -475,8 +482,9 @@ impl MemConfig {
         if !self.address_base.is_multiple_of(ARENA_SLICE_SIZE) {
             return Err("address_base must be a multiple of 64 KiB");
         }
-        if self.address_span == 0 {
-            return Err("address_span must not be zero");
+        let max_span = 1usize << self.virtual_address_bits;
+        if self.address_span == 0 || self.address_span > max_span {
+            return Err("address_span must be from 1 to 2^virtual_address_bits");
         }
         if self.min_arena_size < 2 * ARENA_SLICE_SIZE
             || !self.min_arena_size.is_multiple_of(ARENA_SLICE_SIZE)
@@ -735,32 +743,34 @@ pub enum PageAccess {
 pub struct ThreadSlot;
 
 impl ThreadSlot {
-    /// Default thread heap. Starts as the empty-heap sentinel unless
-    /// [`Tls::INIT_AS_NULL`].
+    /// Default thread heap (this thread's heap in the main heap). Starts as
+    /// the empty-heap sentinel unless [`Tls::INIT_AS_NULL`].
     pub const THEAP_DEFAULT: usize = 0;
     /// Most recently used thread heap. Starts like `THEAP_DEFAULT`.
     pub const THEAP_CACHED: usize = 1;
-    /// This thread's heap in the main heap. Starts null.
-    pub const THEAP_MAIN: usize = 2;
     /// Dynamic thread-local table. Starts as the empty table unless
     /// [`Tls::INIT_AS_NULL`].
-    pub const THREAD_LOCALS: usize = 3;
+    pub const THREAD_LOCALS: usize = 2;
     /// Diagnostic output recursion flag. Starts zero.
-    pub const RECURSE: usize = 4;
+    pub const RECURSE: usize = 3;
     /// Total number of thread-local slots.
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 4;
 }
 
 /// Per-thread state and thread identity.
 ///
 /// # Safety
 ///
-/// Implementations must uphold [`Pal`] obligations 1, 2, and 6:
-/// - `get` and `set` move raw words without allocating, locking, or re-entering
-///   the allocator (including on first access and during thread teardown).
+/// Implementations must uphold [`Pal`] obligations 1, 2, 5, and 6:
+/// - `get` and `set` move raw words without allocating, locking, re-entering
+///   the allocator (including on first access and during thread teardown), or
+///   modifying `errno` / `LastError`.
 /// - `thread_id` is unique among live threads, stable for the thread's life,
 ///   greater than one, with its low two bits clear, and never equal to
 ///   `4` (`THREADID_ABANDONED_MAPPED`).
+/// - After a multi-threaded `fork(2)`, a child thread that reuses a vanished
+///   parent thread's ID will alias surviving pages stamped with that ID (see
+///   [`Allocator::fork_child`](crate::Allocator::fork_child)).
 pub unsafe trait Tls: 'static {
     /// True if every slot starts null. When false, `THEAP_DEFAULT`,
     /// `THEAP_CACHED` and `THREAD_LOCALS` start as their sentinels and the
@@ -782,6 +792,8 @@ pub unsafe trait Tls: 'static {
 
     /// Unique among live threads, stable for the thread's life, greater than
     /// one, with its low two bits clear, and never `4`.
+    ///
+    /// Must preserve `errno` / `LastError`.
     fn thread_id() -> NonZeroUsize;
 }
 
@@ -861,8 +873,9 @@ pub unsafe trait Memory: 'static {
     }
 
     /// Changes the access to a committed range. Refusing `NoAccess` only leaves
-    /// a guard page out; restoring `ReadWrite` afterwards must succeed, as the
-    /// range is then used again.
+    /// a guard page out; restoring `ReadWrite` afterwards should succeed, and
+    /// if it fails the allocator quarantines the affected block or arena slices
+    /// rather than recycling still-protected memory.
     ///
     /// # Safety
     /// `start..start + size` must lie inside a range returned by [`Self::alloc`].
@@ -893,6 +906,10 @@ pub unsafe trait RawLock: 'static {
 
 /// Thread teardown lifecycle and scheduling yield.
 ///
+/// The exit hook methods default to no-ops for platforms whose embedder calls
+/// [`Allocator::thread_exit`](crate::Allocator::thread_exit) explicitly on
+/// thread teardown.
+///
 /// # Safety
 ///
 /// Implementations must uphold [`Pal`] obligations 3, 6, and 10:
@@ -907,14 +924,14 @@ pub unsafe trait Threads: 'static {
     ///
     /// # Safety
     /// Called once during process initialization.
-    unsafe fn exit_hook_install(on_exit: unsafe extern "C" fn(*mut c_void));
+    unsafe fn exit_hook_install(_on_exit: unsafe extern "C" fn(*mut c_void)) {}
 
     /// Arms (`Some(token)`) or disarms (`None`) the calling thread's exit hook.
     ///
     /// # Safety
     /// `token`, when `Some`, remains valid until the calling thread exits or
     /// re-arms/disarms the hook.
-    unsafe fn exit_hook_arm(token: Option<NonNull<c_void>>);
+    unsafe fn exit_hook_arm(_token: Option<NonNull<c_void>>) {}
 
     /// Hints the scheduler to let another runnable thread proceed.
     fn yield_now();
@@ -924,8 +941,10 @@ pub unsafe trait Threads: 'static {
 ///
 /// # Safety
 ///
-/// Implementations must uphold [`Pal`] obligations 6, 7, and 8:
+/// Implementations must uphold [`Pal`] obligations 5, 6, 7, and 8:
 /// - No method allocates from this allocator or unwinds.
+/// - `clock_now_ms`, `write_stderr`, and `NUMA` leave `errno` / `LastError`
+///   unchanged.
 /// - `getenv` returns `Ok(None)` when the process runs with elevated privilege
 ///   (`AT_SECURE`, `issetugid`).
 pub unsafe trait Services: 'static {
@@ -940,8 +959,11 @@ pub unsafe trait Services: 'static {
     /// Aborts execution abnormally without unwinding.
     fn abort() -> !;
 
-    /// Milliseconds on a monotonic clock, or `None` without one.
-    fn clock_now_ms() -> Option<i64> {
+    /// Monotonic clock reading in milliseconds, or `None` without one.
+    ///
+    /// Must preserve `errno` / `LastError`: arena purge scheduling calls it
+    /// from `free()`.
+    fn clock_now_ms() -> Option<u64> {
         None
     }
 
@@ -952,6 +974,8 @@ pub unsafe trait Services: 'static {
     }
 
     /// Writes a diagnostic message slice to the platform diagnostic sink.
+    ///
+    /// Must preserve `errno` / `LastError`.
     fn write_stderr(_msg: &[u8]) {}
 
     /// Looks up environment variable `name` and copies its value into `result`
@@ -989,8 +1013,9 @@ pub unsafe trait Services: 'static {
 ///    exclusively the allocator's until freed, is aligned to at least
 ///    `mem_config().page_size()`, and reports `is_zero` truthfully.
 /// 5. The calls a `free` can reach ([`Memory::free`], [`Memory::decommit`],
-///    [`Memory::reset`], [`Memory::protect`], and every [`RawLock`] operation)
-///    leave `errno` / `LastError` as found.
+///    [`Memory::reset`], [`Memory::protect`], every [`RawLock`] and [`Tls`]
+///    operation, [`Services::clock_now_ms`], [`Services::write_stderr`], and
+///    [`Services::NUMA`]) leave `errno` / `LastError` as found.
 /// 6. No part allocates from this allocator, and no part unwinds.
 /// 7. [`Services::getenv`] returns `Ok(None)` when the process runs with elevated
 ///    privilege (`AT_SECURE`, `issetugid`).
@@ -1016,8 +1041,14 @@ pub unsafe trait Pal: Sized + 'static {
 
     /// May zero-fill kernels use vector/SIMD registers, unaligned stores and
     /// `DC ZVA` on `aarch64`. That needs FP/SIMD enabled, alignment checking
-    /// off, and heap memory that is normal and cacheable. `false` selects the
-    /// compiler's `memset` on every architecture.
+    /// off, and heap memory that is normal and cacheable (plus `DCZID_EL0.DZP
+    /// == 0` for `DC ZVA` on `aarch64`). `false` selects the compiler's
+    /// `memset` on every architecture.
+    ///
+    /// **Kernel warning:** OS kernels and interrupt handlers must leave this
+    /// `false` unless kernel/IRQ entry saves and restores vector registers
+    /// (`xmm`/`ymm` on `x86_64`, `v0` on `aarch64`); enabling it when FP/SIMD
+    /// is live for user tasks silently corrupts user-space register state.
     const SIMD_ZERO: bool = false;
 
     /// Hosted-only: what the backends of the `rimalloc` crate need besides.

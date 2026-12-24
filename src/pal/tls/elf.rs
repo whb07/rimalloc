@@ -12,7 +12,7 @@ use rimalloc_core::{HostHooks, ThreadSlot};
 
 const _: () = assert!(ThreadSlot::COUNT <= 8 && size_of::<usize>() == 8);
 const _: () = assert!(ThreadSlot::THEAP_DEFAULT == 0 && ThreadSlot::THEAP_CACHED == 1);
-const _: () = assert!(ThreadSlot::THEAP_MAIN == 2 && ThreadSlot::THREAD_LOCALS == 3);
+const _: () = assert!(ThreadSlot::THREAD_LOCALS == 2 && ThreadSlot::RECURSE == 3);
 
 // The block: eight words, aligned as a pointer is. A stricter alignment than
 // the process's static thread-local area has (16 bytes on aarch64 glibc)
@@ -31,8 +31,8 @@ global_asm!(
     "__rimalloc_tls_v1:",
     ".quad {theap_empty}",
     ".quad {theap_empty}",
-    ".quad 0",
     ".quad {thread_locals_empty}",
+    ".quad 0",
     ".quad 0",
     ".quad 0",
     ".quad 0",

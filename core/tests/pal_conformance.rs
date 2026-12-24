@@ -2,28 +2,53 @@
 //! `check_memory`) against ready-made core parts and a custom `WaitWord`
 //! implementation (runs on all platforms including Windows and Miri).
 
+use core::cell::Cell;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
 use std::thread;
 
-use rimalloc_core::conformance::{check_lock, check_memory, check_tls};
+use rimalloc_core::conformance::{
+    check_error_preserved, check_lock, check_memory, check_pal, check_services, check_tls,
+};
 use rimalloc_core::parts::{
-    ContextTls, FixedRegion, ManualExit, SpinLock, ThreadContext, ThreadContextSource, ThreadYield,
-    WaitLock, WaitWord,
+    ContextTls, FixedRegion, ManualExit, SpinLock, ThreadContext, ThreadContextSource, WaitLock,
+    WaitWord,
 };
 use rimalloc_core::{
     CommitMode, CommitOutcome, DecommitOutcome, LockWord, MemConfig, Memory, MemorySource, OsAlloc,
-    OsAllocRequest, OsError, PageAccess, RawLock, Tls,
+    OsAllocRequest, OsError, PageAccess, Pal, RawLock, Services, Threads, Tls,
 };
 
-struct StdYield;
+struct StdThreads;
 
-impl ThreadYield for StdYield {
+// SAFETY: default exit hooks are no-ops and `thread::yield_now` neither
+// allocates nor unwinds.
+unsafe impl Threads for StdThreads {
     fn yield_now() {
         thread::yield_now();
     }
+}
+
+struct TestServices;
+
+// SAFETY: never allocates from `rimalloc-core` or unwinds.
+unsafe impl Services for TestServices {
+    fn abort() -> ! {
+        std::process::abort()
+    }
+}
+
+struct TestPal;
+
+// SAFETY: composes shipped parts and `StdAllocMemory`.
+unsafe impl Pal for TestPal {
+    type Tls = ContextTls<ThreadLocalCtx>;
+    type Memory = StdAllocMemory;
+    type Lock = SpinLock<StdThreads>;
+    type Threads = StdThreads;
+    type Services = TestServices;
 }
 
 struct ThreadLocalCtx;
@@ -123,12 +148,26 @@ unsafe impl Memory for StdAllocMemory {
 #[test]
 fn ready_made_parts_pass_conformance_checks() {
     check_tls::<ContextTls<ThreadLocalCtx>>().expect("ContextTls conformance");
-    check_lock::<SpinLock<ManualExit<StdYield>>>().expect("SpinLock conformance");
+    check_lock::<SpinLock<ManualExit>>().expect("SpinLock<ManualExit> conformance");
+    check_lock::<SpinLock<StdThreads>>().expect("SpinLock<StdThreads> conformance");
     check_lock::<WaitLock<CondvarWait>>().expect("WaitLock conformance");
     check_memory::<FixedRegion>().expect("FixedRegion default conformance");
     check_memory::<FixedRegion<0x4000_0000, 25, { 2 << 20 }>>()
         .expect("FixedRegion parameterized conformance");
+    check_memory::<FixedRegion<0x4000_0000, 25, { 2 << 20 }, 16384>>()
+        .expect("FixedRegion 16 KiB page conformance");
     check_memory::<StdAllocMemory>().expect("StdAllocMemory conformance");
+    check_services::<TestServices>().expect("Services conformance");
+    check_pal::<TestPal>().expect("Pal conformance");
+
+    thread_local! {
+        static FAKE_ERR: Cell<i32> = const { Cell::new(0) };
+    }
+    check_error_preserved::<TestPal>(
+        |err| FAKE_ERR.with(|c| c.set(err)),
+        || FAKE_ERR.with(Cell::get),
+    )
+    .expect("error preservation conformance");
 }
 
 /// `StdAllocMemory` that can reserve, with one promise broken: `ZERO` claims a
@@ -226,6 +265,108 @@ fn check_memory_rejects_false_zero_claims_bad_geometry_and_unreachable_addresses
     assert!(check_memory::<Broken<false, 16>>().is_err());
     // An invalid `mem_config` is reported before anything is allocated.
     assert!(check_memory::<Broken<false, 0>>().is_err());
+
+    // Non-zero `address_base` with `ADDRESS_BASE = false` is rejected.
+    struct BadBase;
+    unsafe impl Memory for BadBase {
+        const SOURCE: MemorySource = MemorySource::Donated;
+        const FOREIGN_POINTERS: bool = true;
+        const ADDRESS_BASE: bool = false;
+        fn mem_config() -> MemConfig {
+            MemConfig::new(4096, 4096, 30).with_address_range(0x10_0000, 1 << 30)
+        }
+        unsafe fn alloc(_: OsAllocRequest) -> Result<OsAlloc, OsError> {
+            Err(OsError::ENOMEM)
+        }
+        unsafe fn free(_: NonNull<u8>, _: usize) -> Result<(), OsError> {
+            Ok(())
+        }
+        unsafe fn commit(_: NonNull<u8>, _: usize) -> Result<CommitOutcome, OsError> {
+            Ok(CommitOutcome { is_zero: false })
+        }
+        unsafe fn decommit(_: NonNull<u8>, _: usize) -> Result<DecommitOutcome, OsError> {
+            Ok(DecommitOutcome {
+                needs_recommit: false,
+            })
+        }
+        unsafe fn reset(_: NonNull<u8>, _: usize) -> Result<(), OsError> {
+            Ok(())
+        }
+        unsafe fn protect(_: NonNull<u8>, _: usize, _: PageAccess) -> Result<(), OsError> {
+            Err(OsError::ENOSYS)
+        }
+    }
+    assert!(check_memory::<BadBase>().is_err());
+
+    // Sub-granularity allocation rejection when `page_size < alloc_granularity`.
+    struct RejectsSmallAlloc;
+    unsafe impl Memory for RejectsSmallAlloc {
+        const SOURCE: MemorySource = MemorySource::Committed;
+        const FOREIGN_POINTERS: bool = true;
+        const ADDRESS_BASE: bool = false;
+        fn mem_config() -> MemConfig {
+            MemConfig::new(4096, 65536, BITS)
+        }
+        unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+            if req.size.get() < 65536 {
+                return Err(OsError::ENOMEM);
+            }
+            unsafe { StdAllocMemory::alloc(req) }
+        }
+        unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
+            unsafe { StdAllocMemory::free(addr, size) }
+        }
+        unsafe fn commit(s: NonNull<u8>, n: usize) -> Result<CommitOutcome, OsError> {
+            unsafe { StdAllocMemory::commit(s, n) }
+        }
+        unsafe fn decommit(s: NonNull<u8>, n: usize) -> Result<DecommitOutcome, OsError> {
+            unsafe { StdAllocMemory::decommit(s, n) }
+        }
+        unsafe fn reset(s: NonNull<u8>, n: usize) -> Result<(), OsError> {
+            unsafe { StdAllocMemory::reset(s, n) }
+        }
+        unsafe fn protect(s: NonNull<u8>, n: usize, a: PageAccess) -> Result<(), OsError> {
+            unsafe { StdAllocMemory::protect(s, n, a) }
+        }
+    }
+    assert!(check_memory::<RejectsSmallAlloc>().is_err());
+
+    // Over-rounding decommit that clobbers neighboring pages is caught.
+    struct ClobbersNeighbors;
+    unsafe impl Memory for ClobbersNeighbors {
+        const SOURCE: MemorySource = MemorySource::Committed;
+        const FOREIGN_POINTERS: bool = true;
+        const ADDRESS_BASE: bool = false;
+        fn mem_config() -> MemConfig {
+            MemConfig::new(4096, 4096, BITS).with_can_decommit(true)
+        }
+        unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+            unsafe { StdAllocMemory::alloc(req) }
+        }
+        unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
+            unsafe { StdAllocMemory::free(addr, size) }
+        }
+        unsafe fn commit(_: NonNull<u8>, _: usize) -> Result<CommitOutcome, OsError> {
+            Ok(CommitOutcome { is_zero: false })
+        }
+        unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
+            // Simulate over-rounding into the next page when decommitting 1 page.
+            if size == 4096 {
+                // SAFETY: only called by `check_memory`'s 3-page isolation test on page 1.
+                unsafe { start.as_ptr().add(4096).write(0xFF) };
+            }
+            Ok(DecommitOutcome {
+                needs_recommit: false,
+            })
+        }
+        unsafe fn reset(s: NonNull<u8>, n: usize) -> Result<(), OsError> {
+            unsafe { StdAllocMemory::reset(s, n) }
+        }
+        unsafe fn protect(s: NonNull<u8>, n: usize, a: PageAccess) -> Result<(), OsError> {
+            unsafe { StdAllocMemory::protect(s, n, a) }
+        }
+    }
+    assert!(check_memory::<ClobbersNeighbors>().is_err());
 }
 
 #[test]

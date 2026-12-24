@@ -5,7 +5,6 @@
 //! locks, context-backed TLS, or fixed-region memory stubs.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::fmt;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
@@ -18,7 +17,7 @@ use super::contract::{
 };
 
 // ---------------------------------------------------------------------------
-// Context-backed TLS & manual thread exit (`ContextTls<C>`, `ManualExit<Y>`)
+// Context-backed TLS & manual thread exit (`ContextTls<C>`, `ManualExit`)
 // ---------------------------------------------------------------------------
 
 const CONTEXT_WORDS: usize = 8;
@@ -137,45 +136,22 @@ unsafe impl<C: ThreadContextSource> Tls for ContextTls<C> {
     }
 }
 
-/// Yield strategy for [`ManualExit`].
-pub trait ThreadYield: 'static {
-    /// Hints the CPU or scheduler to let another thread make progress.
-    fn yield_now();
-}
-
-/// Default spin-loop yield strategy for [`ManualExit`].
+/// Ready-made [`Threads`] part for embedders that invoke
+/// [`Allocator::thread_exit`](crate::Allocator::thread_exit) explicitly on
+/// thread teardown and yield via [`core::hint::spin_loop`].
+///
+/// Embedders with a custom scheduler yield can implement [`Threads`] directly
+/// by overriding only [`Threads::yield_now`].
 #[derive(Debug)]
-pub struct SpinYield;
+pub struct ManualExit;
 
-impl ThreadYield for SpinYield {
+// SAFETY: the default exit hooks are no-ops and `core::hint::spin_loop`
+// neither allocates nor unwinds; `Allocator::thread_exit` resolves the thread
+// heap from TLS directly when the embedder calls it on teardown.
+unsafe impl Threads for ManualExit {
     #[inline(always)]
     fn yield_now() {
         core::hint::spin_loop();
-    }
-}
-
-/// Ready-made [`Threads`] part for embedders that invoke
-/// [`Allocator::thread_exit`](crate::Allocator::thread_exit) explicitly on
-/// thread teardown.
-pub struct ManualExit<Y = SpinYield>(PhantomData<Y>);
-
-impl<Y> fmt::Debug for ManualExit<Y> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ManualExit").finish()
-    }
-}
-
-// SAFETY: `exit_hook_install` and `exit_hook_arm` are no-ops that neither
-// allocate nor unwind; `Allocator::thread_exit` resolves the thread heap from
-// TLS directly when the embedder calls it on teardown.
-unsafe impl<Y: ThreadYield> Threads for ManualExit<Y> {
-    unsafe fn exit_hook_install(_on_exit: unsafe extern "C" fn(*mut c_void)) {}
-
-    unsafe fn exit_hook_arm(_token: Option<NonNull<c_void>>) {}
-
-    #[inline(always)]
-    fn yield_now() {
-        Y::yield_now();
     }
 }
 
@@ -348,7 +324,7 @@ unsafe impl<W: WaitWord> RawLock for WaitLock<W> {
 ///
 /// The optional const parameters configure the addressable base, virtual
 /// address width (smaller `VA_BITS` shrinks the top-level page map carved from
-/// the first donated region), and minimum arena size.
+/// the first donated region), minimum arena size, and page size.
 ///
 /// Donated memory is never protected, decommitted or released. The `secure`
 /// feature therefore keeps its encoded free lists and padding checks but
@@ -359,12 +335,17 @@ pub struct FixedRegion<
     const ADDRESS_BASE: usize = 0,
     const VA_BITS: usize = { crate::allocator::config::MAX_VA_BITS },
     const MIN_ARENA_SIZE: usize = { crate::allocator::arena::ARENA_MIN_SIZE },
+    const PAGE_SIZE: usize = 4096,
 >;
 
 // SAFETY: refuses `alloc` (its source is `Donated`) and `protect`
 // (`ENOSYS`) truthfully without allocating, mutating `errno`, or unwinding.
-unsafe impl<const ADDRESS_BASE: usize, const VA_BITS: usize, const MIN_ARENA_SIZE: usize> Memory
-    for FixedRegion<ADDRESS_BASE, VA_BITS, MIN_ARENA_SIZE>
+unsafe impl<
+    const ADDRESS_BASE: usize,
+    const VA_BITS: usize,
+    const MIN_ARENA_SIZE: usize,
+    const PAGE_SIZE: usize,
+> Memory for FixedRegion<ADDRESS_BASE, VA_BITS, MIN_ARENA_SIZE, PAGE_SIZE>
 {
     const SOURCE: MemorySource = MemorySource::Donated;
     const FOREIGN_POINTERS: bool = true;
@@ -374,7 +355,7 @@ unsafe impl<const ADDRESS_BASE: usize, const VA_BITS: usize, const MIN_ARENA_SIZ
 
     fn mem_config() -> MemConfig {
         const {
-            let config = MemConfig::new(4096, 4096, VA_BITS)
+            let config = MemConfig::new(PAGE_SIZE, PAGE_SIZE, VA_BITS)
                 .with_address_range(ADDRESS_BASE, 1usize << VA_BITS)
                 .with_min_arena_size(MIN_ARENA_SIZE);
             // An invalid parameter fails to compile.

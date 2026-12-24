@@ -80,16 +80,14 @@ fn tsd_set<const SLOT: usize>(value: *mut u8) {
     }
 }
 
-static THEAP_MAIN: LazyKey = LazyKey::new();
 static THREAD_LOCALS: LazyKey = LazyKey::new();
 static RECURSE: LazyKey = LazyKey::new();
 
-const _: () = assert!(ThreadSlot::COUNT == 5);
+const _: () = assert!(ThreadSlot::COUNT == 4);
 
 #[inline(always)]
 fn cold_key<const SLOT: usize>() -> &'static LazyKey {
     match SLOT {
-        ThreadSlot::THEAP_MAIN => &THEAP_MAIN,
         ThreadSlot::THREAD_LOCALS => &THREAD_LOCALS,
         _ => &RECURSE,
     }
@@ -98,9 +96,8 @@ fn cold_key<const SLOT: usize>() -> &'static LazyKey {
 pub(crate) struct Tls;
 
 pub(crate) const HOOKS: HostHooks = HostHooks {
-    lazy_main_slot_exists: Some(|| THEAP_MAIN.exists()),
+    lazy_cold_slots: true,
     release_thread_slots: || {
-        THEAP_MAIN.delete();
         THREAD_LOCALS.delete();
         RECURSE.delete();
     },

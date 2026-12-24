@@ -434,10 +434,11 @@ impl<'a> LivePtr<'a> {
 
 impl<'a> LocatedPtr<'a> {
     /// Make a guarded allocation's guard page writable again before the block
-    /// is freed. Does nothing for one that is not guarded.
-    fn unguard<P: Pal>(&self) {
+    /// is freed. Returns `false` if restoring write access failed, in which
+    /// case the block must stay quarantined rather than being recycled.
+    fn unguard<P: Pal>(&self) -> bool {
         if !GUARDED_MODE || !self.is_guarded() {
-            return;
+            return true;
         }
 
         let page = self.page();
@@ -454,26 +455,29 @@ impl<'a> LocatedPtr<'a> {
         let psize = os::page_size();
         alloc_debug_assert!(bsize > psize);
         if page.memid().is_pinned() {
-            return;
+            return true;
         }
 
         // SAFETY: the guard page is the last OS page of the block, inside the
         // allocation.
         let gpage = unsafe { block_raw.cast::<u8>().add(bsize - psize) };
         if gpage.addr().is_multiple_of(psize) {
-            // Best effort, as in mimalloc: a failure is reported as a warning.
             // SAFETY: the guard page is mapped, and part of the allocation.
-            let _ = unsafe { os::unprotect::<P>(gpage, psize) };
+            return unsafe { os::unprotect::<P>(gpage, psize) };
         }
+        true
     }
 
     /// The allocation, ready to be freed: its guard page, if it has one,
-    /// writable again.
+    /// writable again. Returns `None` if unguarding failed so the block stays
+    /// quarantined rather than handing a protected page back to the free list.
     #[inline]
-    fn prepare_free<P: Pal>(self) -> ValidatedFree<'a> {
-        self.unguard::<P>();
+    fn prepare_free<P: Pal>(self) -> Option<ValidatedFree<'a>> {
+        if !self.unguard::<P>() {
+            return None;
+        }
         // SAFETY: unguarded just above.
-        unsafe { ValidatedFree::new_unchecked(self.live_block()) }
+        Some(unsafe { ValidatedFree::new_unchecked(self.live_block()) })
     }
 
     /// The usable size of the allocation from this pointer on.
@@ -522,7 +526,10 @@ unsafe fn lookup_pointer_page<P: Pal>(user: UserPtr) -> Option<PagePtr> {
 /// As for those entry points: `page` and `p` are a live allocation and its
 /// page, which the caller is freeing.
 #[inline(always)]
-unsafe fn validate_generic_free<'a, P: Pal>(page: *mut Page, p: *mut c_void) -> ValidatedFree<'a> {
+unsafe fn validate_generic_free<'a, P: Pal>(
+    page: *mut Page,
+    p: *mut c_void,
+) -> Option<ValidatedFree<'a>> {
     alloc_debug_assert!(!p.is_null() && !page.is_null());
     // SAFETY: the caller's contract; both pointers are non-null.
     let live = unsafe {
@@ -547,7 +554,9 @@ unsafe fn validate_generic_free<'a, P: Pal>(page: *mut Page, p: *mut c_void) -> 
 // `raw::libc_unix` names this function as an assembly operand in fast-malloc builds.
 pub unsafe fn free_generic_local<P: Pal>(page: *mut Page, p: *mut c_void) {
     // SAFETY: forwarded from this function's contract.
-    let validated = unsafe { validate_generic_free::<P>(page, p) };
+    let Some(validated) = (unsafe { validate_generic_free::<P>(page, p) }) else {
+        return;
+    };
 
     // SAFETY: the assembly selects this entry only after classifying `page`
     // as the current thread's.
@@ -572,7 +581,9 @@ pub unsafe fn free_generic_local<P: Pal>(page: *mut Page, p: *mut c_void) {
 // `raw::libc_unix` names this function as an assembly operand in fast-malloc builds.
 pub unsafe fn free_generic_remote<P: Pal>(page: *mut Page, p: *mut c_void) {
     // SAFETY: forwarded from this function's contract.
-    let validated = unsafe { validate_generic_free::<P>(page, p) };
+    let Some(validated) = (unsafe { validate_generic_free::<P>(page, p) }) else {
+        return;
+    };
 
     // SAFETY: the assembly selects this entry only after classifying `page`
     // as another thread's or abandoned.
@@ -647,7 +658,7 @@ impl<'a> PointerLookup<'a> {
         let PointerLookup::Valid(located) = self else {
             return None;
         };
-        Some(located.prepare_free::<P>())
+        located.prepare_free::<P>()
     }
 }
 
@@ -747,9 +758,9 @@ impl ValidatedFree<'_> {
 /// - a `LocalFast` page whose `used > 1` (non-guarded, valid padding/no
 ///   double-free), or
 /// - a foreign page whose `xthread_free` already has `OWNED_BIT == 1` via a
-///   single strong CAS (skipped when `DEBUG_MODE || PADDING_ENABLED ||
-///   TRACK_ENABLED` so a failed CAS never leaves partial accounting, tracking,
-///   or debug fill).
+///   single strong CAS (skipped when `TRACK_ENABLED` or if read-only padding
+///   validation fails, so a failed CAS never leaves partial tracking or
+///   unreported corruption).
 ///
 /// Returns `false` if the block could not be freed atomically; the caller must
 /// still pass `ptr` to [`free`] later, and word 0 of the block may have been
@@ -817,7 +828,7 @@ pub unsafe fn try_free_atomic<P: Pal>(ptr: core::ptr::NonNull<u8>) -> bool {
         }
         FreeRouteSnapshot::ForeignPlain(foreign_page)
         | FreeRouteSnapshot::ForeignSlow(foreign_page) => {
-            if DEBUG_MODE || PADDING_ENABLED || TRACK_ENABLED {
+            if TRACK_ENABLED || !located.live_block().verify_padding_ok() {
                 return false;
             }
             // Capture sizes before the CAS: once published, the owner may free the page.

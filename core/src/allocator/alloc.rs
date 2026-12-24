@@ -18,6 +18,7 @@ use crate::allocator::layout::{LayoutRequest, Zeroed};
 use crate::allocator::options::error_message;
 #[cfg(debug_assertions)]
 use crate::allocator::page::DEFAULT_OS_PAGE_SIZE;
+pub(crate) use crate::allocator::page::bins::rounded_alloc_size;
 use crate::allocator::page::bins::{direct_bin_from_padded, direct_bin_from_size};
 use crate::allocator::page::model::SharedPage;
 use crate::allocator::page::{AvailablePage, malloc_generic};

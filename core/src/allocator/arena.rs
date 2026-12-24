@@ -1662,6 +1662,19 @@ impl AllFreePage<'_, Abandoned> {
         self,
         current_theap: Option<ThreadHeapLocal<'_>>,
     ) -> DestroyedPage {
+        self.release_to_arena_or_quarantine::<P>(current_theap, false)
+    }
+
+    /// Like [`release_to_arena`](Self::release_to_arena), except when
+    /// `quarantine_arena_slices` is `true` an arena-backed page keeps its
+    /// slices allocated rather than returning still-protected memory to the
+    /// arena. Direct OS-backed pages are still unmapped (which clears their
+    /// protection).
+    pub(crate) fn release_to_arena_or_quarantine<P: Pal>(
+        self,
+        current_theap: Option<ThreadHeapLocal<'_>>,
+        quarantine_arena_slices: bool,
+    ) -> DestroyedPage {
         let page_ptr = self.held();
         // SAFETY (every `unsafe` block below): this thread alone can reach the
         // page (above), which is still registered in the page map and, for an
@@ -1767,7 +1780,9 @@ impl AllFreePage<'_, Abandoned> {
         // without any subsequent page access.
         unsafe {
             self.destroy_after_unregister(is_arena, || {
-                free_slices::<P>(slice_start, full_size, memid)
+                if !(is_arena && quarantine_arena_slices) {
+                    free_slices::<P>(slice_start, full_size, memid);
+                }
             })
         }
     }

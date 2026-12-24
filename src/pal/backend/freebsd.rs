@@ -134,7 +134,7 @@ unsafe impl rimalloc_core::Services for Os {
         unsafe { sys::abort() }
     }
 
-    fn clock_now_ms() -> Option<i64> {
+    fn clock_now_ms() -> Option<u64> {
         posix::clock_now_ms(sys::CLOCK_MONOTONIC)
     }
 

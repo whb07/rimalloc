@@ -19,11 +19,11 @@ use crate::allocator::options::{self, verbose_message, warning_message};
 use crate::allocator::ptr::{OsMemPtr, ptr_align_up, ptr_is_aligned};
 use crate::allocator::scalar::{NumaNode, OsPageSize, PurgeDelay, ThpPolicy};
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
-use crate::internal::atomic::{ReentrantOnce, SyncCell};
+use crate::internal::atomic::{AllocLock, AllocLockGuard, SyncCell};
 use crate::internal::{DEBUG_MODE, SECURE_MODE, TRACK_ENABLED, align_up, alloc_debug_assert};
 use crate::pal::{
     self, CommitMode, LargePageRequest, MemConfig, Memory as _, NumaNodeMask, OsAllocRequest,
-    PageAccess, Pal, Services as _,
+    PageAccess, Pal, Services as _, Tls as _,
 };
 
 use geometry::{OsAlignment, OsCommitChargeMode, OsFreeBackingRange, OsPageRange};
@@ -130,54 +130,91 @@ impl NumaTopology {
     }
 }
 
-/// Process-global lazy once cell: `value` is written once inside
-/// `once.call_once`, before `once.is_done()` becomes true, and is read-only
-/// thereafter.
+const ONCE_UNINIT: usize = 0;
+const ONCE_DONE: usize = 1;
+
+/// Process-global non-reentrant once cell: `value` is written once inside
+/// `init_slow`, before `state` transitions to `ONCE_DONE`, and is read-only
+/// thereafter. Same-thread reentrancy violates `Pal` obligation 6 and aborts
+/// rather than silently returning an uninitialized default.
 struct OnceCell<T> {
-    once: ReentrantOnce,
+    state: AtomicUsize,
+    lock: AllocLock,
     value: SyncCell<T>,
 }
 
 impl<T> OnceCell<T> {
     const fn new(default: T) -> Self {
         Self {
-            once: ReentrantOnce::new(),
+            state: AtomicUsize::new(ONCE_UNINIT),
+            lock: AllocLock::new(),
             value: SyncCell::new(default),
         }
     }
 
     #[inline]
     fn get<P: Pal>(&self, init: impl FnOnce() -> T) -> &T {
-        if !self.once.is_done() {
+        if self.state.load(Ordering::Acquire) != ONCE_DONE {
             self.init_slow::<P>(init);
         }
-        // SAFETY: `init_slow` published the initialized value before returning
-        // (and same-thread reentrant calls observe the static default before
-        // `init()` writes and do not retain the reference across `init()`).
+        // SAFETY: `init_slow` published `ONCE_DONE` with Release after writing
+        // `self.value`, and never mutates it again.
         unsafe { &*self.value.as_ptr() }
     }
 
     /// The value, if it has been written.
     #[inline]
     fn peek(&self) -> Option<&T> {
-        // SAFETY: once `is_done` the value is never written again.
-        self.once
-            .is_done()
-            .then(|| unsafe { &*self.value.as_ptr() })
+        // SAFETY: once `ONCE_DONE` is observed with Acquire, `value` is immutable.
+        (self.state.load(Ordering::Acquire) == ONCE_DONE).then(|| unsafe { &*self.value.as_ptr() })
     }
 
     #[cold]
     #[inline(never)]
     fn init_slow<P: Pal>(&self, init: impl FnOnce() -> T) {
-        self.once.call_once::<P>(|| {
-            let value = init();
-            // SAFETY: initializing a stack-local copy avoids any aliasing
-            // hazard if initialization ever re-enters; the single write below
-            // happens before `ReentrantOnce` publishes completion.
-            unsafe {
-                *self.value.as_ptr() = value;
+        let current_tid = P::Tls::thread_id().get();
+        let state = self.state.load(Ordering::Acquire);
+        if state == ONCE_DONE {
+            return;
+        }
+        if state == current_tid {
+            P::Services::abort();
+        }
+        let guard = self.lock.lock::<P>();
+        if self.state.load(Ordering::Acquire) == ONCE_DONE {
+            return;
+        }
+        self.state.store(current_tid, Ordering::Release);
+
+        struct FinishOnDrop<'a, P: Pal> {
+            state: &'a AtomicUsize,
+            completed: bool,
+            _guard: AllocLockGuard<'a, P>,
+        }
+        impl<P: Pal> Drop for FinishOnDrop<'_, P> {
+            fn drop(&mut self) {
+                self.state.store(
+                    if self.completed {
+                        ONCE_DONE
+                    } else {
+                        ONCE_UNINIT
+                    },
+                    Ordering::Release,
+                );
             }
-        });
+        }
+
+        let mut finish = FinishOnDrop {
+            state: &self.state,
+            completed: false,
+            _guard: guard,
+        };
+        let value = init();
+        // SAFETY: `_guard` serializes initialization and readers wait for `ONCE_DONE`.
+        unsafe {
+            *self.value.as_ptr() = value;
+        }
+        finish.completed = true;
     }
 }
 
@@ -259,7 +296,14 @@ fn mem_config() -> &'static MemConfig {
 /// zero page size is a division by zero or worse), so an invalid one stops here.
 fn valid_mem_config<P: Pal>() -> MemConfig {
     let cfg = P::Memory::mem_config();
-    if let Err(rule) = cfg.validate() {
+    let rule = match cfg.validate() {
+        Ok(()) if !P::Memory::ADDRESS_BASE && cfg.address_base() != 0 => {
+            Some("address_base must be zero when Memory::ADDRESS_BASE is false")
+        }
+        Ok(()) => None,
+        Err(rule) => Some(rule),
+    };
+    if let Some(rule) = rule {
         P::Services::write_stderr(b"rimalloc: invalid Memory::mem_config: ");
         P::Services::write_stderr(rule.as_bytes());
         P::Services::write_stderr(b"\n");
@@ -316,7 +360,11 @@ pub(crate) fn arena_min_size() -> usize {
 #[inline]
 pub(crate) fn address_range<P: Pal>() -> (usize, usize) {
     let config = load_mem_config::<P>();
-    (config.address_base(), config.address_span())
+    if P::Memory::ADDRESS_BASE {
+        (config.address_base(), config.address_span())
+    } else {
+        (0, config.address_span())
+    }
 }
 
 #[inline]

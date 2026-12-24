@@ -20,11 +20,9 @@ use std::vec::Vec;
 
 use crate::pal::contract::{
     CommitOutcome, DecommitOutcome, HugePageOps, MemConfig, Memory, MemorySource, OptionDefaults,
-    OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, Services,
+    OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, Services, Threads,
 };
-use crate::pal::parts::{
-    ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource, ThreadYield,
-};
+use crate::pal::parts::{ContextTls, SpinLock, ThreadContext, ThreadContextSource};
 
 const PAGE_SIZE: usize = 4096;
 
@@ -70,9 +68,11 @@ unsafe impl ThreadContextSource for TestCtx {
     }
 }
 
-pub(crate) struct StdYield;
+pub(crate) struct TestThreads;
 
-impl ThreadYield for StdYield {
+// SAFETY: default exit hooks are no-ops (`ThreadCtxGuard::drop` runs
+// `thread_done`), and `std::thread::yield_now` neither allocates nor unwinds.
+unsafe impl Threads for TestThreads {
     #[inline]
     fn yield_now() {
         std::thread::yield_now();
@@ -198,10 +198,10 @@ unsafe impl Services for StdServices {
         std::process::abort()
     }
 
-    fn clock_now_ms() -> Option<i64> {
+    fn clock_now_ms() -> Option<u64> {
         static START: OnceLock<Instant> = OnceLock::new();
         let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
-        Some(elapsed.min(i64::MAX as u128) as i64)
+        Some(elapsed.min(u128::from(u64::MAX)) as u64)
     }
 
     fn random_buf(buf: &mut [u8]) -> bool {
@@ -235,8 +235,6 @@ unsafe impl Services for StdServices {
         Ok(Some(bytes.len()))
     }
 }
-
-pub(crate) type TestThreads = ManualExit<StdYield>;
 
 /// The test platform with another memory part or zero-fill kernel, for the
 /// tests of what depends on them. Each choice is a `Pal` type of its own.

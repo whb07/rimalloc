@@ -255,7 +255,8 @@ pub(crate) unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsErro
 }
 
 #[inline]
-pub(crate) fn clock_now_ms(clock: sys::clockid_t) -> Option<i64> {
+pub(crate) fn clock_now_ms(clock: sys::clockid_t) -> Option<u64> {
+    let _preserve = PreserveErrno::enter();
     let mut t = MaybeUninit::<sys::timespec>::uninit();
     // SAFETY: `t` is writable storage for one `timespec`.
     if unsafe { sys::clock_gettime(clock, t.as_mut_ptr()) } != 0 {
@@ -263,7 +264,9 @@ pub(crate) fn clock_now_ms(clock: sys::clockid_t) -> Option<i64> {
     }
     // SAFETY: a successful `clock_gettime` initialized `t`.
     let t = unsafe { t.assume_init() };
-    Some((t.tv_sec * 1000) + (t.tv_nsec / 1_000_000))
+    let secs = u64::try_from(t.tv_sec).ok()?;
+    let nsec_ms = (t.tv_nsec.max(0) as u64) / 1_000_000;
+    Some(secs.saturating_mul(1000).saturating_add(nsec_ms))
 }
 
 #[cfg(not(miri))]
@@ -529,7 +532,12 @@ unsafe impl rimalloc_core::Threads for super::Os {
     #[inline]
     unsafe fn exit_hook_install(on_exit: unsafe extern "C" fn(*mut c_void)) {
         debug_assert!(THREAD_EXIT_KEY.load().is_none());
-        let _ = THREAD_EXIT_KEY.create_with(Some(on_exit));
+        if THREAD_EXIT_KEY.create_with(Some(on_exit)).is_none() {
+            write_stderr(b"rimalloc: fatal: unable to allocate pthread thread-exit key\n");
+            // SAFETY: `abort` has no preconditions; Obligation 3 cannot be
+            // upheld without the thread-exit destructor key.
+            unsafe { sys::abort() };
+        }
     }
 
     #[inline]

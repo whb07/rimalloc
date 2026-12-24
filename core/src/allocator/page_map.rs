@@ -710,9 +710,8 @@ unsafe fn ensure_submap_at<P: Pal>(idx: PageMapIndex) -> Option<PublishedSubmap>
 
 impl PageMapSliceSpan {
     /// Calls `visit` with each top-level index of the span and the run of
-    /// submap slots it covers there, stopping early when `visit` breaks.
-    /// Breaks itself when the span runs past the page map, which registration
-    /// rules out (debug builds assert).
+    /// submap slots it covers there, stopping early when `visit` breaks or when
+    /// the span runs past the active page map.
     fn for_each_segment(
         self,
         mut visit: impl FnMut(PageMapIndex, core::ops::Range<usize>) -> ControlFlow<()>,
@@ -720,9 +719,9 @@ impl PageMapSliceSpan {
         let mut idx = self.index;
         let mut start = self.sub_index.get();
         let mut slice_count = self.slices.get() as usize;
+        let count = PAGE_MAP_COUNT.load(Ordering::Acquire);
         while slice_count > 0 {
-            if idx.get() >= PAGE_MAP_COUNT.load(Ordering::Acquire) {
-                alloc_debug_assert!(false);
+            if idx.get() >= count {
                 return ControlFlow::Break(());
             }
             let len = slice_count.min(PAGE_MAP_SUB_COUNT - start);
@@ -730,7 +729,6 @@ impl PageMapSliceSpan {
             slice_count -= len;
             if slice_count > 0 {
                 let Some(next_idx) = PageMapIndex::new(idx.get() + 1) else {
-                    alloc_debug_assert!(false);
                     return ControlFlow::Break(());
                 };
                 idx = next_idx;
@@ -794,8 +792,15 @@ impl PageRef<'_> {
             return false;
         }
         alloc_debug_assert!(PAGE_MAP.load(Ordering::Acquire) != empty_top());
-        let Some(span) = slice_range::<P>(self) else {
-            alloc_debug_assert!(false);
+        let Some(span) = slice_range::<P>(self).filter(|span| {
+            let last_slice = span.sub_index.get() + (span.slices.get() as usize - 1);
+            let last_idx = span.index.get() + (last_slice / PAGE_MAP_SUB_COUNT);
+            last_idx < PAGE_MAP_COUNT.load(Ordering::Acquire)
+        }) else {
+            warning_message::<P>(format_args!(
+                "OS returned mapping ({:p}) outside configured page-map virtual address range\n",
+                self.slice_start(),
+            ));
             return false;
         };
         if !unsafe { publish_range::<P>(self.ptr(), span) } {

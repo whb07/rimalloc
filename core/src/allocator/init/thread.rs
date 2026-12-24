@@ -17,8 +17,7 @@ use crate::pal::{Pal, Threads as _, Tls as _};
 
 use super::{
     MAIN_THREAD_ID, THEAP_MAIN, TLD_MAIN, default_theap, empty_theap, heap_main, heap_main_stats,
-    init_main_heap, is_main_thread_fast, main_theap_tls_peek, main_theap_tls_set, theap_cached_set,
-    thread_is_initialized,
+    init_main_heap, is_main_thread_fast, theap_cached_set, thread_is_initialized,
 };
 
 /// # Safety
@@ -29,16 +28,14 @@ use super::{
 /// the current thread's published default heap. No incompatible concurrent
 /// attach, relink, teardown, or non-refcounted metadata access is permitted.
 pub unsafe fn done<P: Pal>(theap: *mut ThreadHeap) {
-    let default_theap = ThreadHeapPtr::new(theap)
-        .or_else(main_theap_tls_peek::<P>)
-        .unwrap_or_else(|| {
-            let theap = unsafe { default_theap::<P>() };
-            // A thread that is already released has the empty sentinel here.
-            alloc_debug_assert!(
-                !unsafe { theap.as_ref().is_initialized() } || unsafe { theap.is_main() }
-            );
-            theap
-        });
+    let default_theap = ThreadHeapPtr::new(theap).unwrap_or_else(|| {
+        let theap = unsafe { default_theap::<P>() };
+        // A thread that is already released has the empty sentinel here.
+        alloc_debug_assert!(
+            !unsafe { theap.as_ref().is_initialized() } || unsafe { theap.is_main() }
+        );
+        theap
+    });
     unsafe { done_typed::<P>(default_theap) };
 }
 
@@ -235,7 +232,6 @@ impl TldPtr {
             P::Threads::exit_hook_arm(None);
             empty.set_as_default::<P>();
             theap_cached_set::<P>(None);
-            main_theap_tls_set::<P>(None);
         }
 
         // SAFETY: the caller keeps the initialized TLD, its subprocess association,
@@ -280,30 +276,6 @@ pub fn default_safe<P: Pal>() -> ThreadHeapPtr {
     theap
 }
 
-/// Return the current thread's theap associated with the main heap, initializing
-/// and caching its TLS association when necessary. On initialization failure,
-/// the static empty sentinel is returned.
-#[inline(never)]
-pub fn main_safe<P: Pal>() -> ThreadHeapPtr {
-    if let Some(theap) = main_theap_tls_peek::<P>() {
-        alloc_debug_assert!(unsafe { theap.is_main() });
-        return theap;
-    }
-    // Initialize this thread before reading and caching its main-heap TLS
-    // association.
-    super::thread_init::<P>();
-    // SAFETY: initialization published a static sentinel or live current-
-    // thread default heap through the allocator-owned TLS slot.
-    let theap = unsafe { default_theap::<P>() };
-    // SAFETY: the allocator-owned TLS value remains live while its
-    // initialized heap pointer and process-main identity are inspected.
-    if unsafe { theap.is_main() } {
-        main_theap_tls_set::<P>(Some(theap));
-    }
-    alloc_debug_assert!(unsafe { theap.is_main() } || theap == super::empty_theap());
-    theap
-}
-
 #[inline(always)]
 pub(super) fn init_default<P: Pal>() -> Option<ThreadHeapPtr> {
     // SAFETY: `process_init_inner` reaches this point after establishing the
@@ -331,10 +303,10 @@ pub(super) fn init_default<P: Pal>() -> Option<ThreadHeapPtr> {
     };
     // SAFETY: `None`, or the static, which is always readable and whose heap
     // pointer is only ever cleared, atomically.
-    let theap = if let Some(static_theap) = static_theap
+    let (theap, allocated_tld) = if let Some(static_theap) = static_theap
         && unsafe { static_theap.as_ref().is_initialized() }
     {
-        static_theap
+        (static_theap, None)
     } else {
         let tld = tld_alloc_non_main::<P>()?;
         // SAFETY: `tld_alloc_non_main` returned a fresh current-thread TLD
@@ -352,12 +324,28 @@ pub(super) fn init_default<P: Pal>() -> Option<ThreadHeapPtr> {
             tld.free::<P>();
             return None;
         };
-        new_theap
+        (new_theap, Some(tld))
     };
     // SAFETY: `theap` is the live static main thread heap or the newly
     // created heap for this current thread. This lifecycle epoch exclusively
     // owns publication to the current thread's default TLS slot.
     unsafe { theap.set_as_default::<P>() };
+    // Verify the TLS backend actually retained the default heap (dynamic OS
+    // TLS backends such as Android pthread keys or Windows expansion slots may
+    // silently drop writes under slot exhaustion). On failure, roll back any
+    // freshly allocated metadata so subsequent calls do not leak per-call TLDs.
+    if unsafe { default_theap::<P>() } != theap {
+        // SAFETY: disarming the exit hook and tearing down the freshly created
+        // non-static TLD/theap exclusively owned by this thread.
+        unsafe {
+            P::Threads::exit_hook_arm(None);
+            if let Some(tld) = allocated_tld {
+                tld.abandon_and_drain_theaps::<P>();
+                tld.free::<P>();
+            }
+        }
+        return None;
+    }
     Some(theap)
 }
 

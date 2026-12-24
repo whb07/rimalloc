@@ -295,8 +295,8 @@ fn try_free_atomic_frees_non_empty_local_and_fails_closed_on_last_block_or_aband
     unsafe { alloc.deallocate(abandoned_ptr, layout) };
 
     // Foreign owned page (live worker thread holds the page): succeeds via
-    // single-shot CAS in release without padding/tracking/guarded, or fails
-    // closed in debug/padded/tracked modes so deferred free cleans up safely.
+    // single-shot CAS in release, debug, and secure builds (read-only padding
+    // verification runs before the CAS), and fails closed under tracking shims.
     let (tx, rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
@@ -306,21 +306,16 @@ fn try_free_atomic_frees_non_empty_local_and_fails_closed_on_last_block_or_aband
     });
     let foreign_ptr = core::ptr::NonNull::new(rx.recv().unwrap() as *mut u8).unwrap();
     let foreign_ok = unsafe { alloc.try_free_atomic(foreign_ptr) };
-    if cfg!(any(
-        debug_assertions,
-        feature = "secure",
-        feature = "track-valgrind",
-        feature = "track-asan",
-    )) {
+    if cfg!(any(feature = "track-valgrind", feature = "track-asan")) {
         assert!(
             !foreign_ok,
-            "foreign atomic free must fail closed in debug/padded/tracked modes"
+            "foreign atomic free must fail closed in tracked modes"
         );
         unsafe { alloc.deallocate(foreign_ptr, layout) };
     } else if cfg!(not(feature = "guarded")) {
         assert!(
             foreign_ok,
-            "owned foreign page should free via single-shot CAS in release"
+            "owned foreign page should free via single-shot CAS"
         );
     } else if !foreign_ok {
         unsafe { alloc.deallocate(foreign_ptr, layout) };

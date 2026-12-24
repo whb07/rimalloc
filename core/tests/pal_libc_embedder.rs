@@ -198,7 +198,26 @@ fn c_shaped_api_alignment_zero_size_shrink_realloc_and_errors() {
     );
     SECURE_EXEC.store(false, Ordering::Release);
 
-    // 6. Allocations above the largest arena object size (4 MiB)
+    // 6. good_size and C23 free_sized_raw / free_aligned_sized_raw.
+    let rounded = ALLOC.good_size(100);
+    assert!(rounded >= 100);
+    let sized = ALLOC.alloc_raw(100).expect("alloc_raw(100)");
+    let usable = unsafe { ALLOC.usable_size_raw(Some(sized)) };
+    assert!(usable >= 100 && usable <= rounded);
+    unsafe {
+        ALLOC.free_sized_raw(None, 100);
+        ALLOC.free_sized_raw(Some(sized), 100);
+    }
+    let aligned_sized = ALLOC
+        .alloc_aligned_raw(200, 128)
+        .expect("alloc_aligned_raw(200, 128)");
+    assert_eq!(aligned_sized.addr().get() % 128, 0);
+    unsafe {
+        ALLOC.free_aligned_sized_raw(None, 200, 128);
+        ALLOC.free_aligned_sized_raw(Some(aligned_sized), 200, 128);
+    }
+
+    // 7. Allocations above the largest arena object size (4 MiB)
     // bypass arenas and call `Memory::free` immediately on free.
     assert_eq!(Config::<LibcPal>::arena_max_object_size(), 4 * 1024 * 1024);
     let big_size = 8 * 1024 * 1024;
@@ -215,6 +234,28 @@ fn c_shaped_api_alignment_zero_size_shrink_realloc_and_errors() {
         OS_FREE_BYTES.load(Ordering::Relaxed) - bytes_before >= big_size,
         "immediate OS free must cover the 8 MiB allocation"
     );
+
+    // 8. Public `print_stats` and `process_exit` (verified in a forked child).
+    ALLOC.print_stats();
+    unsafe {
+        ALLOC.fork_prepare();
+        let pid = libc::fork();
+        assert!(pid >= 0, "fork for process_exit failed");
+        if pid == 0 {
+            ALLOC.fork_child();
+            Config::<LibcPal>::set_show_stats_on_exit(true);
+            ALLOC.process_exit();
+            libc::_exit(0);
+        } else {
+            ALLOC.fork_parent();
+            let mut status: libc::c_int = 0;
+            assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "process_exit child failed with status {status}"
+            );
+        }
+    }
 }
 
 #[test]

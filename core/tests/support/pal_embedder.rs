@@ -11,12 +11,10 @@ use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
-use rimalloc_core::parts::{
-    ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource, ThreadYield,
-};
+use rimalloc_core::parts::{ContextTls, SpinLock, ThreadContext, ThreadContextSource};
 use rimalloc_core::{
     Allocator, CommitOutcome, DecommitOutcome, MemConfig, Memory, MemorySource, OptionDefaults,
-    OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, Services,
+    OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, Services, Threads,
 };
 
 static ON_EXIT: OnceLock<unsafe fn()> = OnceLock::new();
@@ -182,10 +180,12 @@ pub fn abort() -> ! {
     unsafe { libc::abort() }
 }
 
-/// Yield strategy forwarding to `std::thread::yield_now`.
-pub struct StdYield;
+/// Manual-exit [`Threads`] implementation yielding via `std::thread::yield_now`.
+pub struct StdThreads;
 
-impl ThreadYield for StdYield {
+// SAFETY: default exit hooks are no-ops (contexts run `thread_exit` from
+// `context_destructor`), and `std::thread::yield_now` neither allocates nor unwinds.
+unsafe impl Threads for StdThreads {
     fn yield_now() {
         std::thread::yield_now();
     }
@@ -333,30 +333,30 @@ unsafe impl Services for QuietServices {
     }
 }
 
-/// Generic POSIX test [`Pal`] composing `ContextTls`, `ManualExit<Y>`,
-/// `SpinLock<ManualExit<Y>>`, `M`, and `S` with pthread-destructor teardown.
-pub struct PosixPal<M = PosixMemory, S = PosixServices, Y = StdYield>(PhantomData<(M, S, Y)>);
+/// Generic POSIX test [`Pal`] composing `ContextTls`, `T: Threads`,
+/// `SpinLock<T>`, `M`, and `S` with pthread-destructor teardown.
+pub struct PosixPal<M = PosixMemory, S = PosixServices, T = StdThreads>(PhantomData<(M, S, T)>);
 
-pub struct PthreadCtx<M, S, Y>(PhantomData<(M, S, Y)>);
+pub struct PthreadCtx<M, S, T>(PhantomData<(M, S, T)>);
 
 // SAFETY: each thread gets its own zeroed `ThreadContext` and runs
-// `Allocator::<PosixPal<M, S, Y>>::thread_exit()` from its pthread destructor.
-unsafe impl<M: Memory + 'static, S: Services + 'static, Y: ThreadYield + 'static>
-    ThreadContextSource for PthreadCtx<M, S, Y>
+// `Allocator::<PosixPal<M, S, T>>::thread_exit()` from its pthread destructor.
+unsafe impl<M: Memory + 'static, S: Services + 'static, T: Threads + 'static> ThreadContextSource
+    for PthreadCtx<M, S, T>
 {
     fn current() -> NonNull<ThreadContext> {
-        thread_context(|| unsafe { Allocator::<PosixPal<M, S, Y>>::new().thread_exit() })
+        thread_context(|| unsafe { Allocator::<PosixPal<M, S, T>>::new().thread_exit() })
     }
 }
 
-// SAFETY: composes shipped parts with `M`, `S`, and `Y` over POSIX thread
+// SAFETY: composes shipped parts with `M`, `S`, and `T` over POSIX thread
 // contexts upholding all `Pal` obligations.
-unsafe impl<M: Memory + 'static, S: Services + 'static, Y: ThreadYield + 'static> Pal
-    for PosixPal<M, S, Y>
+unsafe impl<M: Memory + 'static, S: Services + 'static, T: Threads + 'static> Pal
+    for PosixPal<M, S, T>
 {
-    type Tls = ContextTls<PthreadCtx<M, S, Y>>;
+    type Tls = ContextTls<PthreadCtx<M, S, T>>;
     type Memory = M;
-    type Lock = SpinLock<ManualExit<Y>>;
-    type Threads = ManualExit<Y>;
+    type Lock = SpinLock<T>;
+    type Threads = T;
     type Services = S;
 }

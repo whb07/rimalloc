@@ -1,7 +1,7 @@
 //! Windows thread-local slots, read straight from the thread environment
 //! block.
 //!
-//! Each of the five words is a `TlsAlloc` index, allocated up front for the
+//! Each of the four words is a `TlsAlloc` index, allocated up front for the
 //! hot slots and on first non-null write for the cold slots. Reads and writes
 //! access the TEB's `TlsSlots` array (or an already-allocated expansion array)
 //! directly without calling into the system, falling back to `TlsSetValue`
@@ -26,6 +26,7 @@ static INDEX: [AtomicU32; ThreadSlot::COUNT] =
 #[cold]
 #[inline(never)]
 fn allocate_index(slot: usize) -> u32 {
+    let _preserve = super::PreserveLastError::enter();
     // SAFETY: `TlsAlloc` and `TlsFree` have no preconditions.
     unsafe {
         let index = sys::TlsAlloc();
@@ -87,7 +88,7 @@ unsafe fn teb_slot_ptr(index: u32) -> *mut *mut u8 {
 pub(crate) struct Tls;
 
 pub(crate) const HOOKS: HostHooks = HostHooks {
-    lazy_main_slot_exists: Some(|| slot_exists(ThreadSlot::THEAP_MAIN)),
+    lazy_cold_slots: true,
     release_thread_slots: free_indices,
     ..HostHooks::NONE
 };
@@ -165,6 +166,9 @@ unsafe impl rimalloc_core::Tls for Tls {
             }
             // Only reached on a thread's first non-null write to an expansion
             // slot (`index >= 64`) when `TlsExpansionSlots` is not yet allocated.
+            // Win32 `TlsSetValue` resets `LastError` to `0` on success, so save
+            // and restore it to uphold `Pal` obligation 5 on `free` paths.
+            let _preserve = super::PreserveLastError::enter();
             let _ = sys::TlsSetValue(index, value.cast::<c_void>());
         }
     }

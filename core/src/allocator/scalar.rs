@@ -530,11 +530,22 @@ impl PurgeExpire {
         }
     }
 
+    /// Clamps an unsigned monotonic millisecond reading to the non-negative
+    /// `i64` domain (`0..=i64::MAX`) used by purge deadlines.
     #[inline(always)]
-    pub(crate) const fn schedule(now: Option<i64>, delay_ms: i64) -> Self {
+    pub(crate) const fn clamp_clock_ms(ms: u64) -> i64 {
+        if ms > i64::MAX as u64 {
+            i64::MAX
+        } else {
+            ms as i64
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn schedule(now: Option<u64>, delay_ms: i64) -> Self {
         match now {
             Some(now) => {
-                let raw = now.saturating_add(delay_ms);
+                let raw = Self::clamp_clock_ms(now).saturating_add(delay_ms);
                 // Keep finite scheduled deadlines distinct from `0` (`Unscheduled`);
                 // saturation at `i64::MAX` maps to `Deferred`.
                 Self::from_raw(if raw <= 0 { 1 } else { raw })

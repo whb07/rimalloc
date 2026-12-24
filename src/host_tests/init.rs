@@ -36,31 +36,39 @@ fn interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_theap_main_tls_is_thread_local() {
-    use rimalloc_core::__raw::testing::{empty_theap, main_theap_tls_peek, main_theap_tls_set};
-    use rimalloc_core::__raw::thread_heap::{ThreadHeap, ThreadHeapPtr};
+fn linux_theap_default_tls_is_thread_local() {
+    use rimalloc_core::{Pal, ThreadSlot, Tls as _};
 
-    let previous = main_theap_tls_peek::<P>();
-    let marker = empty_theap();
-    let marker_addr = marker.as_ptr() as usize;
+    let previous = <P as Pal>::Tls::get::<{ ThreadSlot::THEAP_DEFAULT }>();
+    let mut parent_dummy = 0u8;
+    let marker = core::ptr::from_mut(&mut parent_dummy);
+    let marker_addr = marker as usize;
 
-    main_theap_tls_set::<P>(Some(marker));
-    assert_eq!(main_theap_tls_peek::<P>(), Some(marker));
+    <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_DEFAULT }>(marker);
+    assert_eq!(
+        <P as Pal>::Tls::get::<{ ThreadSlot::THEAP_DEFAULT }>() as usize,
+        marker_addr
+    );
 
-    let child = std::thread::spawn(move || {
-        let marker = ThreadHeapPtr::new(marker_addr as *mut ThreadHeap);
-        let before = main_theap_tls_peek::<P>().map_or(0, |theap| theap.as_ptr() as usize);
-        main_theap_tls_set::<P>(marker);
-        let after = main_theap_tls_peek::<P>().map_or(0, |theap| theap.as_ptr() as usize);
-        main_theap_tls_set::<P>(None);
-        (before, after)
+    let (child_before, child_after, child_marker_addr) = std::thread::spawn(move || {
+        let mut child_dummy = 0u8;
+        let child_marker = core::ptr::from_mut(&mut child_dummy);
+        let child_marker_addr = child_marker as usize;
+        let before = <P as Pal>::Tls::get::<{ ThreadSlot::THEAP_DEFAULT }>();
+        <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_DEFAULT }>(child_marker);
+        let after = <P as Pal>::Tls::get::<{ ThreadSlot::THEAP_DEFAULT }>() as usize;
+        <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_DEFAULT }>(before);
+        (before as usize, after, child_marker_addr)
     })
     .join()
-    .unwrap_or((usize::MAX, usize::MAX));
+    .expect("worker thread");
 
-    assert_ne!(child.0, marker_addr);
-    assert_eq!(child.1, marker_addr);
-    assert_eq!(main_theap_tls_peek::<P>(), Some(marker));
+    assert_ne!(child_before, marker_addr);
+    assert_eq!(child_after, child_marker_addr);
+    assert_eq!(
+        <P as Pal>::Tls::get::<{ ThreadSlot::THEAP_DEFAULT }>() as usize,
+        marker_addr
+    );
 
-    main_theap_tls_set::<P>(previous);
+    <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_DEFAULT }>(previous);
 }

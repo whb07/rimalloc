@@ -127,6 +127,7 @@ fn dangling_for(layout: Layout) -> NonNull<u8> {
 
 #[inline]
 unsafe fn dealloc_raw<P: Pal>(ptr: *mut u8, layout: Layout) {
+    init::debug_assert_bound_pal::<P>();
     // SAFETY: caller proves `ptr` is a live allocation from this allocator
     // matching `layout`; `free_size_aligned` validates size and alignment
     // only when `DEBUG_MODE` is true and inlines straight to `free` in release.
@@ -170,6 +171,7 @@ fn allocate_in<P: Pal>(
     layout: Layout,
     zero: bool,
 ) -> Result<NonNull<[u8]>, AllocError> {
+    init::debug_assert_bound_pal::<P>();
     if layout.size() == 0 {
         return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
     }
@@ -348,6 +350,11 @@ unsafe fn grow_zeroed_in<P: Pal>(
 }
 
 /// Process-wide allocator handle bound statically to platform `P`.
+///
+/// Only one `Pal` type may be used in a process (`Pal` obligation 11). Control
+/// and slow paths enforce this at runtime; initialized-thread allocation and
+/// free fast paths rely on the embedder upholding obligation 11 (checked in
+/// debug builds).
 pub struct Allocator<P: Pal>(PhantomData<fn() -> P>);
 
 impl<P: Pal> Clone for Allocator<P> {
@@ -385,6 +392,29 @@ impl<P: Pal> Allocator<P> {
     pub fn init(&self) {
         // SAFETY: process initialization is idempotent and thread-safe.
         unsafe { init::process_init::<P>() };
+    }
+
+    /// Runs process-wide teardown once: folds main-heap statistics into the
+    /// subprocess, prints statistics if [`Config::show_stats_on_exit`] (or
+    /// verbose mode) is enabled, and releases process-global resources if
+    /// destructive teardown is configured.
+    ///
+    /// # Safety
+    /// Must be called at most once during process shutdown after no other
+    /// threads are performing destructive lifecycle operations.
+    #[inline]
+    pub unsafe fn process_exit(&self) {
+        init::check_bound_pal::<P>();
+        // SAFETY: forwarded from caller contract.
+        unsafe { init::process_done::<P>() };
+    }
+
+    /// Prints current process-wide allocator statistics to the platform
+    /// diagnostic sink ([`Services::write_stderr`](crate::Services::write_stderr)).
+    #[inline]
+    pub fn print_stats(&self) {
+        init::prepare::<P>();
+        stats::print_subproc::<P>();
     }
 
     /// Tears down the calling thread's allocator state before its TLS or
@@ -437,6 +467,7 @@ impl<P: Pal> Allocator<P> {
     /// calling thread.
     #[inline]
     pub unsafe fn fork_parent(&self) {
+        init::check_bound_pal::<P>();
         init::fork_reopen();
     }
 
@@ -445,9 +476,14 @@ impl<P: Pal> Allocator<P> {
     ///
     /// # Safety
     /// Must run once in the child process after a preceding
-    /// [`fork_prepare`](Self::fork_prepare) in the parent.
+    /// [`fork_prepare`](Self::fork_prepare) in the parent. If the parent had
+    /// other threads allocating or freeing concurrently across `fork(2)` and
+    /// the child spawns new threads without calling `exec`, new child threads
+    /// must not reuse a vanished parent thread's [`Tls::thread_id`](crate::Tls::thread_id)
+    /// while freeing blocks owned by that vanished thread.
     #[inline]
     pub unsafe fn fork_child(&self) {
+        init::check_bound_pal::<P>();
         init::fork_reopen();
     }
 
@@ -528,6 +564,53 @@ impl<P: Pal> Allocator<P> {
             // SAFETY: caller proves `p` is a live allocation from this allocator.
             unsafe { free::free::<P>(p.as_ptr().cast()) };
         }
+    }
+
+    /// C23-shaped `free_sized`: releases `ptr` (no-op when `None`), validating
+    /// `size` against the block's usable size in debug builds. Never writes
+    /// `errno`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this allocator or a live [`Heap<P>`] with requested size `size` that has
+    /// not already been freed.
+    #[inline]
+    pub unsafe fn free_sized_raw(&self, ptr: Option<NonNull<u8>>, size: usize) {
+        if let Some(p) = ptr {
+            // SAFETY: caller proves `p` is live and matches `size`.
+            unsafe { free::free_size::<P>(p.as_ptr().cast(), size) };
+        }
+    }
+
+    /// C23-shaped `free_aligned_sized`: releases `ptr` (no-op when `None`),
+    /// validating `size` and power-of-two `align` in debug builds. Never writes
+    /// `errno`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this allocator or a live [`Heap<P>`] with requested size `size` and
+    /// power-of-two alignment `align` that has not already been freed.
+    #[inline]
+    pub unsafe fn free_aligned_sized_raw(
+        &self,
+        ptr: Option<NonNull<u8>>,
+        size: usize,
+        align: usize,
+    ) {
+        if let Some(p) = ptr {
+            // SAFETY: caller proves `p` is live and matches `size` and `align`.
+            unsafe { free::free_size_aligned::<P>(p.as_ptr().cast(), size, align) };
+        }
+    }
+
+    /// C-shaped `malloc_good_size` / `nallocx`: returns the rounded allocation
+    /// size that the allocator would actually reserve for a request of `size`
+    /// bytes.
+    #[inline]
+    #[must_use]
+    pub fn good_size(&self, size: usize) -> usize {
+        init::prepare::<P>();
+        alloc::rounded_alloc_size::<P>(size)
     }
 
     /// C-shaped `malloc_usable_size`: returns the usable byte capacity of
@@ -639,6 +722,13 @@ impl<P: Pal> Allocator<P> {
     /// Lock-free, non-allocating fast-path allocation from the current thread's
     /// already-populated small-page free list.
     ///
+    /// Never initializes a thread heap or refills an empty direct-cache bin.
+    /// Embedders using a dedicated interrupt [`ThreadContext`](crate::parts::ThreadContext)
+    /// (per `Pal` obligation 9) must pre-warm the required size classes on that
+    /// context from non-interrupt code (for example, by allocating and freeing
+    /// blocks of those sizes while interrupts are masked) before atomic
+    /// allocations can hit.
+    ///
     /// # Safety
     /// The caller must hold exclusive access to the calling thread/CPU's
     /// allocator context — this call must not interrupt any in-progress
@@ -647,6 +737,7 @@ impl<P: Pal> Allocator<P> {
     #[inline]
     #[must_use]
     pub unsafe fn try_alloc_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
+        init::debug_assert_bound_pal::<P>();
         // SAFETY: caller upholds exclusive access to the current thread context.
         unsafe { alloc::try_alloc_local_fast::<P>(layout, false) }
     }
@@ -658,6 +749,7 @@ impl<P: Pal> Allocator<P> {
     #[inline]
     #[must_use]
     pub unsafe fn try_alloc_zeroed_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
+        init::debug_assert_bound_pal::<P>();
         // SAFETY: caller upholds exclusive access to the current thread context.
         unsafe { alloc::try_alloc_local_fast::<P>(layout, true) }
     }
@@ -678,6 +770,7 @@ impl<P: Pal> Allocator<P> {
     #[inline]
     #[must_use]
     pub unsafe fn try_free_atomic(&self, ptr: NonNull<u8>) -> bool {
+        init::debug_assert_bound_pal::<P>();
         // SAFETY: caller upholds liveness of `ptr` and current-context exclusivity.
         unsafe { free::try_free_atomic::<P>(ptr) }
     }
@@ -699,6 +792,7 @@ impl<P: Pal> Allocator<P> {
     #[inline]
     #[must_use]
     pub fn owns(&self, ptr: *const u8) -> bool {
+        init::check_bound_pal::<P>();
         // SAFETY: `check_owned` reads only the immortal atomic page map.
         unsafe { heap::check_owned::<P>(ptr.cast()) }
     }
@@ -1118,7 +1212,8 @@ impl<P: Pal> Config<P> {
         options::OptionId::ShowErrors.set_enabled::<P>(enable);
     }
 
-    /// Whether allocator statistics are printed on process exit.
+    /// Whether allocator statistics are printed during
+    /// [`Allocator::process_exit`].
     #[inline]
     #[must_use]
     pub fn show_stats_on_exit() -> bool {
@@ -1126,7 +1221,8 @@ impl<P: Pal> Config<P> {
         options::show_stats()
     }
 
-    /// Enables or disables process-exit statistics output.
+    /// Enables or disables process-exit statistics output during
+    /// [`Allocator::process_exit`].
     #[inline]
     pub fn set_show_stats_on_exit(enable: bool) {
         init::prepare::<P>();

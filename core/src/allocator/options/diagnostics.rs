@@ -133,7 +133,7 @@ impl<P: Pal> RecurseGuard<P> {
     fn try_enter() -> Option<Self> {
         // A lazy cold slot is created on first use, which is too early while
         // the process is still loading.
-        if P::HOSTED.lazy_main_slot_exists.is_some() && is_preloading() {
+        if P::HOSTED.lazy_cold_slots && is_preloading() {
             return None;
         }
         if !P::Tls::get::<{ ThreadSlot::RECURSE }>().is_null() {

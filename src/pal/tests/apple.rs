@@ -133,30 +133,3 @@ fn darwin_decommit_marks_pages_reusable_and_reuse_clears_it() {
         }
     }
 }
-
-#[test]
-fn thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key() {
-    const CHILD_ENV: &str = "RIMALLOC_APPLE_LAZY_KEY_CHILD";
-    const TEST: &str =
-        "pal::tests::apple::thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key";
-    let main_slot_exists = <P as Pal>::HOSTED
-        .lazy_main_slot_exists
-        .expect("the cold slots are lazy keys");
-    crate::host_tests::run_in_child(CHILD_ENV, TEST, || {
-        assert!(
-            !main_slot_exists(),
-            "THEAP_MAIN lazy key should start uncreated"
-        );
-        std::thread::spawn(|| unsafe {
-            let p = rimalloc_core::__raw::alloc::malloc::<P>(64);
-            assert!(!p.is_null());
-            rimalloc_core::__raw::free::free::<P>(p);
-        })
-        .join()
-        .expect("worker thread");
-        assert!(
-            !main_slot_exists(),
-            "worker thread exit must not allocate THEAP_MAIN lazy pthread key"
-        );
-    });
-}

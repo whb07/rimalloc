@@ -135,7 +135,7 @@ fn a_page_multiple_aligned_below_the_page_comes_first() {
 #[test]
 fn the_rounded_size_comes_first() {
     first_call("the_rounded_size_comes_first", &[], || {
-        let size = __raw::page::bins::rounded_alloc_size::<P>(5 * MIB + 1);
+        let size = ALLOC.good_size(5 * MIB + 1);
         assert!(size > 5 * MIB && size.is_multiple_of(PAGE), "{size:#x}");
     });
 }

@@ -19,7 +19,7 @@ static KEYS: [LazyKey; ThreadSlot::COUNT] = [const { LazyKey::new() }; ThreadSlo
 pub(crate) struct Tls;
 
 pub(crate) const HOOKS: HostHooks = HostHooks {
-    lazy_main_slot_exists: Some(|| KEYS[ThreadSlot::THEAP_MAIN].exists()),
+    lazy_cold_slots: true,
     release_thread_slots: || KEYS.iter().for_each(LazyKey::delete),
     ..HostHooks::NONE
 };

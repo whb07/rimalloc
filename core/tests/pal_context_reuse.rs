@@ -7,7 +7,7 @@ use core::alloc::Layout;
 use core::ptr::NonNull;
 use std::thread;
 
-use rimalloc_core::parts::{ContextTls, ManualExit, SpinLock, ThreadContext, ThreadContextSource};
+use rimalloc_core::parts::{ContextTls, SpinLock, ThreadContext, ThreadContextSource};
 use rimalloc_core::{Allocator, Pal};
 
 #[path = "support/pal_embedder.rs"]
@@ -31,8 +31,8 @@ struct ReusePal;
 unsafe impl Pal for ReusePal {
     type Tls = ContextTls<SharedCtx>;
     type Memory = embedder::PosixMemory;
-    type Lock = SpinLock<ManualExit<embedder::StdYield>>;
-    type Threads = ManualExit<embedder::StdYield>;
+    type Lock = SpinLock<embedder::StdThreads>;
+    type Threads = embedder::StdThreads;
     type Services = embedder::PosixServices;
 }
 

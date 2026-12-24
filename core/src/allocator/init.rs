@@ -24,14 +24,8 @@ pub(crate) use subproc::{
     current as current_subproc, heap_main, heap_main_ptr, heap_main_stats, subproc_stats,
     visit_heaps,
 };
-pub use thread::{
-    default_safe as default_theap_safe, done as thread_done, init as thread_init,
-    main_safe as main_theap_safe,
-};
-pub use tls::{
-    default_theap, empty_theap, main_theap_tls_peek, main_theap_tls_set, theap_cached_set,
-    thread_id, thread_is_initialized,
-};
+pub use thread::{default_safe as default_theap_safe, done as thread_done, init as thread_init};
+pub use tls::{default_theap, empty_theap, theap_cached_set, thread_id, thread_is_initialized};
 
 static PROCESS_INIT: ReentrantOnce = ReentrantOnce::new();
 static OPTIONS_POST_INIT: ReentrantOnce = ReentrantOnce::new();
@@ -137,6 +131,21 @@ fn bind_pal_slow<P: Pal>() {
     }
 }
 
+/// Checks `P` against `BOUND_PAL` if a PAL is already published; aborts on
+/// mismatch and returns `true` iff `PAL_BOUND` was observed (and matched).
+#[inline(always)]
+fn verify_if_bound<P: Pal>() -> bool {
+    if BOUND_PAL_STATE.load(Ordering::Acquire) != PAL_BOUND {
+        return false;
+    }
+    // SAFETY: `BOUND_PAL` is written once before `PAL_BOUND` is published
+    // with `Release`, and never mutated after.
+    if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
+        P::Services::abort();
+    }
+    true
+}
+
 /// Enforces `Pal` obligation 11: at most one `Pal` type is used in a process.
 /// Lock-free and safe to call before `PROCESS_INIT` touches any `LockWord`.
 ///
@@ -147,13 +156,20 @@ fn bind_pal_slow<P: Pal>() {
 /// there the obligation rests on the embedder alone.
 #[inline]
 pub(crate) fn check_bound_pal<P: Pal>() {
-    if BOUND_PAL_STATE.load(Ordering::Acquire) != PAL_BOUND {
+    if !verify_if_bound::<P>() {
         bind_pal_slow::<P>();
+        verify_if_bound::<P>();
     }
-    // SAFETY: `BOUND_PAL` is written once before `PAL_BOUND` is published
-    // with `Release`, and never mutated after.
-    if unsafe { *BOUND_PAL.as_ptr() } != Some(TypeId::of::<P>()) {
-        P::Services::abort();
+}
+
+/// Non-blocking, read-only debug check of `Pal` obligation 11 for hot and
+/// atomic entry points: never mutates `BOUND_PAL_STATE`, never yields, and
+/// compiles to nothing in release builds.
+#[inline(always)]
+pub(crate) fn debug_assert_bound_pal<P: Pal>() {
+    #[cfg(debug_assertions)]
+    {
+        let _ = verify_if_bound::<P>();
     }
 }
 
@@ -484,19 +500,29 @@ pub(crate) mod tests {
                 "reserve" => drop(Config::<Q>::reserve_os_memory(0, false, false)),
                 "stats" => drop(Stats::capture::<Q>()),
                 "collect" => Allocator::<Q>::new().collect(false),
+                "owns" => drop(Allocator::<Q>::new().owns(core::ptr::null())),
+                "good-size" => drop(Allocator::<Q>::new().good_size(64)),
                 // SAFETY: this thread holds no heap references.
                 "thread-exit" => unsafe { Allocator::<Q>::new().thread_exit() },
+                // SAFETY: testing bound-Pal check on fork reopen hooks.
+                "fork-parent" => unsafe { Allocator::<Q>::new().fork_parent() },
+                // SAFETY: testing bound-Pal check on fork reopen hooks.
+                "fork-child" => unsafe { Allocator::<Q>::new().fork_child() },
                 other => panic!("unknown scenario {other}"),
             }
         }
-        const SCENARIOS: [&str; 7] = [
+        const SCENARIOS: [&str; 11] = [
             "init",
             "config-set",
             "config-get",
             "reserve",
             "stats",
             "collect",
+            "owns",
+            "good-size",
             "thread-exit",
+            "fork-parent",
+            "fork-child",
         ];
 
         const CHILD_ENV: &str = "RIMALLOC_TEST_SECOND_PAL_CHILD";
@@ -532,5 +558,183 @@ pub(crate) mod tests {
                 "{name} through a second Pal type must abort, got {second}"
             );
         }
+    }
+
+    /// Regression (2.3): when a dynamic TLS backend silently drops writes to
+    /// `THEAP_DEFAULT`, `init_default` must roll back the freshly allocated
+    /// TLD + ThreadHeap instead of leaking metadata and inflating thread stats
+    /// on every call.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn dropped_tls_writes_do_not_leak_thread_heaps() {
+        use core::alloc::Layout;
+        use core::num::NonZeroUsize;
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::pal::{Pal, ThreadSlot, Tls};
+        use crate::test_pal::{StdMemory, StdServices, TestThreads};
+        use crate::{Allocator, Stats};
+
+        static DROP_DEFAULT: AtomicBool = AtomicBool::new(false);
+
+        struct DroppingTls;
+
+        // SAFETY: delegates to `TestPal::Tls` except deliberately drops writes
+        // to `THEAP_DEFAULT` while `DROP_DEFAULT` is set (simulating exhausted
+        // dynamic OS TLS slots).
+        unsafe impl Tls for DroppingTls {
+            fn get<const SLOT: usize>() -> *mut u8 {
+                <P as Pal>::Tls::get::<SLOT>()
+            }
+            fn set<const SLOT: usize>(value: *mut u8) {
+                if SLOT == ThreadSlot::THEAP_DEFAULT && DROP_DEFAULT.load(Ordering::Acquire) {
+                    return;
+                }
+                <P as Pal>::Tls::set::<SLOT>(value);
+            }
+            fn thread_id() -> NonZeroUsize {
+                <P as Pal>::Tls::thread_id()
+            }
+        }
+
+        struct DropPal;
+        // SAFETY: test-only Pal in an isolated child process.
+        unsafe impl Pal for DropPal {
+            type Tls = DroppingTls;
+            type Memory = StdMemory;
+            type Lock = crate::parts::SpinLock<TestThreads>;
+            type Threads = TestThreads;
+            type Services = StdServices;
+        }
+
+        const TEST: &str = "allocator::init::tests::dropped_tls_writes_do_not_leak_thread_heaps";
+        if !is_child_running("RIMALLOC_TEST_DROP_TLS_CHILD", TEST, &[]) {
+            return;
+        }
+
+        let alloc = Allocator::<DropPal>::new();
+        alloc.init();
+        let before = Stats::capture::<DropPal>().active_threads;
+
+        DROP_DEFAULT.store(true, Ordering::Release);
+        std::thread::spawn(move || {
+            let layout = Layout::from_size_align(64, 8).unwrap();
+            for _ in 0..8 {
+                assert!(alloc.allocate(layout).is_err());
+            }
+        })
+        .join()
+        .expect("worker");
+        DROP_DEFAULT.store(false, Ordering::Release);
+
+        assert_eq!(
+            Stats::capture::<DropPal>().active_threads,
+            before,
+            "dropped THEAP_DEFAULT writes must not leak thread heaps or thread stats"
+        );
+    }
+
+    /// Regression (2.5): setting `RIMALLOC_MAX_VABITS` below the addresses the
+    /// OS actually maps must return OOM cleanly rather than aborting on a
+    /// debug assertion inside `page_map`.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn small_max_va_bits_fails_cleanly_without_aborting() {
+        use core::alloc::Layout;
+
+        use crate::Allocator;
+
+        const TEST: &str =
+            "allocator::init::tests::small_max_va_bits_fails_cleanly_without_aborting";
+        if !is_child_running(
+            "RIMALLOC_TEST_SMALL_VABITS_CHILD",
+            TEST,
+            &[("RIMALLOC_MAX_VABITS", "20"), ("RIMALLOC_SHOW_ERRORS", "0")],
+        ) {
+            return;
+        }
+
+        let alloc = Allocator::<P>::new();
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        assert!(alloc.allocate(layout).is_err());
+    }
+
+    /// Regression (4.5): a buggy `Memory::mem_config` that re-enters the
+    /// allocator aborts cleanly instead of silently returning `MemConfig::DEFAULT`.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn reentrant_mem_config_aborts() {
+        use crate::pal::{
+            CommitOutcome, DecommitOutcome, MemConfig, Memory, MemorySource, OsAlloc,
+            OsAllocRequest, OsError, PageAccess, Pal,
+        };
+        use crate::test_pal::{StdServices, TestCtx, TestThreads};
+        use std::os::unix::process::ExitStatusExt;
+
+        struct ReentrantMemory;
+        // SAFETY: intentionally violates Obligation 6 in a child process to
+        // prove `OnceCell` aborts on same-thread reentrancy.
+        unsafe impl Memory for ReentrantMemory {
+            const SOURCE: MemorySource = MemorySource::Donated;
+            const FOREIGN_POINTERS: bool = true;
+            const ADDRESS_BASE: bool = false;
+            fn mem_config() -> MemConfig {
+                let _ = crate::allocator::os::load_mem_config::<ReentrantPal>();
+                MemConfig::DEFAULT
+            }
+            unsafe fn alloc(_: OsAllocRequest) -> Result<OsAlloc, OsError> {
+                Err(OsError::ENOMEM)
+            }
+            unsafe fn free(_: core::ptr::NonNull<u8>, _: usize) -> Result<(), OsError> {
+                Ok(())
+            }
+            unsafe fn commit(
+                _: core::ptr::NonNull<u8>,
+                _: usize,
+            ) -> Result<CommitOutcome, OsError> {
+                Ok(CommitOutcome { is_zero: false })
+            }
+            unsafe fn decommit(
+                _: core::ptr::NonNull<u8>,
+                _: usize,
+            ) -> Result<DecommitOutcome, OsError> {
+                Ok(DecommitOutcome {
+                    needs_recommit: false,
+                })
+            }
+            unsafe fn reset(_: core::ptr::NonNull<u8>, _: usize) -> Result<(), OsError> {
+                Ok(())
+            }
+            unsafe fn protect(
+                _: core::ptr::NonNull<u8>,
+                _: usize,
+                _: PageAccess,
+            ) -> Result<(), OsError> {
+                Err(OsError::ENOSYS)
+            }
+        }
+
+        struct ReentrantPal;
+        // SAFETY: isolated child process testing abort on reentrant `mem_config`.
+        unsafe impl Pal for ReentrantPal {
+            type Tls = crate::parts::ContextTls<TestCtx>;
+            type Memory = ReentrantMemory;
+            type Lock = crate::parts::SpinLock<TestThreads>;
+            type Threads = TestThreads;
+            type Services = StdServices;
+        }
+
+        const CHILD_ENV: &str = "RIMALLOC_TEST_REENTRANT_MEM_CONFIG_CHILD";
+        const TEST: &str = "allocator::init::tests::reentrant_mem_config_aborts";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let _ = crate::allocator::os::load_mem_config::<ReentrantPal>();
+            return;
+        }
+        let status = child_command(CHILD_ENV, "1", TEST)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("spawn child");
+        assert_eq!(status.signal(), Some(libc::SIGABRT));
     }
 }

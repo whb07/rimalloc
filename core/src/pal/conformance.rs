@@ -1,18 +1,19 @@
 //! Conformance checks for platform implementations of [`Tls`], [`RawLock`],
-//! and [`Memory`].
+//! [`Memory`], [`Services`], and [`Pal`].
 //!
-//! Platform authors can invoke [`check_tls`], [`check_lock`], and
-//! [`check_memory`] from unit tests or bring-up harnesses (including
-//! `#![no_std]` environments) to validate single-threaded contract invariants
-//! before deploying a [`Pal`](crate::Pal).
+//! Platform authors can invoke [`check_tls`], [`check_lock`], [`check_memory`],
+//! [`check_services`], [`check_pal`], and [`check_error_preserved`] from unit
+//! tests or bring-up harnesses (including `#![no_std]` environments) to
+//! validate single-threaded contract invariants before deploying a
+//! [`Pal`](crate::Pal).
 
 use core::fmt;
 use core::num::NonZeroUsize;
-use core::ptr;
+use core::ptr::{self, NonNull};
 
 use super::contract::{
-    CommitMode, LargePageRequest, LockWord, Memory, OsAllocRequest, PageAccess, RawLock,
-    ThreadSlot, Tls,
+    CommitMode, LargePageRequest, LockWord, MemConfig, Memory, OsAlloc, OsAllocRequest, PageAccess,
+    Pal, RawLock, Services, ThreadSlot, Tls,
 };
 use crate::allocator::config::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
 
@@ -70,7 +71,6 @@ fn read_all_slots<T: Tls>() -> [*mut u8; ThreadSlot::COUNT] {
     [
         T::get::<{ ThreadSlot::THEAP_DEFAULT }>(),
         T::get::<{ ThreadSlot::THEAP_CACHED }>(),
-        T::get::<{ ThreadSlot::THEAP_MAIN }>(),
         T::get::<{ ThreadSlot::THREAD_LOCALS }>(),
         T::get::<{ ThreadSlot::RECURSE }>(),
     ]
@@ -81,7 +81,6 @@ fn write_slot<T: Tls>(slot: usize, value: *mut u8) {
     match slot {
         ThreadSlot::THEAP_DEFAULT => T::set::<{ ThreadSlot::THEAP_DEFAULT }>(value),
         ThreadSlot::THEAP_CACHED => T::set::<{ ThreadSlot::THEAP_CACHED }>(value),
-        ThreadSlot::THEAP_MAIN => T::set::<{ ThreadSlot::THEAP_MAIN }>(value),
         ThreadSlot::THREAD_LOCALS => T::set::<{ ThreadSlot::THREAD_LOCALS }>(value),
         _ => T::set::<{ ThreadSlot::RECURSE }>(value),
     }
@@ -217,6 +216,40 @@ pub fn check_lock<L: RawLock>() -> Result<(), ConformanceError> {
     Ok(())
 }
 
+fn commit_request(
+    cfg: MemConfig,
+    size: NonZeroUsize,
+    try_alignment: NonZeroUsize,
+) -> OsAllocRequest {
+    OsAllocRequest {
+        size,
+        try_alignment,
+        commit: CommitMode::Commit,
+        hint: None,
+        overcommit: cfg.has_overcommit(),
+        large_pages: LargePageRequest::default(),
+        os_tag: 0,
+        numa_node: None,
+    }
+}
+
+fn with_mapping<M: Memory>(
+    req: OsAllocRequest,
+    alloc_err: &'static str,
+    free_err: &'static str,
+    f: impl FnOnce(OsAlloc) -> Result<(), ConformanceError>,
+) -> Result<(), ConformanceError> {
+    // SAFETY: callers construct `req` with a non-zero multiple of `page_size`.
+    let alloc =
+        unsafe { M::alloc(req) }.map_err(|_| ConformanceError::new("check_memory", alloc_err))?;
+    let check = f(alloc);
+    // Always free the mapping even if a check failed.
+    // SAFETY: `alloc.ptr..alloc.ptr + req.size` was returned by `M::alloc` above.
+    let free = unsafe { M::free(alloc.ptr, req.size.get()) };
+    check?;
+    free.map_err(|_| ConformanceError::new("check_memory", free_err))
+}
+
 /// Validates [`Memory`] geometry and allocation/commit/decommit/protect
 /// obligations.
 ///
@@ -233,20 +266,16 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
     if let Err(rule) = cfg.validate() {
         return Err(ConformanceError::new("check_memory", rule));
     }
+    require(
+        M::ADDRESS_BASE || cfg.address_base() == 0,
+        "check_memory",
+        "address_base must be zero when Memory::ADDRESS_BASE is false",
+    )?;
 
     let size = NonZeroUsize::new(gran).ok_or_else(|| {
         ConformanceError::new("check_memory", "alloc_granularity was unexpectedly zero")
     })?;
-    let req = OsAllocRequest {
-        size,
-        try_alignment: size,
-        commit: CommitMode::Commit,
-        hint: None,
-        overcommit: cfg.has_overcommit(),
-        large_pages: LargePageRequest::default(),
-        os_tag: 0,
-        numa_node: None,
-    };
+    let req = commit_request(cfg, size, size);
 
     if !M::SOURCE.has_os_alloc() {
         // SAFETY: probing a disabled OS allocator must fail cleanly.
@@ -260,156 +289,419 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
         return Ok(());
     }
 
-    // SAFETY: `req.size` is a non-zero multiple of `alloc_granularity`.
-    let alloc = unsafe { M::alloc(req) }
-        .map_err(|_| ConformanceError::new("check_memory", "Memory::alloc failed"))?;
-    let ptr = alloc.ptr;
-
-    let check_result = (|| -> Result<(), ConformanceError> {
-        let (base, span) = if M::ADDRESS_BASE {
-            (cfg.address_base(), cfg.address_span())
-        } else {
-            (0, 1usize << cfg.virtual_address_bits())
-        };
-        require(
-            ptr.addr()
-                .get()
-                .checked_sub(base)
-                .and_then(|offset| offset.checked_add(gran))
-                .is_some_and(|end| end <= span),
-            "check_memory",
-            "Memory::alloc returned a range outside the configured address range",
-        )?;
-        require(
-            ptr.addr().get().is_multiple_of(page),
-            "check_memory",
-            "Memory::alloc returned a pointer not aligned to page_size",
-        )?;
-
-        // SAFETY: `ptr..ptr + gran` is exclusively owned committed memory.
-        let slice = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), gran) };
-        if alloc.is_zero {
+    with_mapping::<M>(
+        req,
+        "Memory::alloc failed",
+        "Memory::free failed",
+        |alloc| {
+            let ptr = alloc.ptr;
             require(
-                slice.iter().all(|&b| b == 0),
+                ptr.addr()
+                    .get()
+                    .checked_sub(cfg.address_base())
+                    .and_then(|offset| offset.checked_add(gran))
+                    .is_some_and(|end| end <= cfg.address_span()),
                 "check_memory",
-                "Memory::alloc reported is_zero = true on non-zero memory",
+                "Memory::alloc returned a range outside the configured address range",
             )?;
-        }
-        slice.fill(0xA5);
-        require(
-            slice[0] == 0xA5 && slice[gran - 1] == 0xA5,
-            "check_memory",
-            "committed allocation did not retain written bytes",
-        )?;
+            require(
+                ptr.addr().get().is_multiple_of(page),
+                "check_memory",
+                "Memory::alloc returned a pointer not aligned to page_size",
+            )?;
 
-        // Reset is advisory; whether it succeeds or returns an error, the range
-        // must remain readable and writable.
-        // SAFETY: `ptr..ptr + gran` is a live committed range from `M::alloc`.
-        let _ = unsafe { M::reset(ptr, gran) };
-        // SAFETY: range remains committed after `reset`.
-        unsafe { ptr.as_ptr().write(0x5A) };
+            // SAFETY: `ptr..ptr + gran` is exclusively owned committed memory.
+            let slice = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), gran) };
+            if alloc.is_zero {
+                require(
+                    slice.iter().all(|&b| b == 0),
+                    "check_memory",
+                    "Memory::alloc reported is_zero = true on non-zero memory",
+                )?;
+            }
+            slice.fill(0xA5);
+            require(
+                slice[0] == 0xA5 && slice[gran - 1] == 0xA5,
+                "check_memory",
+                "committed allocation did not retain written bytes",
+            )?;
 
-        if cfg.can_decommit() {
+            // Reset is advisory; whether it succeeds or returns an error, the range
+            // must remain readable and writable.
             // SAFETY: `ptr..ptr + gran` is a live committed range from `M::alloc`.
-            if let Ok(decommit) = unsafe { M::decommit(ptr, gran) } {
-                if decommit.needs_recommit {
-                    // SAFETY: recommitting the range just decommitted above.
-                    let committed = unsafe { M::commit(ptr, gran) }.map_err(|_| {
-                        ConformanceError::new(
-                            "check_memory",
-                            "Memory::commit failed on a decommitted range",
-                        )
-                    })?;
-                    // SAFETY: `ptr..ptr + gran` is committed again.
-                    let slice = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), gran) };
-                    if committed.is_zero {
-                        require(
-                            slice.iter().all(|&b| b == 0),
-                            "check_memory",
-                            "Memory::commit reported is_zero = true on non-zero memory",
-                        )?;
+            let _ = unsafe { M::reset(ptr, gran) };
+            // SAFETY: range remains committed after `reset`.
+            unsafe { ptr.as_ptr().write(0x5A) };
+
+            if cfg.can_decommit() {
+                // SAFETY: `ptr..ptr + gran` is a live committed range from `M::alloc`.
+                if let Ok(decommit) = unsafe { M::decommit(ptr, gran) } {
+                    if decommit.needs_recommit {
+                        // SAFETY: recommitting the range just decommitted above.
+                        let committed = unsafe { M::commit(ptr, gran) }.map_err(|_| {
+                            ConformanceError::new(
+                                "check_memory",
+                                "Memory::commit failed on a decommitted range",
+                            )
+                        })?;
+                        // SAFETY: `ptr..ptr + gran` is committed again.
+                        let slice = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), gran) };
+                        if committed.is_zero {
+                            require(
+                                slice.iter().all(|&b| b == 0),
+                                "check_memory",
+                                "Memory::commit reported is_zero = true on non-zero memory",
+                            )?;
+                        }
+                        slice[0] = 0x3C;
+                    } else {
+                        // `needs_recommit == false` promises pages remain directly writable.
+                        // SAFETY: range stays writable when `needs_recommit` is false.
+                        unsafe { ptr.as_ptr().write(0x3C) };
                     }
-                    slice[0] = 0x3C;
-                } else {
-                    // `needs_recommit == false` promises pages remain directly writable.
-                    // SAFETY: range stays writable when `needs_recommit` is false.
-                    unsafe { ptr.as_ptr().write(0x3C) };
                 }
             }
-        }
 
-        // If `protect(NoAccess)` succeeds, `protect(ReadWrite)` must restore
-        // access cleanly.
-        // SAFETY: `ptr..ptr + gran` is a live page-aligned allocation.
-        if unsafe { M::protect(ptr, gran, PageAccess::NoAccess) }.is_ok() {
-            // SAFETY: restoring ReadWrite on the range just protected above.
-            unsafe { M::protect(ptr, gran, PageAccess::ReadWrite) }.map_err(|_| {
-                ConformanceError::new(
+            // If `protect(NoAccess)` succeeds, `protect(ReadWrite)` must restore
+            // access cleanly.
+            // SAFETY: `ptr..ptr + gran` is a live page-aligned allocation.
+            if unsafe { M::protect(ptr, gran, PageAccess::NoAccess) }.is_ok() {
+                // SAFETY: restoring ReadWrite on the range just protected above.
+                unsafe { M::protect(ptr, gran, PageAccess::ReadWrite) }.map_err(|_| {
+                    ConformanceError::new(
+                        "check_memory",
+                        "Memory::protect(ReadWrite) failed after protect(NoAccess)",
+                    )
+                })?;
+                // SAFETY: range is writable again.
+                unsafe { ptr.as_ptr().write(0x7E) };
+            }
+            Ok(())
+        },
+    )?;
+
+    // Sub-granularity page-sized allocations must succeed when `page < gran`.
+    if page < gran {
+        let page_nz = NonZeroUsize::new(page).ok_or_else(|| {
+            ConformanceError::new("check_memory", "page_size was unexpectedly zero")
+        })?;
+        let small_req = commit_request(cfg, page_nz, page_nz);
+        with_mapping::<M>(
+            small_req,
+            "Memory::alloc failed for sub-granularity page_size request",
+            "Memory::free failed on page_size range",
+            |small| {
+                let sptr = small.ptr;
+                require(
+                    sptr.addr().get().is_multiple_of(page),
                     "check_memory",
-                    "Memory::protect(ReadWrite) failed after protect(NoAccess)",
-                )
-            })?;
-            // SAFETY: range is writable again.
-            unsafe { ptr.as_ptr().write(0x7E) };
-        }
-        Ok(())
-    })();
+                    "sub-granularity Memory::alloc pointer not aligned to page_size",
+                )?;
+                // SAFETY: `sptr..sptr + page` is exclusively owned committed memory.
+                unsafe {
+                    sptr.as_ptr().write(0x42);
+                    sptr.as_ptr().add(page - 1).write(0x24);
+                    require(
+                        sptr.as_ptr().read() == 0x42 && sptr.as_ptr().add(page - 1).read() == 0x24,
+                        "check_memory",
+                        "sub-granularity allocation did not retain written bytes",
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+    }
 
-    // Always free the mapping even if a check failed.
-    // SAFETY: `ptr..ptr + gran` was returned by `M::alloc` above.
-    let free_res = unsafe { M::free(ptr, gran) };
-    check_result?;
-    free_res.map_err(|_| ConformanceError::new("check_memory", "Memory::free failed"))?;
+    // Sub-range decommit/commit must not damage neighboring committed pages.
+    if cfg.can_decommit()
+        && let Some(three_pages) = page.checked_mul(3)
+        && let Some(iso_size) = NonZeroUsize::new(three_pages.max(gran))
+    {
+        let iso_req = commit_request(cfg, iso_size, size);
+        with_mapping::<M>(
+            iso_req,
+            "Memory::alloc failed for sub-range decommit isolation check",
+            "Memory::free failed on isolation range",
+            |iso| {
+                let iptr = iso.ptr;
+                // SAFETY: `iptr..iptr + iso_size` is exclusively owned committed memory
+                // of at least `3 * page` bytes.
+                unsafe {
+                    iptr.as_ptr().write_bytes(0x11, page);
+                    iptr.as_ptr().add(page).write_bytes(0x22, page);
+                    iptr.as_ptr().add(2 * page).write_bytes(0x33, page);
+                    let mid = NonNull::new_unchecked(iptr.as_ptr().add(page));
+                    if let Ok(decommit) = M::decommit(mid, page)
+                        && decommit.needs_recommit
+                    {
+                        M::commit(mid, page).map_err(|_| {
+                            ConformanceError::new(
+                                "check_memory",
+                                "Memory::commit failed on sub-range decommitted middle page",
+                            )
+                        })?;
+                    }
+                    let head = core::slice::from_raw_parts(iptr.as_ptr(), page);
+                    let tail = core::slice::from_raw_parts(iptr.as_ptr().add(2 * page), page);
+                    require(
+                        head.iter().all(|&b| b == 0x11) && tail.iter().all(|&b| b == 0x33),
+                        "check_memory",
+                        "sub-range decommit/commit corrupted neighboring pages",
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+    }
 
     if M::SOURCE.can_reserve() {
         let reserve_req = OsAllocRequest {
             commit: CommitMode::ReserveOnly,
             ..req
         };
-        // SAFETY: `reserve_req.size` is a non-zero multiple of `alloc_granularity`.
-        let reserved = unsafe { M::alloc(reserve_req) }.map_err(|_| {
-            ConformanceError::new("check_memory", "Memory::alloc(ReserveOnly) failed")
-        })?;
-        let rptr = reserved.ptr;
-        let rcheck = (|| -> Result<(), ConformanceError> {
-            // SAFETY: committing a range just reserved via `ReserveOnly`.
-            let committed = unsafe { M::commit(rptr, gran) }.map_err(|_| {
-                ConformanceError::new(
+        with_mapping::<M>(
+            reserve_req,
+            "Memory::alloc(ReserveOnly) failed",
+            "Memory::free failed on ReserveOnly range",
+            |reserved| {
+                let rptr = reserved.ptr;
+                // SAFETY: committing a range just reserved via `ReserveOnly`.
+                let committed = unsafe { M::commit(rptr, gran) }.map_err(|_| {
+                    ConformanceError::new(
+                        "check_memory",
+                        "Memory::commit failed on a ReserveOnly range",
+                    )
+                })?;
+                // SAFETY: `rptr..rptr + gran` is now committed and exclusively owned.
+                let slice = unsafe { core::slice::from_raw_parts_mut(rptr.as_ptr(), gran) };
+                if committed.is_zero {
+                    require(
+                        slice.iter().all(|&b| b == 0),
+                        "check_memory",
+                        "Memory::commit reported is_zero = true on non-zero reserved memory",
+                    )?;
+                }
+                if reserved.is_zero {
+                    require(
+                        slice.iter().all(|&b| b == 0),
+                        "check_memory",
+                        "Memory::alloc(ReserveOnly) reported is_zero = true but the range was not zero once committed",
+                    )?;
+                }
+                slice[0] = 0x55;
+                slice[gran - 1] = 0xAA;
+                require(
+                    slice[0] == 0x55 && slice[gran - 1] == 0xAA,
                     "check_memory",
-                    "Memory::commit failed on a ReserveOnly range",
+                    "committed ReserveOnly allocation did not retain written bytes",
                 )
-            })?;
-            // SAFETY: `rptr..rptr + gran` is now committed and exclusively owned.
-            let slice = unsafe { core::slice::from_raw_parts_mut(rptr.as_ptr(), gran) };
-            if committed.is_zero {
-                require(
-                    slice.iter().all(|&b| b == 0),
-                    "check_memory",
-                    "Memory::commit reported is_zero = true on non-zero reserved memory",
-                )?;
-            }
-            if reserved.is_zero {
-                require(
-                    slice.iter().all(|&b| b == 0),
-                    "check_memory",
-                    "Memory::alloc(ReserveOnly) reported is_zero = true but the range was not zero once committed",
-                )?;
-            }
-            slice[0] = 0x55;
-            slice[gran - 1] = 0xAA;
-            require(
-                slice[0] == 0x55 && slice[gran - 1] == 0xAA,
-                "check_memory",
-                "committed ReserveOnly allocation did not retain written bytes",
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Validates [`Services`] obligations on the calling thread:
+///
+/// - `clock_now_ms()` is monotonic across consecutive calls when present.
+/// - `write_stderr(&[])` and `random_buf` run cleanly without unwinding.
+/// - `getenv` cleanly handles an unset probe variable without panicking.
+pub fn check_services<S: Services>() -> Result<(), ConformanceError> {
+    if let (Some(t1), Some(t2)) = (S::clock_now_ms(), S::clock_now_ms()) {
+        require(
+            t2 >= t1,
+            "check_services",
+            "clock_now_ms moved backwards across consecutive calls",
+        )?;
+    }
+
+    S::write_stderr(b"");
+    let _ = S::random_buf(&mut []);
+    let mut entropy = [0u8; 16];
+    let _ = S::random_buf(&mut entropy);
+
+    let mut env_buf = [0u8; 32];
+    let _ = S::getenv(c"rimalloc_conformance_probe_unset_7f9a", &mut env_buf);
+    Ok(())
+}
+
+/// Runs [`check_tls`], [`check_lock`], [`check_memory`], and [`check_services`]
+/// for a composed [`Pal`].
+pub fn check_pal<P: Pal>() -> Result<(), ConformanceError> {
+    check_tls::<P::Tls>()?;
+    check_lock::<P::Lock>()?;
+    check_memory::<P::Memory>()?;
+    check_services::<P::Services>()?;
+    Ok(())
+}
+
+const ERR_SENTINEL: i32 = 42;
+
+#[inline]
+fn check_preserved<R>(
+    set_err: fn(i32),
+    get_err: fn() -> i32,
+    detail: &'static str,
+    f: impl FnOnce() -> R,
+) -> Result<R, ConformanceError> {
+    set_err(ERR_SENTINEL);
+    let out = f();
+    require(get_err() == ERR_SENTINEL, "check_error_preserved", detail)?;
+    Ok(out)
+}
+
+/// Validates [`Pal`] obligation 5: operations reachable from `free()` leave
+/// the calling thread's platform error slot (`errno` / `LastError`) unchanged.
+///
+/// `set_err` and `get_err` write and read the platform's thread-local error
+/// variable. The original error value is restored before returning.
+pub fn check_error_preserved<P: Pal>(
+    set_err: fn(i32),
+    get_err: fn() -> i32,
+) -> Result<(), ConformanceError> {
+    struct Restore(i32, fn(i32));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            (self.1)(self.0);
+        }
+    }
+
+    let _restore = Restore(get_err(), set_err);
+
+    let saved_recurse = P::Tls::get::<{ ThreadSlot::RECURSE }>();
+    let _ = check_preserved(
+        set_err,
+        get_err,
+        "Tls::thread_id modified errno/LastError",
+        P::Tls::thread_id,
+    )?;
+    let _ = check_preserved(
+        set_err,
+        get_err,
+        "Tls::get modified errno/LastError",
+        P::Tls::get::<{ ThreadSlot::RECURSE }>,
+    )?;
+    let mut marker = 0u8;
+    let set_res = check_preserved(
+        set_err,
+        get_err,
+        "Tls::set modified errno/LastError",
+        || {
+            P::Tls::set::<{ ThreadSlot::RECURSE }>(ptr::from_mut(&mut marker));
+        },
+    );
+    let restore_res = check_preserved(
+        set_err,
+        get_err,
+        "Tls::set modified errno/LastError",
+        || {
+            P::Tls::set::<{ ThreadSlot::RECURSE }>(saved_recurse);
+        },
+    );
+    set_res?;
+    restore_res?;
+
+    let word = LockWord::new();
+    set_err(ERR_SENTINEL);
+    let locked = P::Lock::try_lock(&word);
+    let err_try = get_err();
+    if locked {
+        // SAFETY: acquired above.
+        unsafe { P::Lock::unlock(&word) };
+    }
+    let err_unlock = get_err();
+    P::Lock::lock(&word);
+    let err_lock = get_err();
+    // SAFETY: acquired above.
+    unsafe { P::Lock::unlock(&word) };
+    require(
+        locked && err_try == ERR_SENTINEL && err_unlock == ERR_SENTINEL && err_lock == ERR_SENTINEL,
+        "check_error_preserved",
+        "RawLock operation modified errno/LastError",
+    )?;
+
+    let _ = check_preserved(
+        set_err,
+        get_err,
+        "Services::clock_now_ms modified errno/LastError",
+        P::Services::clock_now_ms,
+    )?;
+    check_preserved(
+        set_err,
+        get_err,
+        "Services::write_stderr modified errno/LastError",
+        || P::Services::write_stderr(b""),
+    )?;
+
+    if P::Memory::SOURCE.has_os_alloc() {
+        let cfg = P::Memory::mem_config();
+        let gran = cfg.alloc_granularity();
+        let size = NonZeroUsize::new(gran).ok_or_else(|| {
+            ConformanceError::new(
+                "check_error_preserved",
+                "alloc_granularity was unexpectedly zero",
+            )
+        })?;
+        let req = commit_request(cfg, size, size);
+        // SAFETY: `size` is a valid non-zero multiple of `alloc_granularity`.
+        let alloc = unsafe { P::Memory::alloc(req) }
+            .map_err(|_| ConformanceError::new("check_error_preserved", "Memory::alloc failed"))?;
+        let p = alloc.ptr;
+
+        let check = (|| -> Result<(), ConformanceError> {
+            let _ = check_preserved(
+                set_err,
+                get_err,
+                "Memory::reset modified errno/LastError",
+                // SAFETY: `p..p + gran` is a live committed range from `alloc`.
+                || unsafe { P::Memory::reset(p, gran) },
             )?;
+
+            if cfg.can_decommit() {
+                let decommit = check_preserved(
+                    set_err,
+                    get_err,
+                    "Memory::decommit modified errno/LastError",
+                    // SAFETY: `p..p + gran` is a live committed range from `alloc`.
+                    || unsafe { P::Memory::decommit(p, gran) },
+                )?;
+                if let Ok(outcome) = decommit
+                    && outcome.needs_recommit
+                {
+                    // SAFETY: recommitting before protect/free.
+                    let _ = unsafe { P::Memory::commit(p, gran) };
+                }
+            }
+
+            let protected = check_preserved(
+                set_err,
+                get_err,
+                "Memory::protect(NoAccess) modified errno/LastError",
+                // SAFETY: `p..p + gran` is a live range from `alloc`.
+                || unsafe { P::Memory::protect(p, gran, PageAccess::NoAccess) },
+            )?;
+            if protected.is_ok() {
+                let _ = check_preserved(
+                    set_err,
+                    get_err,
+                    "Memory::protect(ReadWrite) modified errno/LastError",
+                    // SAFETY: restoring ReadWrite on range protected above.
+                    || unsafe { P::Memory::protect(p, gran, PageAccess::ReadWrite) },
+                )?;
+            }
             Ok(())
         })();
-        // SAFETY: `rptr..rptr + gran` was returned by `M::alloc(ReserveOnly)` above.
-        let rfree = unsafe { M::free(rptr, gran) };
-        rcheck?;
-        rfree.map_err(|_| {
-            ConformanceError::new("check_memory", "Memory::free failed on ReserveOnly range")
-        })?;
+
+        let free_err = check_preserved(
+            set_err,
+            get_err,
+            "Memory::free modified errno/LastError",
+            // SAFETY: `p..p + gran` was returned by `alloc` above.
+            || unsafe { P::Memory::free(p, gran) },
+        );
+        check?;
+        let _ = free_err?;
     }
 
     Ok(())

@@ -926,7 +926,7 @@ fn loom_on_delay_changed(
     purge_delay_ms: &LoomAtomicI64,
     arena_expire: &LoomAtomicPurgeExpire,
     subproc_expire: &LoomAtomicPurgeExpire,
-    now_ms: i64,
+    now_ms: u64,
     use_seqcst_fence: bool,
     arm_subproc_if_tightened: bool,
 ) {
@@ -953,7 +953,7 @@ fn loom_on_delay_changed(
 fn run_purge_delay_tighten_vs_schedule_model(use_seqcst_fence: bool) {
     const LONG_DELAY: i64 = 60_000;
     const SHORT_DELAY: i64 = 1;
-    const NOW_MS: i64 = 100;
+    const NOW_MS: u64 = 100;
 
     struct State {
         // Models `OPTION_VALUES[PurgeDelay]` + `OPTIONS_LOCK` release/unlock.
@@ -1142,8 +1142,9 @@ fn broken_schedule_purge_vs_try_purge_without_seqcst_strands_bits() {
 
 fn run_try_purge_arenas_vs_schedule_and_delay_model(fixed_protocol: bool) {
     const LONG_DELAY: i64 = 60_000;
-    const NOW_MS: i64 = 100;
-    const THROTTLED: PurgeExpire = PurgeExpire::At(NOW_MS + LONG_DELAY / 10);
+    const NOW_MS: u64 = 100;
+    const NOW_MS_I64: i64 = NOW_MS as i64;
+    const THROTTLED: PurgeExpire = PurgeExpire::At(NOW_MS_I64 + LONG_DELAY / 10);
 
     struct State {
         purge_delay_ms: LoomAtomicI64,
@@ -1163,8 +1164,8 @@ fn run_try_purge_arenas_vs_schedule_and_delay_model(fixed_protocol: bool) {
         let state = LoomArc::new(State {
             purge_delay_ms: LoomAtomicI64::new(LONG_DELAY),
             slices_purge: LoomAtomicUsize::new(0),
-            arena_expire: LoomAtomicPurgeExpire::new(PurgeExpire::At(NOW_MS)),
-            subproc_expire: LoomAtomicPurgeExpire::new(PurgeExpire::At(NOW_MS)),
+            arena_expire: LoomAtomicPurgeExpire::new(PurgeExpire::At(NOW_MS_I64)),
+            subproc_expire: LoomAtomicPurgeExpire::new(PurgeExpire::At(NOW_MS_I64)),
         });
 
         // Thread 1: `Subproc::try_purge_arenas(Scheduled, Partial)` starts under
@@ -1192,7 +1193,7 @@ fn run_try_purge_arenas_vs_schedule_and_delay_model(fixed_protocol: bool) {
                 let mut any_purged = false;
                 let exp = state.arena_expire.load(LoomOrdering::Acquire);
                 if exp != PurgeExpire::Unscheduled {
-                    if !immediate_drain && exp.is_pending_at(NOW_MS) {
+                    if !immediate_drain && exp.is_pending_at(NOW_MS_I64) {
                         min_pending = exp;
                     } else {
                         let _ = state.arena_expire.take();
@@ -1433,7 +1434,7 @@ fn broken_clockless_post_scan_clear_strands_deferred_arena() {
 fn run_try_purge_arenas_rearm_vs_delay_tighten_model(use_seqcst_fence: bool) {
     const LONG_DELAY: i64 = 60_000;
     const SHORT_DELAY: i64 = 1;
-    const NOW_MS: i64 = 100;
+    const NOW_MS: u64 = 100;
 
     struct State {
         purge_delay_ms: LoomAtomicI64,
@@ -1449,7 +1450,7 @@ fn run_try_purge_arenas_rearm_vs_delay_tighten_model(use_seqcst_fence: bool) {
                     Some(NOW_MS),
                     LONG_DELAY,
                 )),
-                subproc_expire: LoomAtomicPurgeExpire::new(PurgeExpire::At(NOW_MS)),
+                subproc_expire: LoomAtomicPurgeExpire::new(PurgeExpire::At(NOW_MS as i64)),
             });
 
             // Thread 1: `try_purge_arenas` clears `subproc_expire`, observes a pending
@@ -1760,4 +1761,146 @@ fn try_free_atomic_racing_abandon_and_claim_never_claims_or_loses_block() {
         );
         assert!(!seen[1]);
     });
+}
+
+fn run_once_cell_publication_model(publish_ordering: LoomOrdering, first_init_fails: bool) {
+    const ONCE_UNINIT: usize = 0;
+    const ONCE_DONE: usize = 1;
+    const PUBLISHED: usize = 0xCAFE_BABE;
+
+    struct ModelOnceCell {
+        state: LoomAtomicUsize,
+        lock: loom::sync::Mutex<()>,
+        value: LoomUnsafeCell<usize>,
+        init_runs: LoomAtomicUsize,
+        fail_first: LoomAtomicBool,
+    }
+
+    impl ModelOnceCell {
+        fn new(fail_first: bool) -> Self {
+            Self {
+                state: LoomAtomicUsize::new(ONCE_UNINIT),
+                lock: loom::sync::Mutex::new(()),
+                value: LoomUnsafeCell::new(0),
+                init_runs: LoomAtomicUsize::new(0),
+                fail_first: LoomAtomicBool::new(fail_first),
+            }
+        }
+
+        fn read_value(&self) -> usize {
+            self.value.with(|ptr| unsafe { *ptr })
+        }
+
+        fn peek(&self) -> Option<usize> {
+            (self.state.load(LoomOrdering::Acquire) == ONCE_DONE).then(|| self.read_value())
+        }
+
+        fn get(&self, tid: usize, publish_ordering: LoomOrdering) -> Option<usize> {
+            if self.state.load(LoomOrdering::Acquire) != ONCE_DONE
+                && !self.init_slow(tid, publish_ordering)
+            {
+                return None;
+            }
+            Some(self.read_value())
+        }
+
+        fn init_slow(&self, tid: usize, publish_ordering: LoomOrdering) -> bool {
+            let state = self.state.load(LoomOrdering::Acquire);
+            if state == ONCE_DONE {
+                return true;
+            }
+            assert_ne!(state, tid, "unexpected same-thread reentrancy");
+            let guard = self.lock.lock().expect("lock poisoned");
+            if self.state.load(LoomOrdering::Acquire) == ONCE_DONE {
+                return true;
+            }
+            self.state.store(tid, LoomOrdering::Release);
+
+            struct FinishOnDrop<'a> {
+                state: &'a LoomAtomicUsize,
+                completed: bool,
+                publish_ordering: LoomOrdering,
+                _guard: loom::sync::MutexGuard<'a, ()>,
+            }
+            impl Drop for FinishOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.state.store(
+                        if self.completed {
+                            ONCE_DONE
+                        } else {
+                            ONCE_UNINIT
+                        },
+                        self.publish_ordering,
+                    );
+                }
+            }
+
+            let mut finish = FinishOnDrop {
+                state: &self.state,
+                completed: false,
+                publish_ordering,
+                _guard: guard,
+            };
+            if self.fail_first.swap(false, LoomOrdering::AcqRel) {
+                // Simulates an aborted/unwound first init: drop restores `ONCE_UNINIT`
+                // before unlocking so the waiter can complete initialization.
+                return false;
+            }
+            self.init_runs.fetch_add(1, LoomOrdering::Relaxed);
+            self.value.with_mut(|ptr| unsafe { *ptr = PUBLISHED });
+            finish.completed = true;
+            true
+        }
+    }
+
+    loom::model(move || {
+        let cell = LoomArc::new(ModelOnceCell::new(first_init_fails));
+
+        let t1 = {
+            let cell = LoomArc::clone(&cell);
+            thread::spawn(move || cell.get(8, publish_ordering))
+        };
+        let t2 = {
+            let cell = LoomArc::clone(&cell);
+            thread::spawn(move || cell.get(12, publish_ordering))
+        };
+        let peeked = cell.peek();
+
+        let r1 = t1.join().expect("thread 1 failed");
+        let r2 = t2.join().expect("thread 2 failed");
+
+        if let Some(v) = peeked {
+            assert_eq!(v, PUBLISHED);
+        }
+        if first_init_fails {
+            // Exactly one thread hit the simulated failure; the other published.
+            assert!(
+                (r1.is_none() && r2 == Some(PUBLISHED)) || (r1 == Some(PUBLISHED) && r2.is_none()),
+                "unexpected outcomes under failed first init: r1={r1:?}, r2={r2:?}"
+            );
+            assert_eq!(cell.peek(), Some(PUBLISHED));
+        } else {
+            assert_eq!(r1, Some(PUBLISHED));
+            assert_eq!(r2, Some(PUBLISHED));
+        }
+        assert_eq!(cell.init_runs.load(LoomOrdering::Relaxed), 1);
+    });
+}
+
+/// Covers the non-reentrant `OnceCell` (`os.rs`) publication protocol across
+/// two racing `get` initializers and a concurrent lock-free `peek` reader,
+/// including rollback of `ONCE_UNINIT` when an initial attempt exits early.
+#[test]
+fn once_cell_publication_orders_value_before_done_for_get_and_peek() {
+    run_once_cell_publication_model(LoomOrdering::Release, false);
+    run_once_cell_publication_model(LoomOrdering::Release, true);
+}
+
+/// Negative witness: weakening the `ONCE_DONE` store from `Release` to
+/// `Relaxed` breaks happens-before to a concurrent `peek` / fast-path `get`,
+/// which Loom reports as a C11 data race on the payload `UnsafeCell`.
+#[test]
+#[should_panic(expected = "Causality violation")]
+fn broken_once_cell_relaxed_publish_races_with_concurrent_readers() {
+    run_once_cell_publication_model(LoomOrdering::Relaxed, false);
 }

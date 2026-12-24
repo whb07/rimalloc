@@ -14,7 +14,7 @@ use crate::allocator::arena::{
 use crate::allocator::config::{BIN_COUNT, MAX_ARENAS, MIB};
 use crate::allocator::free::free;
 use crate::allocator::init::{
-    default_theap_safe, heap_main, heap_main_stats, main_theap_safe, theap_cached_set, thread_init,
+    default_theap_safe, heap_main, heap_main_stats, theap_cached_set, thread_init,
     thread_is_initialized,
 };
 use crate::allocator::options::{error_message, warning_message};
@@ -699,32 +699,28 @@ mod os_abandoned {
 }
 
 /// Makes a page's blocks writable again before it is released with blocks
-/// still allocated in it.
-///
-/// A guarded block keeps its last OS page protected until it is freed. Blocks
-/// destroyed with their heap are never freed, and the arena hands the page's
-/// memory to the next allocation as it is.
+/// still allocated in it. Returns `false` if restoring write access failed, in
+/// which case arena-backed slices must stay quarantined rather than being
+/// handed back to the arena.
 ///
 /// # Safety
 /// The caller must exclusively own the page's block area, with no block of it
 /// in use by the program.
-unsafe fn unguard_remaining_page_blocks<P: Pal>(page: HeldPage<'_>) {
+unsafe fn unguard_remaining_page_blocks<P: Pal>(page: HeldPage<'_>) -> bool {
     if !GUARDED_MODE {
-        return;
+        return true;
     }
     if page.all_free() || page.memid().is_pinned() || !page.has_interior_pointers() {
-        return;
+        return true;
     }
     let block_size = page.block_size().get();
     if block_size <= os::page_size() {
-        return;
+        return true;
     }
     let handed_out = block_size * page.capacity().as_usize();
-    // Best effort, as in mimalloc: a failure is reported as a warning, and the
-    // page is being destroyed, so only a later reuse of its memory can fault.
     // SAFETY: the range is the part of the page's block area that was ever
     // handed out, all of it mapped and the caller's.
-    let _ = unsafe { os::unprotect::<P>(page.start().as_ptr(), handed_out) };
+    unsafe { os::unprotect::<P>(page.start().as_ptr(), handed_out) }
 }
 
 /// Releases one page of a heap that is being destroyed, whatever blocks are
@@ -783,11 +779,12 @@ unsafe fn destroy_heap_page<P: Pal>(page_ptr: PagePtr) {
 
     // SAFETY: claimed ownership keeps the used count stable. Whatever is still allocated is
     // released with the page, so the count is reset first; the detached, abandoned, owned page
-    // then goes through the null current-thread release path.
+    // then goes through the null current-thread release path. If unguarding failed on an
+    // arena-backed page, its slices stay quarantined so still-protected memory is never reused.
     unsafe {
-        unguard_remaining_page_blocks::<P>(owned.held());
+        let unguarded = unguard_remaining_page_blocks::<P>(owned.held());
         let all_free = owned.into_all_free_for_destroy();
-        let _ = all_free.release_to_arena::<P>(None);
+        let _ = all_free.release_to_arena_or_quarantine::<P>(None, !unguarded);
     }
 }
 
@@ -976,7 +973,7 @@ impl HeapRef<'_> {
     #[inline(never)]
     pub(crate) fn peek_theap<P: Pal>(self) -> Option<ThreadHeapPtr> {
         if self.is_main() {
-            Some(main_theap_safe::<P>())
+            Some(default_theap_safe::<P>())
         } else {
             self.theap_key().and_then(ThreadLocalKey::load::<P>)
         }
@@ -986,7 +983,7 @@ impl HeapRef<'_> {
     #[inline(never)]
     pub(crate) fn get_or_init_theap<P: Pal>(self) -> Option<ThreadHeapPtr> {
         let theap = if self.is_main() {
-            main_theap_safe::<P>()
+            default_theap_safe::<P>()
         } else {
             let Some(key) = self.theap_key() else {
                 alloc_debug_assert!(false);

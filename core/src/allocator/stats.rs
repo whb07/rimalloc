@@ -212,7 +212,7 @@ static PROCESS_START: AtomicI64 = AtomicI64::new(CLOCK_UNINIT);
 
 #[inline(always)]
 fn clock_now<P: Pal>() -> i64 {
-    P::Services::clock_now_ms().unwrap_or(0)
+    P::Services::clock_now_ms().map_or(0, crate::allocator::scalar::PurgeExpire::clamp_clock_ms)
 }
 
 fn clock_start<P: Pal>() -> i64 {

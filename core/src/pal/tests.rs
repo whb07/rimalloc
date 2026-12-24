@@ -376,7 +376,12 @@ fn mem_config_validate_accepts_shipped_geometry_and_names_each_broken_rule() {
     }
 
     let good = MemConfig::new(4096, 4096, 30);
-    let broken: [(MemConfig, &str); 13] = [
+    assert_eq!(good.address_span(), 1 << 30);
+    assert_eq!(
+        super::parts::FixedRegion::<0, 30, { 2 << 20 }, 16384>::mem_config().page_size(),
+        16384
+    );
+    let broken: [(MemConfig, &str); 14] = [
         (MemConfig::new(0, 4096, 30), "page_size"),
         (MemConfig::new(2048, 4096, 30), "page_size"),
         (MemConfig::new(12288, 16384, 30), "page_size"),
@@ -392,6 +397,7 @@ fn mem_config_validate_accepts_shipped_geometry_and_names_each_broken_rule() {
         ),
         (good.with_address_range(0x1000, 1 << 30), "address_base"),
         (good.with_address_range(0, 0), "address_span"),
+        (good.with_address_range(0, (1 << 30) + 1), "address_span"),
         (good.with_min_arena_size(64 << 10), "min_arena_size"),
     ];
     for (cfg, field) in broken {

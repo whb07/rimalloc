@@ -504,7 +504,7 @@ impl Subproc {
         } else {
             P::Services::clock_now_ms()
         };
-        let now = now_ms.unwrap_or(0);
+        let now = now_ms.map_or(0, PurgeExpire::clamp_clock_ms);
         if check_partial_due && !arenas_expire.is_due_at(now) {
             return;
         }

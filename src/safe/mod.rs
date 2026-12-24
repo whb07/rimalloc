@@ -536,6 +536,25 @@ impl Config {
     ) -> Result<(), AllocError> {
         rimalloc_core::Config::<P>::reserve_os_memory(bytes, commit, allow_large)
     }
+
+    /// Effective maximum allocation size, in bytes, served from arenas.
+    ///
+    /// Allocations whose slice footprint exceeds this threshold bypass arenas
+    /// and use direct OS mappings that are immediately released when freed.
+    #[inline]
+    #[must_use]
+    pub fn arena_max_object_size() -> usize {
+        rimalloc_core::Config::<P>::arena_max_object_size()
+    }
+
+    /// Sets the maximum allocation size, in bytes, served from arenas.
+    ///
+    /// Values are clamped to `[64 KiB, ARENA_MAX_SIZE - BCHUNK_SIZE]` and
+    /// rounded up to the 64 KiB arena slice granularity.
+    #[inline]
+    pub fn set_arena_max_object_size(bytes: usize) {
+        rimalloc_core::Config::<P>::set_arena_max_object_size(bytes);
+    }
 }
 
 #[cfg(test)]

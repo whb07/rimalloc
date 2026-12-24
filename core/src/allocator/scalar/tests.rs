@@ -232,7 +232,11 @@ fn purge_expire_keeps_the_stored_word_and_its_sentinels() {
     assert_eq!(PurgeExpire::schedule(Some(100), 10), PurgeExpire::At(110));
     // A deadline that saturates, or one set without a clock, waits for a forced collection.
     assert_eq!(
-        PurgeExpire::schedule(Some(i64::MAX - 1), 10),
+        PurgeExpire::schedule(Some((i64::MAX - 1) as u64), 10),
+        PurgeExpire::Deferred
+    );
+    assert_eq!(
+        PurgeExpire::schedule(Some(u64::MAX), 1),
         PurgeExpire::Deferred
     );
     assert_eq!(PurgeExpire::schedule(None, 10), PurgeExpire::Deferred);

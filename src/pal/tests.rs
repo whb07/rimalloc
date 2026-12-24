@@ -37,7 +37,6 @@ fn slots() -> [*mut u8; ThreadSlot::COUNT] {
     [
         ActiveTls::get::<{ ThreadSlot::THEAP_DEFAULT }>(),
         ActiveTls::get::<{ ThreadSlot::THEAP_CACHED }>(),
-        ActiveTls::get::<{ ThreadSlot::THEAP_MAIN }>(),
         ActiveTls::get::<{ ThreadSlot::THREAD_LOCALS }>(),
         ActiveTls::get::<{ ThreadSlot::RECURSE }>(),
     ]
@@ -102,7 +101,7 @@ fn slots_start_at_their_initial_values_on_a_new_thread() {
     let expected = if ActiveTls::INIT_AS_NULL {
         [0; ThreadSlot::COUNT]
     } else {
-        [theap_empty, theap_empty, 0, locals_empty, 0]
+        [theap_empty, theap_empty, locals_empty, 0]
     };
     assert_eq!(initial, expected);
 }
@@ -257,8 +256,9 @@ fn getenv_reports_too_long_present_and_missing() {
 #[test]
 fn hosted_pal_passes_core_conformance_suite() {
     run_in_new_thread(|| {
-        rimalloc_core::conformance::check_tls::<<P as Pal>::Tls>().expect("Tls conformance");
+        rimalloc_core::conformance::check_pal::<P>().expect("Pal conformance");
+        #[cfg(not(miri))]
+        rimalloc_core::conformance::check_error_preserved::<P>(super::set_errno, super::get_errno)
+            .expect("errno preservation conformance");
     });
-    rimalloc_core::conformance::check_lock::<<P as Pal>::Lock>().expect("RawLock conformance");
-    rimalloc_core::conformance::check_memory::<<P as Pal>::Memory>().expect("Memory conformance");
 }

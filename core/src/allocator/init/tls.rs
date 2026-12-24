@@ -4,7 +4,7 @@
 use core::ptr;
 
 use crate::allocator::config::THREADID_ABANDONED_MAPPED;
-use crate::allocator::heap::{HeapPtr, HeapRef};
+use crate::allocator::heap::HeapRef;
 use crate::allocator::page::{PagePtr, ThreadId};
 use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr};
 use crate::internal::alloc_debug_assert;
@@ -109,7 +109,7 @@ impl PagePtr {
     #[inline]
     pub(crate) unsafe fn associated_theap_peek<P: Pal>(self) -> Option<ThreadHeapPtr> {
         let theap = match unsafe { self.as_live().explicit_heap() } {
-            None => main_theap_tls_peek::<P>(),
+            None => default_theap_peek::<P>(),
             // SAFETY: a valid page's heap is live.
             Some(heap) => unsafe { HeapRef::new_unchecked(heap) }.theap_peek::<P>(),
         };
@@ -120,36 +120,14 @@ impl PagePtr {
     }
 }
 
+/// Returns the calling thread's initialized default (main-heap) thread heap
+/// without initializing it.
 #[inline]
-pub fn main_theap_tls_peek<P: Pal>() -> Option<ThreadHeapPtr> {
-    if P::HOSTED.lazy_main_slot_exists.is_some() {
-        // The default slot is cheaper than a lazy cold slot and usually holds
-        // the main heap's thread heap already.
-        // SAFETY: reads the current thread's default-heap slot.
-        if let Some(default) = ThreadHeapPtr::new(unsafe { default_theap_raw::<P>() }) {
-            // SAFETY: the slot holds null, the static empty sentinel, or a live
-            // current-thread heap whose header and heap pointer are valid.
-            if unsafe { default.as_ref().heap() }.is_some_and(HeapPtr::is_main) {
-                return Some(default);
-            }
-        }
-    }
-    ThreadHeapPtr::new(P::Tls::get::<{ ThreadSlot::THEAP_MAIN }>().cast())
-}
-
-#[inline]
-pub fn main_theap_tls_set<P: Pal>(theap: Option<ThreadHeapPtr>) {
-    let theap = theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr);
-    if let Some(main_slot_exists) = P::HOSTED.lazy_main_slot_exists
-        && !main_slot_exists()
-        // Nothing to clear, or `main_theap_tls_peek` finds it in the
-        // default slot: leave the cold slot uncreated.
-        // SAFETY: reads the current thread's default-heap slot.
-        && (theap.is_null() || ptr::eq(unsafe { default_theap_raw::<P>() }, theap))
-    {
-        return;
-    }
-    P::Tls::set::<{ ThreadSlot::THEAP_MAIN }>(theap.cast());
+pub(super) fn default_theap_peek<P: Pal>() -> Option<ThreadHeapPtr> {
+    // SAFETY: reads the current thread's default-heap slot.
+    let theap = ThreadHeapPtr::new(unsafe { default_theap_raw::<P>() })?;
+    // SAFETY: the slot holds the static empty sentinel or a live current-thread heap.
+    unsafe { theap.as_ref().is_initialized() }.then_some(theap)
 }
 
 #[inline]
@@ -163,32 +141,20 @@ pub(super) fn current_thread_id<P: Pal>() -> usize {
 
 impl ThreadHeapPtr {
     pub(crate) unsafe fn set_as_default<P: Pal>(self) {
-        let theap_old = ThreadHeapPtr::new(unsafe { default_theap_raw::<P>() });
         alloc_debug_assert!(
             unsafe { self.as_ref().tld_local().as_ref() }.thread_id() == 0
                 || unsafe { self.as_ref().tld_local().as_ref() }.thread_id()
                     == current_thread_id::<P>()
         );
         let new_heap = unsafe { self.as_ref().heap() };
+        alloc_debug_assert!(new_heap.is_none_or(crate::allocator::heap::HeapPtr::is_main));
         P::Tls::set::<{ ThreadSlot::THEAP_DEFAULT }>(self.as_ptr().cast());
 
-        if let Some(new_heap) = new_heap {
+        if new_heap.is_some() {
             // SAFETY: default thread-heap publication writes the validated local heap pointer into the selected TLS backend.
             unsafe {
                 P::Threads::exit_hook_arm(Some(self.as_non_null().cast()));
             };
-            if new_heap.is_main() {
-                main_theap_tls_set::<P>(Some(self));
-            } else if let Some(theap_old) = theap_old {
-                // Switching away from the main thread heap to another live default
-                // heap requires saving the main thread heap in `THEAP_MAIN`. Do not
-                // do this when clearing `THEAP_DEFAULT` to the empty sentinel on
-                // thread teardown, or lazy-key backends allocate `THEAP_MAIN`
-                // inside the exit destructor right before `theaps_done` clears it.
-                if unsafe { theap_old.as_ref().heap() }.is_some_and(HeapPtr::is_main) {
-                    main_theap_tls_set::<P>(Some(theap_old));
-                }
-            }
         }
     }
 }
@@ -205,17 +171,23 @@ pub unsafe fn theap_cached_set<P: Pal>(theap: Option<ThreadHeapPtr>) {
     P::Tls::set::<{ ThreadSlot::THEAP_CACHED }>(
         stored.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr).cast(),
     );
+    // If a dynamic TLS backend dropped the write (e.g. exhausted OS TLS slots),
+    // avoid leaking a reference count for a heap that was not stored.
+    let actual = unsafe { cached_theap::<P>() };
 
-    // SAFETY: TLS now holds the new live thread-heap pointer before its AcqRel
-    // increment. The caller retains the new heap's existing reference through
-    // this point, and the old TLS reference remains live until decremented.
-    // Preserve new incref before old decref; the latter is terminal, so `prev`
-    // is not accessed afterward.
+    // SAFETY: if TLS accepted `stored`, `theap` is live and its caller retains
+    // an existing reference through this point; `prev` stays live until
+    // decremented. Preserve new incref before old decref; the latter may be
+    // terminal, so `prev` is not accessed afterward.
     unsafe {
-        if let Some(theap) = theap {
+        if actual == stored
+            && let Some(theap) = theap
+        {
             theap.incref();
         }
-        if let Some(prev) = prev {
+        if actual != prev
+            && let Some(prev) = prev
+        {
             prev.decref::<P>();
         }
     }
@@ -224,6 +196,7 @@ pub unsafe fn theap_cached_set<P: Pal>(theap: Option<ThreadHeapPtr>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::allocator::heap::HeapPtr;
     use crate::test_pal::TestPal as P;
 
     /// Regression test: a cached empty sentinel (as on `INIT_AS_NULL = false`
@@ -233,31 +206,27 @@ mod tests {
     fn cached_empty_theap_does_not_match_heap_lookup() {
         let prev_cached = <P as Pal>::Tls::get::<{ ThreadSlot::THEAP_CACHED }>();
         let prev_default = <P as Pal>::Tls::get::<{ ThreadSlot::THEAP_DEFAULT }>();
-        let prev_main = <P as Pal>::Tls::get::<{ ThreadSlot::THEAP_MAIN }>();
         let empty = empty_theap();
         let main_heap = unsafe { HeapPtr::new_unchecked(super::super::HEAP_MAIN.as_ptr()) };
         // Build a thread-private `ThreadHeap` pointing at `heap_main` directly
-        // so `main_theap_safe`'s debug assertions pass without triggering
-        // OS init (works with any platform and under Miri on every target).
+        // so `default_theap_safe` returns it without triggering OS init.
         // SAFETY: `empty` is the static initialized sentinel.
         let mut local_main = unsafe { ptr::read(empty.as_ptr()) };
         let expected_main = unsafe { ThreadHeapPtr::new_unchecked(&raw mut local_main) };
         unsafe { expected_main.as_ref().set_heap(Some(main_heap)) };
         // Simulate `INIT_AS_NULL = false`: `THEAP_CACHED` holds `empty_theap`
-        // (non-null, with `.heap == null`) while `THEAP_MAIN` holds the thread's
-        // main-heap entry.
+        // (non-null, with `.heap == null`) while `THEAP_DEFAULT` holds the
+        // thread's main-heap entry.
         <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_CACHED }>(empty.as_ptr().cast());
-        <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_DEFAULT }>(ptr::null_mut());
-        <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_MAIN }>(expected_main.as_ptr().cast());
+        <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_DEFAULT }>(expected_main.as_ptr().cast());
 
         // SAFETY: `main_heap` asks for the main heap's thread heap;
-        // `THEAP_MAIN` holds `local_main` so `main_theap_safe` returns it
+        // `THEAP_DEFAULT` holds `local_main` so `default_theap_safe` returns it
         // directly without running OS init.
         let got = unsafe { HeapRef::new_unchecked(main_heap) }.theap_peek::<P>();
 
         <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_CACHED }>(prev_cached);
         <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_DEFAULT }>(prev_default);
-        <P as Pal>::Tls::set::<{ ThreadSlot::THEAP_MAIN }>(prev_main);
 
         assert_ne!(
             got,

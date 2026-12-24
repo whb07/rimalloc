@@ -12,9 +12,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
-use rimalloc_core::parts::{
-    ContextTls, FixedRegion, ManualExit, SpinLock, ThreadContext, ThreadContextSource,
-};
+use rimalloc_core::parts::{ContextTls, FixedRegion, SpinLock, ThreadContext, ThreadContextSource};
 use rimalloc_core::{
     Allocator, CommitOutcome, DecommitOutcome, Heap, LockWord, MemConfig, Memory, MemorySource,
     OptionDefaults, OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, RawLock, Services, Stats,
@@ -29,7 +27,7 @@ static LOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
 static MEMORY_CALLS: AtomicUsize = AtomicUsize::new(0);
 static SERVICE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-type InnerLock = SpinLock<ManualExit<embedder::StdYield>>;
+type InnerLock = SpinLock<embedder::StdThreads>;
 type InnerMemory = FixedRegion<ADDRESS_BASE, 28, { 2 << 20 }>;
 type InnerServices = embedder::PosixServices;
 
@@ -98,7 +96,7 @@ unsafe impl Services for CountingServices {
     fn abort() -> ! {
         InnerServices::abort()
     }
-    fn clock_now_ms() -> Option<i64> {
+    fn clock_now_ms() -> Option<u64> {
         SERVICE_CALLS.fetch_add(1, Ordering::Relaxed);
         InnerServices::clock_now_ms()
     }
@@ -133,7 +131,7 @@ unsafe impl Pal for KernelPal {
     type Tls = ContextTls<KernelCtx>;
     type Memory = CountingMemory;
     type Lock = CountingLock;
-    type Threads = ManualExit<embedder::StdYield>;
+    type Threads = embedder::StdThreads;
     type Services = CountingServices;
 }
 
@@ -249,9 +247,12 @@ fn small_arena_and_atomic_fast_paths() {
     let freed = atomically("try_free_atomic (foreign)", || unsafe {
         ALLOC.try_free_atomic(foreign)
     });
-    // Debug, padded and tracked builds decline a foreign block so that a
-    // failed publication leaves nothing half-recorded.
-    assert_eq!(freed, !cfg!(any(debug_assertions, feature = "secure")));
+    // Foreign blocks succeed lock-free in release, debug, and secure builds
+    // (only sanitizer/valgrind tracking declines them).
+    assert_eq!(
+        freed,
+        !cfg!(any(feature = "track-valgrind", feature = "track-asan"))
+    );
     to_owner.send(()).unwrap();
     owner.join().unwrap();
     assert!(

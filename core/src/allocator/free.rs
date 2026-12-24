@@ -23,7 +23,7 @@ use crate::allocator::config::{
     DEBUG_FREED_BYTE, ENCODE_FREELIST, INTPTR_SIZE, LARGE_MAX_OBJ_SIZE, MIB, PADDING_ENABLED,
     STATS_ENABLED,
 };
-use crate::allocator::init::{default_theap, thread_id};
+use crate::allocator::init::{default_theap_peek, thread_id};
 use crate::allocator::layout::AllocatedBlock;
 use crate::allocator::options::{self, error_message};
 use crate::allocator::os;
@@ -231,15 +231,12 @@ fn record_free_stat_sizes<P: Pal>(
         return;
     }
 
-    // SAFETY: the slot holds the calling thread's default thread heap or
-    // the empty sentinel, both readable; an initialized one is this
-    // thread's, and only this thread touches its statistics.
-    let theap = unsafe { default_theap::<P>() };
-    if !unsafe { theap.as_ref().is_initialized() } {
+    let Some(theap) = default_theap_peek::<P>() else {
         return;
-    }
+    };
 
-    // SAFETY: as above.
+    // SAFETY: an initialized default thread heap belongs exclusively to this
+    // thread, and only this thread touches its statistics.
     let stats = unsafe { theap.as_ref().stats() };
     if bsize.get() <= LARGE_MAX_OBJ_SIZE {
         stats.malloc_normal.decrease(bsize.get());

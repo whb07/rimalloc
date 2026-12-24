@@ -675,7 +675,7 @@ impl ForeignPage {
             unsafe { set_block_next_with_keys(page_ptr.ptr(), block, expected.head(), keys) };
             // SAFETY: the page is live until this push publishes the block.
             let pushed = model_step!(
-                unsafe { AtomicThreadFree::try_push(atomic_tf, expected, block) },
+                unsafe { AtomicThreadFree::try_push::<false>(atomic_tf, expected, block) },
                 |pushed| {
                     if let RemotePushResult::Published { previous, .. } = &pushed {
                         model_event!(Push, page_addr, block_index, !previous.is_owned());
@@ -731,7 +731,7 @@ impl ForeignPage {
         unsafe { set_block_next_with_keys(page_ptr.ptr(), block, expected.head(), keys) };
         // SAFETY: the page is live until this push publishes the block.
         let pushed = model_step!(
-            unsafe { AtomicThreadFree::try_push_strong(atomic_tf, expected, block) },
+            unsafe { AtomicThreadFree::try_push::<true>(atomic_tf, expected, block) },
             |pushed| {
                 if matches!(pushed, RemotePushResult::Published { .. }) {
                     model_event!(Push, page_addr, block_index, false);

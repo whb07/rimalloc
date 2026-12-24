@@ -209,74 +209,106 @@ fn decommit_failure_returns_err() {
 /// race other tests reading it.
 #[cfg(all(
     not(miri),
-    any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )
 ))]
 #[test]
 fn getenv_reports_too_long_present_and_missing() {
+    use core::ffi::CStr;
+
     const MARKER: &str = "RIMALLOC_TEST_GETENV_CHILD";
-    const NAME: &str = "RIMALLOC_TEST_LONG_ENV";
-    const EMPTY: &str = "RIMALLOC_TEST_EMPTY_ENV";
+    const CASES: [(&str, &CStr, usize, u8); 10] = [
+        ("RIMALLOC_TEST_ENV_0", c"rimalloc_test_env_0", 0, b'a'),
+        ("RIMALLOC_TEST_ENV_1", c"rimalloc_test_env_1", 1, b'b'),
+        ("RIMALLOC_TEST_ENV_64", c"rimalloc_test_env_64", 64, b'c'),
+        ("RIMALLOC_TEST_ENV_100", c"rimalloc_test_env_100", 100, b'x'),
+        ("RIMALLOC_TEST_ENV_127", c"rimalloc_test_env_127", 127, b'd'),
+        ("RIMALLOC_TEST_ENV_128", c"rimalloc_test_env_128", 128, b'e'),
+        ("RIMALLOC_TEST_ENV_129", c"rimalloc_test_env_129", 129, b'f'),
+        ("RIMALLOC_TEST_ENV_130", c"rimalloc_test_env_130", 130, b'g'),
+        ("RIMALLOC_TEST_ENV_256", c"rimalloc_test_env_256", 256, b'h'),
+        ("RIMALLOC_TEST_ENV_300", c"rimalloc_test_env_300", 300, b'y'),
+    ];
     if std::env::var_os(MARKER).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .env(MARKER, "1")
-            .env(NAME, "x".repeat(100))
-            .env(EMPTY, "")
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        cmd.env(MARKER, "1")
             .env_remove("RIMALLOC_TEST_UNSET_ENV")
             .args([
                 "--exact",
                 "pal::tests::getenv_reports_too_long_present_and_missing",
             ])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("spawn test child");
+            .stderr(std::process::Stdio::null());
+        for (upper, _, len, fill) in CASES {
+            cmd.env(
+                upper,
+                std::string::String::from_utf8(std::vec![fill; len]).unwrap(),
+            );
+        }
+        let status = cmd.status().expect("spawn test child");
         assert!(status.success(), "getenv child failed: {status}");
         return;
     }
-    let mut small = [0u8; 65];
-    assert_eq!(
-        <P as Pal>::Services::getenv(c"rimalloc_test_long_env", &mut small),
-        Err(())
-    );
-    assert_eq!(
-        <P as Pal>::Services::getenv(c"rimalloc_test_long_env", &mut []),
-        Err(())
-    );
-    assert_eq!(
-        <P as Pal>::Services::getenv(c"rimalloc_test_empty_env", &mut small),
-        Ok(Some(0))
-    );
-    assert_eq!(
-        <P as Pal>::Services::getenv(c"rimalloc_test_empty_env", &mut []),
-        Ok(Some(0))
-    );
+
+    let mut buf = [0u8; 320];
     assert_eq!(
         <P as Pal>::Services::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut []),
         Ok(None)
     );
-    rimalloc_core::conformance::check_getenv_case_insensitive::<<P as Pal>::Services>(
-        c"rimalloc_test_long_env",
-    )
-    .expect("case-insensitive getenv conformance");
+    assert_eq!(
+        <P as Pal>::Services::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut buf),
+        Ok(None)
+    );
+
+    for (upper, lower, len, fill) in CASES {
+        // Case-insensitive conformance across empty, small, 128/129 Windows
+        // scratch boundary, 256 conformance boundary, and >256 lengths.
+        rimalloc_core::conformance::check_getenv_case_insensitive::<<P as Pal>::Services>(lower)
+            .unwrap_or_else(|e| panic!("{upper} (len={len}): {e}"));
+
+        // Exact-fit buffer (no room for trailing NUL) must succeed and copy all bytes.
+        buf.fill(0xA5);
+        assert_eq!(
+            <P as Pal>::Services::getenv(lower, &mut buf[..len]),
+            Ok(Some(len)),
+            "{upper}: exact-fit buffer of {len} bytes failed"
+        );
+        assert!(buf[..len].iter().all(|&b| b == fill));
+        assert_eq!(buf[len], 0xA5, "{upper}: wrote past exact-fit slice");
+
+        // Oversized buffer (+1 byte) also succeeds with the exact byte count.
+        buf.fill(0x5A);
+        assert_eq!(
+            <P as Pal>::Services::getenv(lower, &mut buf[..=len]),
+            Ok(Some(len)),
+            "{upper}: len+1 buffer failed"
+        );
+        assert!(buf[..len].iter().all(|&b| b == fill));
+
+        // Undersized buffers (`&mut []` and `len - 1`) must return `Err(())` for non-empty values.
+        if len == 0 {
+            assert_eq!(<P as Pal>::Services::getenv(lower, &mut []), Ok(Some(0)));
+        } else {
+            assert_eq!(<P as Pal>::Services::getenv(lower, &mut []), Err(()));
+            assert_eq!(
+                <P as Pal>::Services::getenv(lower, &mut buf[..len - 1]),
+                Err(()),
+                "{upper}: len-1 buffer must return Err(())"
+            );
+        }
+    }
 
     // Child stderr is redirected to `/dev/null`, so verify non-empty
     // `write_stderr` reaches the OS write syscall without clobbering `errno`.
-    #[cfg(not(miri))]
+    #[cfg(all(unix, not(miri)))]
     {
         super::set_errno(42);
         <P as Pal>::Services::write_stderr(b"rimalloc stderr errno preservation probe\n");
         assert_eq!(super::get_errno(), 42);
     }
-
-    let mut fits = [0u8; 100];
-    assert_eq!(
-        <P as Pal>::Services::getenv(c"RIMALLOC_TEST_LONG_ENV", &mut fits),
-        Ok(Some(100))
-    );
-    assert!(fits.iter().all(|&b| b == b'x'));
-    assert_eq!(
-        <P as Pal>::Services::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut fits),
-        Ok(None)
-    );
 }
 
 #[test]

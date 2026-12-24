@@ -15,7 +15,7 @@ use crate::allocator::config::{BIN_COUNT, MAX_ARENAS, MIB};
 use crate::allocator::free::free;
 use crate::allocator::init::{
     default_theap_peek, default_theap_safe, heap_main, heap_main_stats, theap_cached_set,
-    thread_init, thread_is_initialized,
+    thread_init,
 };
 use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::os;
@@ -907,7 +907,7 @@ impl HeapRef<'_> {
         // local thread heap for `self` without initializing a new thread heap.
         // SAFETY: reading thread-initialization state and the current thread's
         // own `theap` for `self` is exclusively thread-local.
-        if unsafe { thread_is_initialized::<P>() }
+        if default_theap_peek::<P>().is_some()
             && let Some(theap) = self.theap_peek::<P>()
             && unsafe { theap.as_ref().is_initialized() && theap.as_ref().page_count() > 0 }
         {
@@ -950,10 +950,7 @@ impl HeapRef<'_> {
             );
             return None;
         }
-        let default_theap = default_theap_safe::<P>();
-        if !unsafe { default_theap.as_ref().is_initialized() } {
-            return None;
-        }
+        let default_theap = default_theap_safe::<P>()?;
         let Some(theap) =
             (unsafe { create_theap::<P>(self.ptr(), default_theap.as_ref().tld_local()) })
         else {
@@ -983,7 +980,7 @@ impl HeapRef<'_> {
     #[inline(never)]
     pub(crate) fn get_or_init_theap<P: Pal>(self) -> Option<ThreadHeapPtr> {
         let theap = if self.is_main() {
-            default_theap_safe::<P>()
+            default_theap_safe::<P>()?
         } else {
             let Some(key) = self.theap_key() else {
                 alloc_debug_assert!(false);

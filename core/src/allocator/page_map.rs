@@ -1216,9 +1216,9 @@ mod tests {
         use crate::allocator::init::tests::is_child_running;
         use crate::pal::{
             CommitOutcome, DecommitOutcome, MemConfig, Memory, MemorySource, OsAlloc,
-            OsAllocRequest, OsError, PageAccess, Pal,
+            OsAllocRequest, OsError, PageAccess,
         };
-        use crate::test_pal::{StdServices, TestCtx, TestThreads};
+        use crate::test_pal::TestPalWith;
 
         const TEST: &str = "allocator::page_map::tests::address_base_page_map_sizes_to_address_span_not_max_va_bits";
         if !is_child_running("RIMALLOC_TEST_SMALL_SPAN_CHILD", TEST, &[]) {
@@ -1261,14 +1261,7 @@ mod tests {
             }
         }
 
-        struct SmallSpanPal;
-        unsafe impl Pal for SmallSpanPal {
-            type Tls = crate::parts::ContextTls<TestCtx>;
-            type Memory = SmallSpanMemory;
-            type Lock = crate::parts::SpinLock<TestThreads>;
-            type Threads = TestThreads;
-            type Services = StdServices;
-        }
+        type SmallSpanPal = TestPalWith<SmallSpanMemory>;
 
         assert_eq!(
             super::address_bits::<SmallSpanPal>(),

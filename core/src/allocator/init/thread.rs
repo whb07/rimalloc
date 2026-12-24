@@ -16,8 +16,8 @@ use crate::internal::alloc_debug_assert;
 use crate::pal::{Pal, Threads as _, Tls as _};
 
 use super::{
-    MAIN_THREAD_ID, THEAP_MAIN, TLD_MAIN, default_theap, empty_theap, heap_main, heap_main_stats,
-    init_main_heap, is_main_thread_fast, thread_is_initialized,
+    MAIN_THREAD_ID, THEAP_MAIN, TLD_MAIN, default_theap, default_theap_peek, empty_theap,
+    heap_main, heap_main_stats, init_main_heap, is_main_thread_fast,
 };
 
 /// # Safety
@@ -244,48 +244,23 @@ impl TldPtr {
 }
 
 /// Return the allocator-managed default thread heap for the current thread,
-/// initializing its thread-local state when necessary. On initialization
-/// failure, the static empty sentinel is returned.
+/// initializing its thread-local state when necessary. Returns `None` if
+/// initialization failed (for example, OOM, dropped dynamic TLS writes, or
+/// after destructive process teardown).
 #[inline(never)]
-pub fn default_safe<P: Pal>() -> ThreadHeapPtr {
-    // SAFETY: the bootstrap TLS lookup tolerates unset dynamic keys/slots and
-    // normalizes a null current-thread value to the static empty sentinel; any
-    // nonnull TLS value is allocator-owned current-thread metadata.
-    let theap = unsafe { default_theap::<P>() };
-    // SAFETY: the allocator-owned TLS value is a static sentinel or live
-    // current-thread heap whose heap-pointer field is readable for this probe.
-    if unsafe { theap.as_ref().is_initialized() } {
-        return theap;
+pub fn default_safe<P: Pal>() -> Option<ThreadHeapPtr> {
+    if let Some(theap) = default_theap_peek::<P>() {
+        return Some(theap);
     }
     // Initialize this thread before repeating the allocator-owned TLS lookup.
     super::thread_init::<P>();
-    // SAFETY: initialization either published this thread's live default heap
-    // or left the static empty sentinel when no heap could be provided; the
-    // lookup reads only that current-thread slot.
-    let theap = unsafe { default_theap::<P>() };
-    // SAFETY: the post-initialization TLS value is either the live current-thread
-    // default heap or the static empty sentinel, and its heap-pointer field is
-    // readable for this assertion.
-    alloc_debug_assert!(
-        unsafe { theap.as_ref().is_initialized() } || theap == super::empty_theap()
-    );
-    theap
+    default_theap_peek::<P>()
 }
 
 #[inline(always)]
-pub(super) fn init_default<P: Pal>() -> Option<ThreadHeapPtr> {
-    if super::subproc::main_destroyed() {
-        return None;
-    }
-    // SAFETY: `process_init_inner` reaches this point after establishing the
-    // primitive and allocator TLS scaffolding, while `init` first completes
-    // process initialization. Both are the current thread's initialization
-    // epoch; the lookup returns live local metadata or the static empty sentinel.
-    let theap = unsafe { default_theap::<P>() };
-    // SAFETY: the TLS lookup returns live allocator metadata or the static
-    // sentinel, whose initialized heap-pointer field is readable for this probe.
-    if unsafe { theap.as_ref().is_initialized() } {
-        return Some(theap);
+pub(super) fn init_default<P: Pal>() {
+    if super::subproc::main_destroyed() || default_theap_peek::<P>().is_some() {
+        return;
     }
     // The statically allocated thread heap serves one thread lifetime: the
     // first one of the thread that initialized the process. Releasing it
@@ -307,7 +282,9 @@ pub(super) fn init_default<P: Pal>() -> Option<ThreadHeapPtr> {
     {
         (static_theap, None)
     } else {
-        let tld = tld_alloc_non_main::<P>()?;
+        let Some(tld) = tld_alloc_non_main::<P>() else {
+            return;
+        };
         // SAFETY: `tld_alloc_non_main` returned a fresh current-thread TLD
         // associated with the initialized main subproc, and `heap_main`
         // returns its live main heap. Process initialization keeps their policy,
@@ -321,7 +298,7 @@ pub(super) fn init_default<P: Pal>() -> Option<ThreadHeapPtr> {
             // no heap-list consumers. Roll back its initialized lock, subproc
             // thread count, and metadata backing exactly once.
             tld.free::<P>();
-            return None;
+            return;
         };
         (new_theap, Some(tld))
     };
@@ -333,7 +310,7 @@ pub(super) fn init_default<P: Pal>() -> Option<ThreadHeapPtr> {
     // TLS backends such as Android pthread keys or Windows expansion slots may
     // silently drop writes under slot exhaustion). On failure, roll back any
     // freshly allocated metadata so subsequent calls do not leak per-call TLDs.
-    if unsafe { default_theap::<P>() } != theap {
+    if default_theap_peek::<P>() != Some(theap) {
         // SAFETY: disarming the exit hook and tearing down the freshly created
         // non-static TLD/theap exclusively owned by this thread.
         unsafe {
@@ -343,9 +320,9 @@ pub(super) fn init_default<P: Pal>() -> Option<ThreadHeapPtr> {
                 tld.free::<P>();
             }
         }
-        return None;
+        return;
     }
-    Some(theap)
+    heap_main_stats::<P>().threads.increase(1);
 }
 
 /// Initialize allocator state for the current thread if necessary. Failure to
@@ -354,13 +331,5 @@ pub fn init<P: Pal>() {
     // SAFETY: process initialization owns its one-time global publication and
     // is valid to request from this current-thread initialization boundary.
     unsafe { super::process_init::<P>() };
-    // SAFETY: process initialization completed (or another initializer
-    // published it); the primitive/TLS query reads current-thread state.
-    if unsafe { thread_is_initialized::<P>() } {
-        return;
-    }
-    if init_default::<P>().is_none() {
-        return;
-    }
-    heap_main_stats::<P>().threads.increase(1);
+    init_default::<P>();
 }

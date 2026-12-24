@@ -12,10 +12,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
-use rimalloc_core::parts::{ContextTls, FixedRegion, SpinLock, ThreadContext, ThreadContextSource};
+use rimalloc_core::parts::{FixedRegion, SpinLock};
 use rimalloc_core::{
     Allocator, CommitOutcome, DecommitOutcome, Heap, LockWord, MemConfig, Memory, MemorySource,
-    OptionDefaults, OsAlloc, OsAllocRequest, OsError, PageAccess, Pal, RawLock, Services, Stats,
+    OptionDefaults, OsAlloc, OsAllocRequest, OsError, PageAccess, RawLock, Services, Stats,
 };
 
 #[path = "support/pal_embedder.rs"]
@@ -114,26 +114,7 @@ unsafe impl Services for CountingServices {
     }
 }
 
-struct KernelCtx;
-
-// SAFETY: each thread gets its own zeroed `ThreadContext` and runs
-// `thread_exit` from its pthread destructor.
-unsafe impl ThreadContextSource for KernelCtx {
-    fn current() -> NonNull<ThreadContext> {
-        embedder::thread_context(|| unsafe { ALLOC.thread_exit() })
-    }
-}
-
-struct KernelPal;
-
-// SAFETY: shipped parts behind counting wrappers, over POSIX thread contexts.
-unsafe impl Pal for KernelPal {
-    type Tls = ContextTls<KernelCtx>;
-    type Memory = CountingMemory;
-    type Lock = CountingLock;
-    type Threads = embedder::StdThreads;
-    type Services = CountingServices;
-}
+type KernelPal = embedder::PosixPal<CountingMemory, CountingServices, CountingLock>;
 
 static ALLOC: Allocator<KernelPal> = Allocator::new();
 

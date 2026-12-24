@@ -35,7 +35,7 @@ pub fn thread_id<P: Pal>() -> ThreadId {
 /// an initialized heap still requires validating that the value is not the
 /// empty sentinel, and the raw result does not extend any metadata lifetime.
 #[inline(always)]
-unsafe fn default_theap_raw<P: Pal>() -> *mut ThreadHeap {
+fn default_theap_raw<P: Pal>() -> *mut ThreadHeap {
     P::Tls::get::<{ ThreadSlot::THEAP_DEFAULT }>().cast()
 }
 
@@ -45,7 +45,7 @@ unsafe fn default_theap_raw<P: Pal>() -> *mut ThreadHeap {
 /// caller must treat the returned pointer as allocator-owned thread-local state.
 #[inline]
 pub unsafe fn default_theap<P: Pal>() -> ThreadHeapPtr {
-    let theap = unsafe { default_theap_raw::<P>() };
+    let theap = default_theap_raw::<P>();
     if P::Tls::INIT_AS_NULL {
         ThreadHeapPtr::new(theap).unwrap_or_else(empty_theap)
     } else {
@@ -55,13 +55,10 @@ pub unsafe fn default_theap<P: Pal>() -> ThreadHeapPtr {
     }
 }
 
-/// # Safety
-///
 /// Returns the current thread's cached thread heap: `None` or a heap when
-/// `INIT_AS_NULL`, otherwise a heap or the empty sentinel. The caller
-/// must treat the returned pointer as allocator-owned thread-local state.
+/// `INIT_AS_NULL`, otherwise a heap or the empty sentinel.
 #[inline]
-unsafe fn cached_theap<P: Pal>() -> Option<ThreadHeapPtr> {
+fn cached_theap<P: Pal>() -> Option<ThreadHeapPtr> {
     ThreadHeapPtr::new(P::Tls::get::<{ ThreadSlot::THEAP_CACHED }>().cast())
 }
 
@@ -71,15 +68,14 @@ unsafe fn cached_theap<P: Pal>() -> Option<ThreadHeapPtr> {
 /// thread.
 #[inline]
 pub unsafe fn thread_is_initialized<P: Pal>() -> bool {
-    ThreadHeapPtr::new(unsafe { default_theap_raw::<P>() })
-        .is_some_and(|theap| unsafe { theap.as_ref().is_initialized() })
+    default_theap_peek::<P>().is_some()
 }
 
 impl HeapRef<'_> {
     #[inline(always)]
     fn cached_theap<P: Pal>(self) -> Option<ThreadHeapPtr> {
+        let theap = cached_theap::<P>()?;
         // SAFETY: the cached thread heap, if any, is the calling thread's and live.
-        let theap = unsafe { cached_theap::<P>() }?;
         (unsafe { theap.as_ref().heap() } == Some(self.ptr())).then_some(theap)
     }
 
@@ -124,8 +120,7 @@ impl PagePtr {
 /// without initializing it.
 #[inline]
 pub(crate) fn default_theap_peek<P: Pal>() -> Option<ThreadHeapPtr> {
-    // SAFETY: reads the current thread's default-heap slot.
-    let theap = ThreadHeapPtr::new(unsafe { default_theap_raw::<P>() })?;
+    let theap = ThreadHeapPtr::new(default_theap_raw::<P>())?;
     // SAFETY: the slot holds the static empty sentinel or a live current-thread heap.
     unsafe { theap.as_ref().is_initialized() }.then_some(theap)
 }
@@ -176,7 +171,7 @@ pub(super) unsafe fn disarm_current_theap_tls<P: Pal>() {
 
 #[inline(never)]
 pub unsafe fn theap_cached_set<P: Pal>(theap: Option<ThreadHeapPtr>) {
-    let prev = unsafe { cached_theap::<P>() };
+    let prev = cached_theap::<P>();
     // A slot that starts at the empty sentinel never holds null, so clearing
     // it stores the sentinel.
     let stored = theap.or_else(|| (!P::Tls::INIT_AS_NULL).then(empty_theap));
@@ -188,7 +183,7 @@ pub unsafe fn theap_cached_set<P: Pal>(theap: Option<ThreadHeapPtr>) {
     );
     // If a dynamic TLS backend dropped the write (e.g. exhausted OS TLS slots),
     // avoid leaking a reference count for a heap that was not stored.
-    let actual = unsafe { cached_theap::<P>() };
+    let actual = cached_theap::<P>();
 
     // SAFETY: if TLS accepted `stored`, `theap` is live and its caller retains
     // an existing reference through this point; `prev` stays live until

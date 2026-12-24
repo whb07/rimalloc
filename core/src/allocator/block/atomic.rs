@@ -232,10 +232,16 @@ impl AtomicThreadFree {
     /// reference made here lives only for the exchange itself.
     ///
     /// # Safety
+    /// Attempt to push `block` onto the remote free stack. When `STRONG` is
+    /// `true`, uses a strong `compare_exchange` (single-shot `try_free_atomic`
+    /// so LL/SC targets do not fail spuriously); otherwise uses
+    /// `compare_exchange_weak` inside a retry loop.
+    ///
+    /// # Safety
     /// `this` must point to a live thread-free word until the exchange
     /// succeeds.
     #[inline(always)]
-    pub(crate) unsafe fn try_push(
+    pub(crate) unsafe fn try_push<const STRONG: bool>(
         this: *const Self,
         expected: ThreadFreeWord,
         block: BlockPtr,
@@ -246,53 +252,36 @@ impl AtomicThreadFree {
         // when the push claims an unowned abandoned page. Failure only reloads
         // the head to retry without dereferencing it, so `Relaxed` suffices.
         // SAFETY: the word is live until the exchange succeeds.
-        match unsafe { &(*this).0 }.compare_exchange_weak(
-            expected.raw(),
-            new_tf.raw(),
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
+        let atomic = unsafe { &(*this).0 };
+        let res = if STRONG {
+            atomic.compare_exchange(
+                expected.raw(),
+                new_tf.raw(),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+        } else {
+            atomic.compare_exchange_weak(
+                expected.raw(),
+                new_tf.raw(),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+        };
+        match res {
             Ok(_) => RemotePushResult::Published {
                 previous: expected,
                 head: PublishedRemoteHead(block),
             },
             Err(observed) => {
                 #[cfg(feature = "bench-diagnostics")]
-                bench_diagnostics::remote_free_cas_retry();
+                if !STRONG {
+                    bench_diagnostics::remote_free_cas_retry();
+                }
                 RemotePushResult::Retry {
                     observed: ThreadFreeWord::from_raw(observed),
                 }
             }
-        }
-    }
-
-    /// Single-shot strong compare-exchange variant of [`Self::try_push`] used
-    /// by lock-free `try_free_atomic` so LL/SC targets do not fail spuriously.
-    ///
-    /// # Safety
-    /// `this` must point to a live thread-free word until the exchange
-    /// succeeds.
-    #[inline(always)]
-    pub(crate) unsafe fn try_push_strong(
-        this: *const Self,
-        expected: ThreadFreeWord,
-        block: BlockPtr,
-    ) -> RemotePushResult {
-        let new_tf = ThreadFreeWord::from_parts(Some(block), ThreadFreeOwner::Owned);
-        // SAFETY: the word is live until the exchange succeeds.
-        match unsafe { &(*this).0 }.compare_exchange(
-            expected.raw(),
-            new_tf.raw(),
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => RemotePushResult::Published {
-                previous: expected,
-                head: PublishedRemoteHead(block),
-            },
-            Err(observed) => RemotePushResult::Retry {
-                observed: ThreadFreeWord::from_raw(observed),
-            },
         }
     }
 
@@ -489,7 +478,7 @@ mod tests {
         let field = unsafe { page.thread_free_cell() };
 
         let published = loop {
-            match unsafe { AtomicThreadFree::try_push(field, initial, block) } {
+            match unsafe { AtomicThreadFree::try_push::<false>(field, initial, block) } {
                 RemotePushResult::Published { previous, head } => {
                     assert_eq!(previous.raw(), initial.raw());
                     assert_eq!(head.head().as_ptr(), block.as_ptr());
@@ -523,7 +512,7 @@ mod tests {
         unsafe { page.init_thread_free(AtomicThreadFree::new(live)) };
         let field = unsafe { page.thread_free_cell() };
 
-        match unsafe { AtomicThreadFree::try_push(field, stale, block) } {
+        match unsafe { AtomicThreadFree::try_push::<false>(field, stale, block) } {
             RemotePushResult::Retry { observed } => assert_eq!(observed.raw(), live.raw()),
             RemotePushResult::Published { .. } => panic!("stale CAS must retry"),
         }

@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use crate::allocator::arena::ARENA_SLICE_SIZE;
 use crate::allocator::config::{GIB, KIB, MAX_VA_BITS, MIB};
 use crate::allocator::heap::Subproc;
-use crate::allocator::init::{default_theap, is_preloading, subproc_stats};
+use crate::allocator::init::{default_theap_peek, is_preloading, subproc_stats};
 use crate::allocator::memid::{
     CommittedBytes, InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes,
 };
@@ -478,14 +478,7 @@ unsafe fn aligned_hint<P: Pal>(try_alignment: usize, size: usize) -> Option<NonN
     if hint == 0 || hint > HINT_MAX {
         let mut init = HINT_BASE;
         if cfg!(feature = "secure") || cfg!(not(debug_assertions)) {
-            // SAFETY: the caller keeps the current thread's default heap live
-            // for this non-initializing lookup.
-            let theap = unsafe { default_theap::<P>() };
-            // SAFETY: the lookup returned the current default-heap slot, whose
-            // initialized-state field remains readable during this operation.
-            if !unsafe { theap.as_ref().is_initialized() } {
-                return None;
-            }
+            let theap = default_theap_peek::<P>()?;
             // SAFETY: the initialized default heap is current-thread owned and
             // remains live while its random state is advanced.
             let local = unsafe { ThreadHeapLocal::new_unchecked(&scope, theap) };

@@ -338,24 +338,6 @@ impl ThreadLocalKey {
         unsafe { Self::new_unchecked(key) }
     }
 
-    #[inline(never)]
-    fn store_expand<P: Pal>(self, val: ThreadHeapPtr) -> bool {
-        let idx = self.index();
-        // SAFETY: this slow entry holds the only current-thread view and consumes
-        // it through expansion before the TLS pointer can change.
-        let mut tls = match unsafe { CurrentThreadLocals::current_unchecked::<P>() }
-            .expand_to_include::<P>(idx)
-        {
-            Some(tls) => tls,
-            None => return false,
-        };
-        alloc_debug_assert!(tls.ptr.as_ptr() == thread_locals_ptr::<P>());
-        alloc_debug_assert!(idx.get() < tls.count());
-        let was_set = tls.try_set(self, val);
-        alloc_debug_assert!(was_set);
-        true
-    }
-
     /// Ensures this thread's slot array can store `self` without writing a value.
     #[inline(never)]
     pub(crate) fn reserve<P: Pal>(self) -> bool {
@@ -371,17 +353,21 @@ impl ThreadLocalKey {
 
     #[inline(never)]
     pub(crate) fn store<P: Pal>(self, val: ThreadHeapPtr) -> bool {
-        let was_set = {
-            // SAFETY: this entry creates the sole operation-scoped view of the
-            // current thread's stable TLS pointer.
-            let mut tls = unsafe { CurrentThreadLocals::current_unchecked::<P>() };
-            tls.try_set(self, val)
-        };
-        if was_set {
-            true
-        } else {
-            self.store_expand::<P>(val)
+        // SAFETY: this entry creates the sole operation-scoped view of the
+        // current thread's stable TLS pointer and consumes it on expansion.
+        let mut tls = unsafe { CurrentThreadLocals::current_unchecked::<P>() };
+        if tls.try_set(self, val) {
+            return true;
         }
+        let idx = self.index();
+        let Some(mut tls) = tls.expand_to_include::<P>(idx) else {
+            return false;
+        };
+        alloc_debug_assert!(tls.ptr.as_ptr() == thread_locals_ptr::<P>());
+        alloc_debug_assert!(idx.get() < tls.count());
+        let was_set = tls.try_set(self, val);
+        alloc_debug_assert!(was_set);
+        true
     }
 
     #[inline(never)]

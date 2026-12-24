@@ -6,7 +6,7 @@ use core::num::NonZeroUsize;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use rimalloc_core::{HostHooks, ThreadSlot};
+use rimalloc_core::ThreadSlot;
 
 std::thread_local! {
     static SLOTS: [Cell<*mut u8>; ThreadSlot::COUNT] =
@@ -15,8 +15,6 @@ std::thread_local! {
 }
 
 pub(crate) struct Tls;
-
-pub(crate) const HOOKS: HostHooks = HostHooks::NONE;
 
 // SAFETY: Miri `thread_local!` storage moves raw words without re-entering the
 // allocator; generated IDs start at 8 and step by 4 (unique, > 1, low 2 bits 0).

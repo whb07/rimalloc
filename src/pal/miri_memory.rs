@@ -11,11 +11,12 @@ use core::ptr::NonNull;
 use std::sync::Mutex;
 use std::vec::Vec;
 
-use super::Os;
 use rimalloc_core::{
     CommitOutcome, DecommitOutcome, MemConfig, Memory, MemorySource, OptionDefaults, OsAlloc,
     OsAllocRequest, OsError, PageAccess,
 };
+
+pub(crate) struct MiriMemory;
 
 const PAGE_SIZE: usize = 4096;
 
@@ -25,7 +26,7 @@ static LIVE: Mutex<Vec<(usize, Layout)>> = Mutex::new(Vec::new());
 
 // SAFETY: Miri allocations are exclusively owned, page-aligned, zeroed, and
 // tracked until `free` releases them.
-unsafe impl Memory for Os {
+unsafe impl Memory for MiriMemory {
     const SOURCE: MemorySource = MemorySource::Committed;
     const FOREIGN_POINTERS: bool = false;
     const ADDRESS_BASE: bool = false;
@@ -38,7 +39,7 @@ unsafe impl Memory for Os {
         MemConfig::new(
             PAGE_SIZE,
             PAGE_SIZE,
-            rimalloc_core::__raw::config::MAX_VA_BITS,
+            MemConfig::DEFAULT.virtual_address_bits(),
         )
         .with_can_decommit(true)
     }

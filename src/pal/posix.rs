@@ -91,7 +91,7 @@ pub(crate) fn mem_init_config() -> MemConfig {
     MemConfig::new(
         page_size,
         page_size,
-        rimalloc_core::__raw::config::MAX_VA_BITS,
+        MemConfig::DEFAULT.virtual_address_bits(),
     )
     .with_can_decommit(true)
     .with_overcommit(true)

@@ -258,9 +258,7 @@ unsafe fn process_init_inner<P: Pal>() {
             // `thread::init_default()` assigns the static `theap_main` when this
             // thread owns `tld_main`, or allocates an ordinary TLD/theap if
             // another thread claimed `init_main_heap()` first.
-            if !thread_is_initialized::<P>() && thread::init_default::<P>().is_some() {
-                heap_main_stats::<P>().threads.increase(1);
-            }
+            thread::init_default::<P>();
         }
     });
 }
@@ -381,6 +379,7 @@ pub unsafe fn process_done<P: Pal>() {
     unsafe {
         let destroy_on_exit = options::destroy_on_exit();
         if destroy_on_exit {
+            thread_local::thread_done::<P>();
             tls::disarm_current_theap_tls::<P>();
             thread_local::done::<P>();
             (P::HOSTED.remove_exit_hook)();
@@ -702,9 +701,9 @@ pub(crate) mod tests {
     fn reentrant_mem_config_aborts() {
         use crate::pal::{
             CommitOutcome, DecommitOutcome, MemConfig, Memory, MemorySource, OsAlloc,
-            OsAllocRequest, OsError, PageAccess, Pal,
+            OsAllocRequest, OsError, PageAccess,
         };
-        use crate::test_pal::{StdServices, TestCtx, TestThreads};
+        use crate::test_pal::TestPalWith;
         use std::os::unix::process::ExitStatusExt;
 
         struct ReentrantMemory;
@@ -750,15 +749,7 @@ pub(crate) mod tests {
             }
         }
 
-        struct ReentrantPal;
-        // SAFETY: isolated child process testing abort on reentrant `mem_config`.
-        unsafe impl Pal for ReentrantPal {
-            type Tls = crate::parts::ContextTls<TestCtx>;
-            type Memory = ReentrantMemory;
-            type Lock = crate::parts::SpinLock<TestThreads>;
-            type Threads = TestThreads;
-            type Services = StdServices;
-        }
+        type ReentrantPal = TestPalWith<ReentrantMemory>;
 
         const CHILD_ENV: &str = "RIMALLOC_TEST_REENTRANT_MEM_CONFIG_CHILD";
         const TEST: &str = "allocator::init::tests::reentrant_mem_config_aborts";
@@ -772,5 +763,93 @@ pub(crate) mod tests {
             .status()
             .expect("spawn child");
         assert_eq!(status.signal(), Some(libc::SIGABRT));
+    }
+
+    /// Regression: destructive `process_exit` must clear `ThreadSlot::THREAD_LOCALS`
+    /// before unmapping arenas, and subsequent `Allocator::allocate` / `Heap::new`
+    /// attempts must fail closed without writing any TLS slot (which would
+    /// re-allocate freed OS TLS keys/indices on Windows or Android).
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn destructive_process_exit_clears_thread_locals_and_post_destroy_calls_never_write_tls() {
+        use core::alloc::Layout;
+        use core::num::NonZeroUsize;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::pal::{Pal, ThreadSlot, Tls};
+        use crate::test_pal::{StdMemory, StdServices, TestThreads};
+        use crate::{Allocator, Heap};
+
+        static TLS_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+        struct CountingTls;
+        // SAFETY: delegates to `TestPal::Tls` while counting `Tls::set` calls.
+        unsafe impl Tls for CountingTls {
+            fn get<const SLOT: usize>() -> *mut u8 {
+                <P as Pal>::Tls::get::<SLOT>()
+            }
+            fn set<const SLOT: usize>(value: *mut u8) {
+                TLS_WRITES.fetch_add(1, Ordering::Relaxed);
+                <P as Pal>::Tls::set::<SLOT>(value);
+            }
+            fn thread_id() -> NonZeroUsize {
+                <P as Pal>::Tls::thread_id()
+            }
+        }
+
+        struct CountPal;
+        // SAFETY: isolated child process verifying destructive-teardown TLS hygiene.
+        unsafe impl Pal for CountPal {
+            type Tls = CountingTls;
+            type Memory = StdMemory;
+            type Lock = crate::parts::SpinLock<TestThreads>;
+            type Threads = TestThreads;
+            type Services = StdServices;
+        }
+
+        const TEST: &str = "allocator::init::tests::destructive_process_exit_clears_thread_locals_and_post_destroy_calls_never_write_tls";
+        if !is_child_running(
+            "RIMALLOC_TEST_DESTROY_TLS_CHILD",
+            TEST,
+            &[
+                ("RIMALLOC_DESTROY_ON_EXIT", "1"),
+                ("RIMALLOC_SHOW_ERRORS", "0"),
+            ],
+        ) {
+            return;
+        }
+
+        let alloc = Allocator::<CountPal>::new();
+        alloc.init();
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        let heap = Heap::<CountPal>::new().expect("heap before teardown");
+        let ptr = heap.allocate(layout).expect("heap alloc before teardown");
+        unsafe { heap.deallocate(ptr.cast(), layout) };
+        drop(heap);
+
+        assert!(
+            !CountingTls::get::<{ ThreadSlot::THREAD_LOCALS }>().is_null(),
+            "heap allocation must populate THREAD_LOCALS"
+        );
+
+        unsafe { alloc.process_exit() };
+
+        assert!(
+            CountingTls::get::<{ ThreadSlot::THREAD_LOCALS }>().is_null(),
+            "destructive process_exit must clear THREAD_LOCALS before unmapping arenas"
+        );
+        assert!(
+            CountingTls::get::<{ ThreadSlot::THEAP_CACHED }>().is_null(),
+            "destructive process_exit must clear THEAP_CACHED"
+        );
+
+        TLS_WRITES.store(0, Ordering::SeqCst);
+        assert!(alloc.allocate(layout).is_err());
+        assert!(Heap::<CountPal>::new().is_err());
+        assert_eq!(
+            TLS_WRITES.load(Ordering::SeqCst),
+            0,
+            "post-destroy allocate / Heap::new must fail closed without writing any TLS slot"
+        );
     }
 }

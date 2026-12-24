@@ -5,15 +5,15 @@ use core::ptr;
 
 #[cfg(any(unix, not(miri)))]
 use rimalloc_core::__raw::alloc::malloc;
-#[cfg(not(miri))]
-use rimalloc_core::__raw::alloc::realloc_with_usable;
 #[cfg(any(unix, not(miri), feature = "guarded"))]
 use rimalloc_core::__raw::free::free;
 #[cfg(any(unix, feature = "guarded"))]
 use rimalloc_core::__raw::testing::default_theap;
 #[cfg(unix)]
 use rimalloc_core::__raw::testing::empty_theap;
-#[cfg(any(unix, feature = "guarded"))]
+#[cfg(not(miri))]
+use rimalloc_core::__raw::testing::realloc_with_usable;
+#[cfg(unix)]
 use rimalloc_core::__raw::thread_heap::ThreadHeapPtr;
 #[cfg(unix)]
 use rimalloc_core::__raw::{alloc::zalloc, testing::calloc};
@@ -46,23 +46,30 @@ const SMALL_ENTRIES: [(&str, Entry, bool); 5] = [
     ),
 ];
 
+#[cfg(feature = "guarded")]
+unsafe fn set_guarded_sampler(min: usize, max: usize) {
+    unsafe {
+        *default_theap::<P>().as_ref().guarded_ptr() =
+            rimalloc_core::__raw::testing::GuardedSampler::from_clamped(min, max, 1, 1);
+    }
+}
+
 #[cfg(unix)]
 fn sentinel_state(theap: ThreadHeapPtr) -> [usize; 5] {
-    let raw = theap.as_ptr();
     unsafe {
         [
             theap
                 .as_ref()
                 .heap()
                 .map_or(0, |heap| heap.as_ptr() as usize),
-            ThreadHeapPtr::new_unchecked(raw).as_ref().generic_count() as usize,
+            theap.as_ref().generic_count() as usize,
             theap.as_ref().page_count(),
             theap
                 .as_ref()
                 .direct_page(rimalloc_core::__raw::testing::DirectBin::new_unchecked(1))
                 .as_ptr() as usize,
             #[cfg(feature = "guarded")]
-            (*ThreadHeapPtr::new_unchecked(raw).as_ref().guarded_ptr()).sample_count(),
+            (*theap.as_ref().guarded_ptr()).sample_count(),
             #[cfg(not(feature = "guarded"))]
             0,
         ]
@@ -254,9 +261,7 @@ fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
     let _options = rimalloc_core::__raw::testing::OptionOverrides::<P>::lock();
     std::thread::spawn(|| unsafe {
         rimalloc_core::__raw::testing::thread_init::<P>();
-        let theap = default_theap::<P>().as_ptr();
-        *ThreadHeapPtr::new_unchecked(theap).as_ref().guarded_ptr() =
-            rimalloc_core::__raw::testing::GuardedSampler::from_clamped(1, 131_072, 1, 1);
+        set_guarded_sampler(1, 131_072);
 
         let mut seed = 0x5EED_60A4_D00Du64;
         let mut next_u64 = || {
@@ -331,9 +336,7 @@ fn guarded_sampling_skips_the_inner_allocation_of_an_over_aligned_request() {
     let _options = rimalloc_core::__raw::testing::OptionOverrides::<P>::lock();
     std::thread::spawn(|| unsafe {
         rimalloc_core::__raw::testing::thread_init::<P>();
-        let theap = default_theap::<P>().as_ptr();
-        *ThreadHeapPtr::new_unchecked(theap).as_ref().guarded_ptr() =
-            rimalloc_core::__raw::testing::GuardedSampler::from_clamped(4150, 131_072, 1, 1);
+        set_guarded_sampler(4150, 131_072);
 
         let layout = Layout::from_size_align(4100, 64).unwrap();
         for _ in 0..8 {
@@ -360,9 +363,7 @@ fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
     );
     std::thread::spawn(|| unsafe {
         rimalloc_core::__raw::testing::thread_init::<P>();
-        let theap = default_theap::<P>().as_ptr();
-        *ThreadHeapPtr::new_unchecked(theap).as_ref().guarded_ptr() =
-            rimalloc_core::__raw::testing::GuardedSampler::from_clamped(1, 4096, 1, 1);
+        set_guarded_sampler(1, 4096);
 
         for &(size, align) in &[(12usize, 8usize), (17, 16), (19, 4), (25, 8)] {
             let layout = Layout::from_size_align(size, align).unwrap();
@@ -458,15 +459,7 @@ fn guarded_zeroed_realloc_returns_zeros_and_large_guarded_places_guard_page_tigh
     std::thread::spawn(|| unsafe {
         let mut options = rimalloc_core::__raw::testing::OptionOverrides::<P>::lock();
         rimalloc_core::__raw::testing::thread_init::<P>();
-        let theap = default_theap::<P>().as_ptr();
-
-        *ThreadHeapPtr::new_unchecked(theap).as_ref().guarded_ptr() =
-            rimalloc_core::__raw::testing::GuardedSampler::from_clamped(
-                16_384,
-                4 * 1024 * 1024,
-                1,
-                1,
-            );
+        set_guarded_sampler(16_384, 4 * 1024 * 1024);
         for &target_size in &[22_000usize, 115_000, 215_000] {
             let old_layout = Layout::from_size_align(64, 8).unwrap();
             let new_layout = Layout::from_size_align(target_size, 8).unwrap();
@@ -520,15 +513,13 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
     std::thread::spawn(|| unsafe {
         let mut options = rimalloc_core::__raw::testing::OptionOverrides::<P>::lock();
         rimalloc_core::__raw::testing::thread_init::<P>();
-        let theap = default_theap::<P>().as_ptr();
 
         for precise in [false, true] {
             options.set_enabled(
                 rimalloc_core::__raw::testing::OptionId::GuardedPrecise,
                 precise,
             );
-            *ThreadHeapPtr::new_unchecked(theap).as_ref().guarded_ptr() =
-                rimalloc_core::__raw::testing::GuardedSampler::from_clamped(0, 64 * 1024, 1, 1);
+            set_guarded_sampler(0, 64 * 1024);
 
             let mut rng = StdRng::seed_from_u64(0x60A8_0001 ^ u64::from(precise));
             let alignments = [1usize, 2, 4, 8, 16, 32, 64, 128, 256, 4096];
@@ -602,14 +593,7 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
 fn guarded_huge_zeroed_realloc_stays_within_page_map_registration() {
     let result = std::thread::spawn(|| unsafe {
         rimalloc_core::__raw::testing::thread_init::<P>();
-        let theap = default_theap::<P>().as_ptr();
-        *ThreadHeapPtr::new_unchecked(theap).as_ref().guarded_ptr() =
-            rimalloc_core::__raw::testing::GuardedSampler::from_clamped(
-                0,
-                64 * rimalloc_core::__raw::config::MIB,
-                1,
-                1,
-            );
+        set_guarded_sampler(0, 64 * rimalloc_core::__raw::config::MIB);
 
         let huge_size = 32 * rimalloc_core::__raw::config::MIB;
 

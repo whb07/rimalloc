@@ -85,8 +85,8 @@ pub use pal::{HostHooks, ProcessInfo};
 pub mod __raw {
     pub mod alloc {
         pub use crate::allocator::alloc::{
-            AllocResult, alloc_with_usable, malloc, realloc, realloc_with_usable, recalloc,
-            report_calloc_mul_overflow, try_expand_in_place, zalloc,
+            AllocResult, alloc_with_usable, malloc, realloc, recalloc, report_calloc_mul_overflow,
+            try_expand_in_place, zalloc,
         };
         pub use crate::api::{alloc_routed, realloc_in};
 
@@ -119,8 +119,8 @@ pub mod __raw {
 
     pub mod config {
         pub use crate::allocator::config::{
-            ENCODE_FREELIST, INTPTR_SIZE, MAX_VA_BITS, MIB, PADDING_ENABLED, PAGE_FLAG_MASK,
-            SMALL_SIZE_MAX, STATS_ENABLED,
+            ENCODE_FREELIST, INTPTR_SIZE, MIB, PADDING_ENABLED, PAGE_FLAG_MASK, SMALL_SIZE_MAX,
+            STATS_ENABLED,
         };
     }
 
@@ -195,7 +195,7 @@ pub mod __raw {
         #[cfg(feature = "guarded")]
         pub use crate::allocator::alloc::GuardedSampler;
         pub use crate::allocator::alloc::aligned::realloc_aligned_with_usable;
-        pub use crate::allocator::alloc::calloc;
+        pub use crate::allocator::alloc::{calloc, realloc_with_usable};
         pub use crate::allocator::arena::{THP_ARENA_THRESHOLD, thp_armed};
         #[cfg(feature = "bench-diagnostics")]
         pub use crate::allocator::bench_diagnostics::{COUNTER_COUNT, PageBatchKind};

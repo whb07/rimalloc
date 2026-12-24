@@ -2,9 +2,6 @@
 //! storage defined in assembly (in `pthread` keys on bionic), and the C
 //! library for everything else.
 
-#[cfg(miri)]
-#[path = "../miri_memory.rs"]
-mod miri_memory;
 #[path = "../posix.rs"]
 mod posix;
 #[path = "../sys/linux.rs"]
@@ -14,9 +11,6 @@ pub(crate) mod sys;
 mod tls;
 #[cfg(all(not(miri), target_os = "android"))]
 #[path = "../tls/pthread_key.rs"]
-mod tls;
-#[cfg(miri)]
-#[path = "../tls/std_tls.rs"]
 mod tls;
 
 #[cfg(target_os = "android")]
@@ -38,9 +32,8 @@ use crate::pal::cpu_nodes::CpuNodeCache;
 use rimalloc_core::__raw::config::MIB;
 #[cfg(all(target_os = "linux", not(miri)))]
 use rimalloc_core::__raw::stack_str::StackStr;
+#[cfg(not(miri))]
 use rimalloc_core::HostHooks;
-#[cfg(miri)]
-use rimalloc_core::parts::SpinLock;
 #[cfg(not(miri))]
 use rimalloc_core::parts::WaitLock;
 #[cfg(not(miri))]
@@ -61,40 +54,22 @@ pub(crate) use sys::{EINVAL, ENOMEM};
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
 
-pub(crate) struct HostPal;
-
-// SAFETY: composes Linux/Android ELF/pthread TLS, POSIX/Miri memory, futex
-// WaitLock (SpinLock under Miri), POSIX threads, and Linux services.
-unsafe impl rimalloc_core::Pal for HostPal {
-    type Tls = tls::Tls;
-    type Memory = Os;
-    #[cfg(not(miri))]
-    type Lock = WaitLock<posix::SysWait>;
-    #[cfg(miri)]
-    type Lock = SpinLock<Os>;
-    type Threads = Os;
-    type Services = Os;
-    const SIMD_ZERO: bool = true;
-    const HOSTED: HostHooks = HostHooks {
-        #[cfg(all(target_arch = "aarch64", target_feature = "lse", not(miri)))]
-        missing_cpu_feature,
-        #[cfg(not(miri))]
-        remove_exit_hook: posix::remove_exit_hook,
-        #[cfg(not(miri))]
-        process_info: posix::process_info_kib,
-        #[cfg(all(target_env = "gnu", not(miri)))]
-        register_fork_handlers,
-        #[cfg(not(any(target_env = "gnu", miri)))]
-        register_fork_handlers: posix::register_fork_handlers,
-        ..tls::HOOKS
-    };
-
-    #[inline(always)]
-    unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
-        // SAFETY: forwarded from this function's contract.
-        unsafe { super::copy(dst, src, n) };
-    }
-}
+#[cfg(not(miri))]
+pub(crate) type Tls = tls::Tls;
+#[cfg(not(miri))]
+pub(crate) type Lock = WaitLock<posix::SysWait>;
+#[cfg(not(miri))]
+pub(crate) const HOSTED: HostHooks = HostHooks {
+    #[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
+    missing_cpu_feature,
+    remove_exit_hook: posix::remove_exit_hook,
+    process_info: posix::process_info_kib,
+    #[cfg(target_env = "gnu")]
+    register_fork_handlers,
+    #[cfg(not(target_env = "gnu"))]
+    register_fork_handlers: posix::register_fork_handlers,
+    ..tls::HOOKS
+};
 
 #[cfg(not(miri))]
 const LARGE_PAGE_SIZE: usize = 2 * MIB;

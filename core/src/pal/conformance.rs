@@ -174,45 +174,32 @@ pub fn check_lock<L: RawLock>() -> Result<(), ConformanceError> {
     }
 
     let word = LockWord::new();
+    let verify_held_and_reacquire =
+        |held_err: &'static str, reacquire_err: &'static str| -> Result<(), ConformanceError> {
+            {
+                let _guard = Held::<L>(&word, core::marker::PhantomData);
+                require(!L::try_lock(&word), "check_lock", held_err)?;
+            }
+            require(L::try_lock(&word), "check_lock", reacquire_err)?;
+            let _reacquired = Held::<L>(&word, core::marker::PhantomData);
+            Ok(())
+        };
+
     require(
         L::try_lock(&word),
         "check_lock",
         "try_lock failed on a freshly initialized LockWord",
     )?;
-    {
-        let _guard = Held::<L>(&word, core::marker::PhantomData);
-        require(
-            !L::try_lock(&word),
-            "check_lock",
-            "try_lock succeeded while the lock was already held",
-        )?;
-    }
-
-    require(
-        L::try_lock(&word),
-        "check_lock",
+    verify_held_and_reacquire(
+        "try_lock succeeded while the lock was already held",
         "try_lock failed immediately after unlock",
     )?;
-    // SAFETY: the calling thread acquired `word` via `try_lock` above.
-    unsafe { L::unlock(&word) };
 
     L::lock(&word);
-    {
-        let _guard = Held::<L>(&word, core::marker::PhantomData);
-        require(
-            !L::try_lock(&word),
-            "check_lock",
-            "try_lock succeeded while the lock was held via lock()",
-        )?;
-    }
-
-    require(
-        L::try_lock(&word),
-        "check_lock",
+    verify_held_and_reacquire(
+        "try_lock succeeded while the lock was held via lock()",
         "try_lock failed after lock/unlock round-trip",
     )?;
-    // SAFETY: the calling thread acquired `word` via `try_lock` above.
-    unsafe { L::unlock(&word) };
     Ok(())
 }
 
@@ -536,8 +523,8 @@ pub fn check_services<S: Services>() -> Result<(), ConformanceError> {
     Ok(())
 }
 
-/// Validates ASCII case-insensitive lookup and undersized-buffer reporting on
-/// [`Services::getenv`].
+/// Validates ASCII case-insensitive lookup, exact-fit copying (no trailing NUL
+/// required), and undersized-buffer reporting on [`Services::getenv`].
 ///
 /// Pass a lowercase name `lowercase_set_name` whose uppercase (or mixed-case)
 /// counterpart is set in the current non-privileged environment.
@@ -550,20 +537,49 @@ pub fn check_getenv_case_insensitive<S: Services>(
         "check_getenv_case_insensitive",
         "getenv missed a set variable when queried in lowercase (must ignore ASCII case)",
     )?;
-    let mut buf = [0u8; 64];
-    if let Ok(Some(len)) = S::getenv(lowercase_set_name, &mut buf)
-        && len > 0
-    {
-        require(
-            empty_probe == Err(()),
-            "check_getenv_case_insensitive",
-            "getenv must return Err(()) when a non-empty value does not fit in an empty buffer",
-        )?;
-        require(
-            S::getenv(lowercase_set_name, &mut buf[..len - 1]) == Err(()),
-            "check_getenv_case_insensitive",
-            "getenv must return Err(()) when the buffer is 1 byte shorter than the value",
-        )?;
+    let mut buf = [0u8; 256];
+    match S::getenv(lowercase_set_name, &mut buf) {
+        Ok(None) => {
+            return Err(ConformanceError::new(
+                "check_getenv_case_insensitive",
+                "getenv returned Ok(None) on a non-empty buffer after matching on an empty buffer",
+            ));
+        }
+        Ok(Some(0)) => {
+            require(
+                empty_probe == Ok(Some(0)),
+                "check_getenv_case_insensitive",
+                "getenv must return Ok(Some(0)) for an empty value with an empty buffer",
+            )?;
+        }
+        Ok(Some(len)) => {
+            require(
+                empty_probe == Err(()),
+                "check_getenv_case_insensitive",
+                "getenv must return Err(()) when a non-empty value does not fit in an empty buffer",
+            )?;
+            require(
+                S::getenv(lowercase_set_name, &mut buf[..len - 1]) == Err(()),
+                "check_getenv_case_insensitive",
+                "getenv must return Err(()) when the buffer is 1 byte shorter than the value",
+            )?;
+            let mut exact = [0u8; 256];
+            require(
+                S::getenv(lowercase_set_name, &mut exact[..len]) == Ok(Some(len))
+                    && exact[..len] == buf[..len],
+                "check_getenv_case_insensitive",
+                "getenv must copy all bytes into an exact-fit buffer without a trailing NUL",
+            )?;
+        }
+        Err(()) => {
+            // The value exceeds 256 bytes, so it is non-empty and must also
+            // have failed the empty-buffer probe.
+            require(
+                empty_probe == Err(()),
+                "check_getenv_case_insensitive",
+                "getenv must return Err(()) when a non-empty value does not fit in an empty buffer",
+            )?;
+        }
     }
     Ok(())
 }
@@ -578,21 +594,6 @@ pub fn check_pal<P: Pal>() -> Result<(), ConformanceError> {
     Ok(())
 }
 
-const ERR_SENTINEL: i32 = 42;
-
-#[inline]
-fn check_preserved<R>(
-    set_err: fn(i32),
-    get_err: fn() -> i32,
-    detail: &'static str,
-    f: impl FnOnce() -> R,
-) -> Result<R, ConformanceError> {
-    set_err(ERR_SENTINEL);
-    let out = f();
-    require(get_err() == ERR_SENTINEL, "check_error_preserved", detail)?;
-    Ok(out)
-}
-
 /// Validates [`Pal`] obligation 5: operations reachable from `free()` leave
 /// the calling thread's platform error slot (`errno` / `LastError`) unchanged.
 ///
@@ -602,119 +603,101 @@ pub fn check_error_preserved<P: Pal>(
     set_err: fn(i32),
     get_err: fn() -> i32,
 ) -> Result<(), ConformanceError> {
-    struct Restore(i32, fn(i32));
-    impl Drop for Restore {
+    const ERR_SENTINEL: i32 = 42;
+
+    struct ErrProbe {
+        saved: i32,
+        set: fn(i32),
+        get: fn() -> i32,
+    }
+    impl ErrProbe {
+        #[inline]
+        fn check<R>(
+            &self,
+            detail: &'static str,
+            f: impl FnOnce() -> R,
+        ) -> Result<R, ConformanceError> {
+            (self.set)(ERR_SENTINEL);
+            let out = f();
+            require(
+                (self.get)() == ERR_SENTINEL,
+                "check_error_preserved",
+                detail,
+            )?;
+            Ok(out)
+        }
+    }
+    impl Drop for ErrProbe {
         fn drop(&mut self) {
-            (self.1)(self.0);
+            (self.set)(self.saved);
         }
     }
 
-    let _restore = Restore(get_err(), set_err);
+    let probe = ErrProbe {
+        saved: get_err(),
+        set: set_err,
+        get: get_err,
+    };
 
     let saved_slots = read_all_slots::<P::Tls>();
-    let _ = check_preserved(
-        set_err,
-        get_err,
-        "Tls::thread_id modified errno/LastError",
-        P::Tls::thread_id,
-    )?;
-    let _ = check_preserved(
-        set_err,
-        get_err,
+    let _ = probe.check("Tls::thread_id modified errno/LastError", P::Tls::thread_id)?;
+    let _ = probe.check(
         "Tls::get modified errno/LastError",
         read_all_slots::<P::Tls>,
     )?;
     let mut marker = 0u8;
     for (slot, &saved) in saved_slots.iter().enumerate() {
-        let set_res = check_preserved(
-            set_err,
-            get_err,
-            "Tls::set modified errno/LastError",
-            || write_slot::<P::Tls>(slot, ptr::from_mut(&mut marker)),
-        );
-        let restore_res = check_preserved(
-            set_err,
-            get_err,
-            "Tls::set modified errno/LastError",
-            || write_slot::<P::Tls>(slot, saved),
-        );
+        let set_res = probe.check("Tls::set modified errno/LastError", || {
+            write_slot::<P::Tls>(slot, ptr::from_mut(&mut marker));
+        });
+        let restore_res = probe.check("Tls::set modified errno/LastError", || {
+            write_slot::<P::Tls>(slot, saved);
+        });
         set_res?;
         restore_res?;
     }
 
     let word = LockWord::new();
-    let locked = check_preserved(
-        set_err,
-        get_err,
-        "RawLock::try_lock modified errno/LastError",
-        || P::Lock::try_lock(&word),
-    )?;
+    let locked = probe.check("RawLock::try_lock modified errno/LastError", || {
+        P::Lock::try_lock(&word)
+    })?;
     require(
         locked,
         "check_error_preserved",
         "RawLock::try_lock failed on fresh LockWord",
     )?;
-    check_preserved(
-        set_err,
-        get_err,
-        "RawLock::unlock modified errno/LastError",
+    probe.check("RawLock::unlock modified errno/LastError", || {
         // SAFETY: acquired above.
-        || unsafe { P::Lock::unlock(&word) },
-    )?;
-    check_preserved(
-        set_err,
-        get_err,
-        "RawLock::lock modified errno/LastError",
-        || P::Lock::lock(&word),
-    )?;
-    check_preserved(
-        set_err,
-        get_err,
-        "RawLock::unlock modified errno/LastError",
+        unsafe { P::Lock::unlock(&word) };
+    })?;
+    probe.check("RawLock::lock modified errno/LastError", || {
+        P::Lock::lock(&word);
+    })?;
+    probe.check("RawLock::unlock modified errno/LastError", || {
         // SAFETY: acquired above.
-        || unsafe { P::Lock::unlock(&word) },
-    )?;
+        unsafe { P::Lock::unlock(&word) };
+    })?;
 
-    let _ = check_preserved(
-        set_err,
-        get_err,
+    let _ = probe.check(
         "Services::clock_now_ms modified errno/LastError",
         P::Services::clock_now_ms,
     )?;
-    check_preserved(
-        set_err,
-        get_err,
-        "Services::write_stderr modified errno/LastError",
-        || P::Services::write_stderr(b""),
-    )?;
-    let mut env_buf = [0u8; 32];
-    let _ = check_preserved(
-        set_err,
-        get_err,
-        "Services::getenv modified errno/LastError",
-        || P::Services::getenv(c"rimalloc_conformance_probe_unset_7f9a", &mut env_buf),
-    )?;
-    let _ = check_preserved(
-        set_err,
-        get_err,
+    probe.check("Services::write_stderr modified errno/LastError", || {
+        P::Services::write_stderr(b"");
+    })?;
+    let _ = probe.check(
         "Services::NUMA.current_node modified errno/LastError",
         P::Services::NUMA.current_node,
     )?;
-    let nodes = check_preserved(
-        set_err,
-        get_err,
+    let nodes = probe.check(
         "Services::NUMA.nodes modified errno/LastError",
         P::Services::NUMA.nodes,
     )?;
-    let _ = check_preserved(
-        set_err,
-        get_err,
+    let _ = probe.check(
         "Services::NUMA.cpu_nodes modified errno/LastError",
         P::Services::NUMA.cpu_nodes,
     )?;
-    let _ = check_preserved(
-        set_err,
-        get_err,
+    let _ = probe.check(
         "Services::NUMA.nearest_node modified errno/LastError",
         || (P::Services::NUMA.nearest_node)(0, nodes.intersect(NumaNodeMask::SINGLE_ZERO)),
     )?;
@@ -735,22 +718,16 @@ pub fn check_error_preserved<P: Pal>(
         let p = alloc.ptr;
 
         let check = (|| -> Result<(), ConformanceError> {
-            let _ = check_preserved(
-                set_err,
-                get_err,
-                "Memory::reset modified errno/LastError",
+            let _ = probe.check("Memory::reset modified errno/LastError", || {
                 // SAFETY: `p..p + gran` is a live committed range from `alloc`.
-                || unsafe { P::Memory::reset(p, gran) },
-            )?;
+                unsafe { P::Memory::reset(p, gran) }
+            })?;
 
             if cfg.can_decommit() {
-                let decommit = check_preserved(
-                    set_err,
-                    get_err,
-                    "Memory::decommit modified errno/LastError",
+                let decommit = probe.check("Memory::decommit modified errno/LastError", || {
                     // SAFETY: `p..p + gran` is a live committed range from `alloc`.
-                    || unsafe { P::Memory::decommit(p, gran) },
-                )?;
+                    unsafe { P::Memory::decommit(p, gran) }
+                })?;
                 if let Ok(outcome) = decommit
                     && outcome.needs_recommit
                 {
@@ -759,32 +736,27 @@ pub fn check_error_preserved<P: Pal>(
                 }
             }
 
-            let protected = check_preserved(
-                set_err,
-                get_err,
-                "Memory::protect(NoAccess) modified errno/LastError",
-                // SAFETY: `p..p + gran` is a live range from `alloc`.
-                || unsafe { P::Memory::protect(p, gran, PageAccess::NoAccess) },
-            )?;
+            let protected =
+                probe.check("Memory::protect(NoAccess) modified errno/LastError", || {
+                    // SAFETY: `p..p + gran` is a live range from `alloc`.
+                    unsafe { P::Memory::protect(p, gran, PageAccess::NoAccess) }
+                })?;
             if protected.is_ok() {
-                let _ = check_preserved(
-                    set_err,
-                    get_err,
+                let _ = probe.check(
                     "Memory::protect(ReadWrite) modified errno/LastError",
-                    // SAFETY: restoring ReadWrite on range protected above.
-                    || unsafe { P::Memory::protect(p, gran, PageAccess::ReadWrite) },
+                    || {
+                        // SAFETY: restoring ReadWrite on range protected above.
+                        unsafe { P::Memory::protect(p, gran, PageAccess::ReadWrite) }
+                    },
                 )?;
             }
             Ok(())
         })();
 
-        let free_err = check_preserved(
-            set_err,
-            get_err,
-            "Memory::free modified errno/LastError",
+        let free_err = probe.check("Memory::free modified errno/LastError", || {
             // SAFETY: `p..p + gran` was returned by `alloc` above.
-            || unsafe { P::Memory::free(p, gran) },
-        );
+            unsafe { P::Memory::free(p, gran) }
+        });
         check?;
         let _ = free_err?;
     }

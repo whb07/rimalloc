@@ -4,18 +4,12 @@
 #[cfg(not(miri))]
 #[path = "../lock/unfair.rs"]
 mod lock;
-#[cfg(miri)]
-#[path = "../miri_memory.rs"]
-mod miri_memory;
 #[path = "../posix.rs"]
 mod posix;
 #[path = "../sys/apple.rs"]
 pub(crate) mod sys;
 #[cfg(not(miri))]
 #[path = "../tls/darwin_tsd.rs"]
-mod tls;
-#[cfg(miri)]
-#[path = "../tls/std_tls.rs"]
 mod tls;
 
 use core::ffi::CStr;
@@ -24,12 +18,9 @@ use core::ffi::{c_int, c_void};
 #[cfg(not(miri))]
 use core::ptr::NonNull;
 
-use rimalloc_core::HostHooks;
-#[cfg(miri)]
-use rimalloc_core::parts::SpinLock;
 #[cfg(not(miri))]
 use rimalloc_core::{
-    CommitOutcome, DecommitOutcome, MemConfig, MemorySource, OptionDefaults, OsAlloc,
+    CommitOutcome, DecommitOutcome, HostHooks, MemConfig, MemorySource, OptionDefaults, OsAlloc,
     OsAllocRequest, OsError, PageAccess, ProcessInfo,
 };
 
@@ -43,38 +34,20 @@ pub(crate) use sys::{EINVAL, ENOMEM};
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
 
-pub(crate) struct HostPal;
-
-// SAFETY: composes Darwin TSD TLS, POSIX/Miri memory, os_unfair_lock (SpinLock
-// under Miri), POSIX threads, and libSystem services.
-unsafe impl rimalloc_core::Pal for HostPal {
-    type Tls = tls::Tls;
-    type Memory = Os;
-    #[cfg(not(miri))]
-    type Lock = lock::Lock;
-    #[cfg(miri)]
-    type Lock = SpinLock<Os>;
-    type Threads = Os;
-    type Services = Os;
-    const SIMD_ZERO: bool = true;
-    const HOSTED: HostHooks = HostHooks {
-        random_after_init: true,
-        #[cfg(not(miri))]
-        remove_exit_hook: posix::remove_exit_hook,
-        #[cfg(not(miri))]
-        process_info,
-        // The interposed malloc zone coordinates `fork` itself.
-        #[cfg(not(any(miri, rimalloc_osx_interpose)))]
-        register_fork_handlers: posix::register_fork_handlers,
-        ..tls::HOOKS
-    };
-
-    #[inline(always)]
-    unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
-        // SAFETY: forwarded from this function's contract.
-        unsafe { super::copy(dst, src, n) };
-    }
-}
+#[cfg(not(miri))]
+pub(crate) type Tls = tls::Tls;
+#[cfg(not(miri))]
+pub(crate) type Lock = lock::Lock;
+#[cfg(not(miri))]
+pub(crate) const HOSTED: HostHooks = HostHooks {
+    random_after_init: true,
+    remove_exit_hook: posix::remove_exit_hook,
+    process_info,
+    // The interposed malloc zone coordinates `fork` itself.
+    #[cfg(not(rimalloc_osx_interpose))]
+    register_fork_handlers: posix::register_fork_handlers,
+    ..tls::HOOKS
+};
 
 /// The `fd` argument of an anonymous `mmap` carries the VM tag on Darwin:
 /// `VM_MAKE_TAG(id)` puts it in bits 24..31. Tags 1..99 are reserved by Apple

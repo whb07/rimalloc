@@ -2,18 +2,12 @@
 //! `_umtx_op`, and the C library for everything else. Built and checked
 //! against the `libc` crate; never run.
 
-#[cfg(miri)]
-#[path = "../miri_memory.rs"]
-mod miri_memory;
 #[path = "../posix.rs"]
 mod posix;
 #[path = "../sys/freebsd.rs"]
 pub(crate) mod sys;
 #[cfg(not(miri))]
 #[path = "../tls/elf.rs"]
-mod tls;
-#[cfg(miri)]
-#[path = "../tls/std_tls.rs"]
 mod tls;
 
 use core::ffi::CStr;
@@ -22,8 +16,6 @@ use core::ffi::c_void;
 #[cfg(not(miri))]
 use core::ptr::NonNull;
 
-#[cfg(miri)]
-use rimalloc_core::parts::SpinLock;
 #[cfg(not(miri))]
 use rimalloc_core::parts::WaitLock;
 #[cfg(not(miri))]
@@ -42,34 +34,17 @@ pub(crate) use sys::{EINVAL, ENOMEM};
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
 
-pub(crate) struct HostPal;
-
-// SAFETY: composes FreeBSD ELF TLS, POSIX memory, `_umtx_op` WaitLock, POSIX
-// threads, and FreeBSD services.
-unsafe impl rimalloc_core::Pal for HostPal {
-    type Tls = tls::Tls;
-    type Memory = Os;
-    #[cfg(not(miri))]
-    type Lock = WaitLock<posix::SysWait>;
-    #[cfg(miri)]
-    type Lock = SpinLock<Os>;
-    type Threads = Os;
-    type Services = Os;
-    const SIMD_ZERO: bool = true;
-    #[cfg(not(miri))]
-    const HOSTED: HostHooks = HostHooks {
-        remove_exit_hook: posix::remove_exit_hook,
-        process_info: posix::process_info_kib,
-        register_fork_handlers: posix::register_fork_handlers,
-        ..tls::HOOKS
-    };
-
-    #[inline(always)]
-    unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
-        // SAFETY: forwarded from this function's contract.
-        unsafe { super::copy(dst, src, n) };
-    }
-}
+#[cfg(not(miri))]
+pub(crate) type Tls = tls::Tls;
+#[cfg(not(miri))]
+pub(crate) type Lock = WaitLock<posix::SysWait>;
+#[cfg(not(miri))]
+pub(crate) const HOSTED: HostHooks = HostHooks {
+    remove_exit_hook: posix::remove_exit_hook,
+    process_info: posix::process_info_kib,
+    register_fork_handlers: posix::register_fork_handlers,
+    ..tls::HOOKS
+};
 
 pub(crate) struct Os;
 

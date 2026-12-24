@@ -1,5 +1,5 @@
 //! Pure-`std` test platform composed from shipped core parts (`ContextTls`,
-//! `ManualExit`, `SpinLock`) over `std::alloc::alloc_zeroed`.
+//! `SpinLock`) and [`TestThreads`] over `std::alloc::alloc_zeroed`.
 //!
 //! Used exclusively by `rimalloc-core`'s own `#[cfg(test)]` unit tests (zero
 //! `libc` dependency; runs identically on Linux, macOS, Windows, and Miri).
@@ -264,8 +264,8 @@ pub(crate) struct TestPalWith<M = StdMemory, const SIMD: bool = false>(PhantomDa
 
 pub(crate) type TestPal = TestPalWith;
 
-// SAFETY: composes shipped core parts (`ContextTls`, `ManualExit`, `SpinLock`)
-// with `M` and `StdServices`.
+// SAFETY: composes shipped core parts (`ContextTls`, `SpinLock`) with
+// `TestThreads`, `M`, and `StdServices`.
 unsafe impl<M: Memory + 'static, const SIMD: bool> Pal for TestPalWith<M, SIMD> {
     type Tls = ContextTls<TestCtx>;
     type Memory = M;

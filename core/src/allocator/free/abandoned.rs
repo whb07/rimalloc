@@ -9,7 +9,7 @@ use crate::allocator::bench_diagnostics;
 use crate::allocator::block::{
     AtomicThreadFree, PublishedRemoteHead, ThreadFreeOwner, ThreadFreeWord,
 };
-use crate::allocator::init::thread_is_initialized;
+use crate::allocator::init::default_theap_peek;
 use crate::allocator::model_trace::model_step;
 use crate::allocator::options;
 use crate::allocator::page::{
@@ -155,8 +155,7 @@ impl OwnedAbandonedPage {
             page_ptr
         };
 
-        // SAFETY: allocator lifecycle keeps the current thread-state slot initialized and readable.
-        if !unsafe { thread_is_initialized::<P>() } {
+        if default_theap_peek::<P>().is_none() {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::abandoned_reclaim_fail_thread_uninit();
             return Err(self);

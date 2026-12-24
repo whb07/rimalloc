@@ -120,19 +120,23 @@ def file_address(path: str, offset: int) -> int | None:
     return None
 
 
-def symbol_tables(file, header: bytes):
+def symbol_tables(file, header: bytes, *, with_names: bool = True):
     """The symbol tables of the 64-bit ELF file with this header: all symbols, and the exported ones. Each comes as the text that has
-    the names, and an iterator over the symbols: position of the name, type, visibility, section or 0, address, and size."""
+    the names (or empty bytes when `with_names` is False), and an iterator over the symbols: position of the name, type, visibility,
+    section or 0, address, and size."""
     start, (size, count) = struct.unpack_from("<Q", header, 40)[0], struct.unpack_from("<HH", header, 58)
     file.seek(start)
     sections = list(struct.iter_unpack("<IIQQQQIIQQ", file.read(size * count)))
     for _, kind, _, _, position, length, link, _, _, _ in sections:
         if kind in (2, 11):
-            tables = []
-            for at, amount in (sections[link][4:6], (position, length)):
-                file.seek(at)
-                tables.append(file.read(amount))
-            yield tables[0], struct.iter_unpack("<IBBHQQ", tables[1])
+            if with_names:
+                name_pos, name_len = sections[link][4:6]
+                file.seek(name_pos)
+                names = file.read(name_len)
+            else:
+                names = b""
+            file.seek(position)
+            yield names, struct.iter_unpack("<IBBHQQ", file.read(length))
 
 
 def read_constants(path: str, names: tuple[str, ...]) -> tuple[int, dict[str, bytes]]:
@@ -141,14 +145,16 @@ def read_constants(path: str, names: tuple[str, ...]) -> tuple[int, dict[str, by
         header = file.read(64)
         if header[:6] != b"\x7fELF\x02\x01":
             return 0, {}
+        needles = [(name, name.encode() + b"\0") for name in names]
         places = {name: (address, size) for text, symbols in symbol_tables(file, header) for at, _, _, section, address, size in symbols
-                  if section for name in names if text.startswith(name.encode() + b"\0", at)}
+                  if section for name, needle in needles if text.startswith(needle, at)}
         found = {}
-        for kind, position, start, stored in program_headers(file, header):
-            for name, (address, size) in places.items():
-                if kind == 1 and start <= address < start + stored:
-                    file.seek(position + address - start)
-                    found[name] = file.read(size)
+        if places:
+            for kind, position, start, stored in program_headers(file, header):
+                for name, (address, size) in places.items():
+                    if kind == 1 and start <= address < start + stored:
+                        file.seek(position + address - start)
+                        found[name] = file.read(size)
     return struct.unpack_from("<H", header, 18)[0], found
 
 
@@ -157,7 +163,7 @@ def in_functions(path: str, places: list[int]) -> set[int]:
     what it exports, and `addr2line` gives everything else the name of whatever comes before it."""
     found, places = set(), sorted(places)
     with open(path, "rb") as file:
-        for _, symbols in symbol_tables(file, file.read(64)):
+        for _, symbols in symbol_tables(file, file.read(64), with_names=False):
             for _, info, _, section, begin, size in symbols:
                 if section and size and info & 15 in (2, 10):  # a function that is defined here
                     first = bisect.bisect_left(places, begin)

@@ -408,17 +408,7 @@ pub(super) mod unix_alloc {
                 }
                 return newp;
             }
-            let newp = rimalloc_core::__raw::alloc::realloc_with_usable::<crate::pal::ActivePal>(
-                p,
-                newsize,
-                rimalloc_core::__raw::layout::Zeroed::No,
-                rimalloc_core::__raw::layout::ShrinkPolicy::MayShrink,
-            )
-            .map_or(
-                core::ptr::null_mut(),
-                rimalloc_core::__raw::layout::ReallocOutcome::as_c_void,
-            );
-            finish_alloc(newp)
+            finish_alloc(rimalloc_core::__raw::alloc::realloc::<crate::pal::ActivePal>(p, newsize))
         }
     }
 

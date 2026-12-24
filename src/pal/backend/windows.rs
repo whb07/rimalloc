@@ -8,16 +8,10 @@
 #[cfg(not(miri))]
 #[path = "../lock/srw.rs"]
 mod lock;
-#[cfg(miri)]
-#[path = "../miri_memory.rs"]
-mod miri_memory;
 #[path = "../sys/windows.rs"]
 pub(crate) mod sys;
 #[cfg(not(miri))]
 #[path = "../tls/windows_teb.rs"]
-mod tls;
-#[cfg(miri)]
-#[path = "../tls/std_tls.rs"]
 mod tls;
 
 #[cfg(any(not(miri), test, rimalloc_errno))]
@@ -35,8 +29,6 @@ use core::sync::atomic::Ordering;
 use crate::pal::cpu_nodes::CpuNodeCache;
 #[cfg(not(miri))]
 use rimalloc_core::__raw::config::MIB;
-#[cfg(miri)]
-use rimalloc_core::parts::SpinLock;
 #[cfg(not(miri))]
 use rimalloc_core::{
     CommitMode, CommitOutcome, DecommitOutcome, HostHooks, MemConfig, MemorySource, NumaNodeMask,
@@ -68,32 +60,15 @@ pub(crate) fn set_errno(err: c_int) {
     }
 }
 
-pub(crate) struct HostPal;
-
-// SAFETY: composes Windows TEB TLS, Win32 VirtualAlloc memory, SRWLOCK
-// (SpinLock under Miri), Win32 thread detach, and Win32 services.
-unsafe impl rimalloc_core::Pal for HostPal {
-    type Tls = tls::Tls;
-    type Memory = Os;
-    #[cfg(not(miri))]
-    type Lock = lock::Lock;
-    #[cfg(miri)]
-    type Lock = SpinLock<Os>;
-    type Threads = Os;
-    type Services = Os;
-    const SIMD_ZERO: bool = true;
-    #[cfg(not(miri))]
-    const HOSTED: HostHooks = HostHooks {
-        process_info,
-        ..tls::HOOKS
-    };
-
-    #[inline(always)]
-    unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
-        // SAFETY: forwarded from this function's contract.
-        unsafe { super::copy(dst, src, n) };
-    }
-}
+#[cfg(not(miri))]
+pub(crate) type Tls = tls::Tls;
+#[cfg(not(miri))]
+pub(crate) type Lock = lock::Lock;
+#[cfg(not(miri))]
+pub(crate) const HOSTED: HostHooks = HostHooks {
+    process_info,
+    ..tls::HOOKS
+};
 
 /// Indexed by `group * 64 + number`. `GetCurrentProcessorNumberEx` runs in
 /// userspace without touching `LastError`, so a hit costs no kernel trap.
@@ -178,10 +153,10 @@ unsafe impl rimalloc_core::Memory for Os {
             MemConfig::DEFAULT.alloc_granularity()
         };
         let va_bits = if highest > 0 {
-            // The page map covers at most `MAX_VA_BITS`; a wider user address
-            // space (57-bit linear addresses) is used only up to that.
+            // The page map covers at most `MemConfig::DEFAULT.virtual_address_bits()`;
+            // a wider user address space (57-bit linear addresses) is used only up to that.
             ((usize::BITS - highest.leading_zeros()) as usize)
-                .min(rimalloc_core::__raw::config::MAX_VA_BITS)
+                .min(MemConfig::DEFAULT.virtual_address_bits())
         } else {
             MemConfig::DEFAULT.virtual_address_bits()
         };
@@ -440,6 +415,57 @@ fn process_info(mut pinfo: ProcessInfo) -> ProcessInfo {
     pinfo
 }
 
+#[cfg(not(miri))]
+/// Calls `GetEnvironmentVariableA` into `dst[..cap]`:
+/// - `Ok(None)` when the variable is unset;
+/// - `Ok(Some(n))` when the full `n`-byte value (with `n < cap`) was copied;
+/// - `Err(needed)` when the variable is set and requires `needed` bytes
+///   (including the trailing NUL).
+///
+/// # Safety
+/// `dst` must be writable for `cap` bytes.
+unsafe fn get_env_into(name: &CStr, dst: *mut u8, cap: u32) -> Result<Option<usize>, usize> {
+    // SAFETY: `SetLastError` and `GetLastError` have no preconditions;
+    // `name` is nul-terminated and `dst` is writable for `cap` bytes.
+    unsafe {
+        sys::SetLastError(0);
+        let len = sys::GetEnvironmentVariableA(name.as_ptr(), dst.cast::<c_char>(), cap);
+        let err = sys::GetLastError();
+        if len == 0 {
+            // Only `err == 0` indicates an explicitly empty variable; any
+            // Win32 error (including `ERROR_ENVVAR_NOT_FOUND`) is treated
+            // as missing rather than a truthy empty string.
+            if err == 0 { Ok(Some(0)) } else { Ok(None) }
+        } else if len < cap {
+            Ok(Some(len as usize))
+        } else {
+            Err(len as usize)
+        }
+    }
+}
+
+#[cfg(not(miri))]
+#[cold]
+#[inline(never)]
+fn getenv_exact_fit(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+    // Win32 environment variables are at most 32,767 characters plus NUL.
+    const MAX_ENV_BUF: usize = 32_768;
+    if result.len() >= MAX_ENV_BUF {
+        return Err(());
+    }
+    let mut buf = [0u8; MAX_ENV_BUF];
+    let cap = (result.len() + 1) as u32;
+    // SAFETY: `buf` is writable for `cap <= MAX_ENV_BUF` bytes.
+    match unsafe { get_env_into(name, buf.as_mut_ptr(), cap) } {
+        Ok(Some(n)) => {
+            result[..n].copy_from_slice(&buf[..n]);
+            Ok(Some(n))
+        }
+        Ok(None) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
 // SAFETY: Win32 services never allocate from this allocator or unwind.
 unsafe impl rimalloc_core::Services for Os {
     #[cfg(not(miri))]
@@ -534,36 +560,30 @@ unsafe impl rimalloc_core::Services for Os {
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
         let _last_error = PreserveLastError::enter();
         // `GetEnvironmentVariableA` needs 1 extra byte in `lpBuffer` for a
-        // trailing NUL (`nSize == value_len + 1`). Probe through a stack buffer
-        // for small slices (including `&mut []` and 64-byte option buffers) so
-        // exact-fit values succeed without trailing-NUL truncation and empty
-        // `result` buffers report `Err(())` / `Ok(Some(0))` truthfully.
+        // trailing NUL (`nSize == value_len + 1`). Probe through a small stack
+        // buffer for short slices (including `&mut []` and 64-byte option
+        // buffers), and fall back to `getenv_exact_fit` only on an exact-fit
+        // `result.len() >= 129` boundary hit.
         let mut scratch = [0u8; 129];
-        let (buf_ptr, cap) = if result.len() < scratch.len() {
-            (scratch.as_mut_ptr(), (result.len() + 1) as u32)
-        } else {
-            let cap = u32::try_from(result.len()).unwrap_or(u32::MAX);
-            (result.as_mut_ptr(), cap)
-        };
-        // SAFETY: `SetLastError` and `GetLastError` have no preconditions;
-        // `name` is nul-terminated and `buf_ptr` is writable for `cap` bytes.
-        unsafe { sys::SetLastError(0) };
-        let len =
-            unsafe { sys::GetEnvironmentVariableA(name.as_ptr(), buf_ptr.cast::<c_char>(), cap) };
-        let err = unsafe { sys::GetLastError() };
-        if len == 0 {
-            // Only `err == 0` indicates an explicitly empty variable; any
-            // Win32 error (including `ERROR_ENVVAR_NOT_FOUND`) is treated
-            // as missing rather than a truthy empty string.
-            if err == 0 { Ok(Some(0)) } else { Ok(None) }
-        } else if len < cap {
-            let n = len as usize;
-            if result.len() < scratch.len() {
-                result[..n].copy_from_slice(&scratch[..n]);
-            }
-            Ok(Some(n))
-        } else {
-            Err(())
+        if result.len() < scratch.len() {
+            // SAFETY: `scratch` is writable for `result.len() + 1 <= 129` bytes.
+            return match unsafe {
+                get_env_into(name, scratch.as_mut_ptr(), (result.len() + 1) as u32)
+            } {
+                Ok(Some(n)) => {
+                    result[..n].copy_from_slice(&scratch[..n]);
+                    Ok(Some(n))
+                }
+                Ok(None) => Ok(None),
+                Err(_) => Err(()),
+            };
+        }
+        let cap = u32::try_from(result.len()).unwrap_or(u32::MAX);
+        // SAFETY: `result` is writable for `cap <= result.len()` bytes.
+        match unsafe { get_env_into(name, result.as_mut_ptr(), cap) } {
+            Ok(found) => Ok(found),
+            Err(needed) if needed == result.len() + 1 => getenv_exact_fit(name, result),
+            Err(_) => Err(()),
         }
     }
 }
@@ -661,7 +681,7 @@ unsafe extern "system" fn loader_detach(module: *mut c_void, reason: u32, _reser
                 crate::pal::process_detach();
             }
             sys::DLL_THREAD_DETACH => {
-                rimalloc_core::Allocator::<HostPal>::new().thread_exit();
+                rimalloc_core::Allocator::<crate::pal::ActivePal>::new().thread_exit();
             }
             _ => {}
         }

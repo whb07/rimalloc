@@ -1532,23 +1532,26 @@ impl HeapToken<'_> {
     /// The token carries the rest of what it needs: an exclusive current-thread
     /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
     ///
+    /// A fresh page of the fewest slices that hold one block of `block_size`:
+    /// used both for singleton pages (oversized, over-aligned, or large fallback)
+    /// and for compact medium fallback pages when no arena has a full regular
+    /// run of free slices.
+    ///
     /// # Safety
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     #[inline(never)]
-    unsafe fn alloc_singleton_page<'h, P: Pal>(
+    unsafe fn alloc_min_slice_page<'h, P: Pal>(
         &mut self,
         block_size: BlockSize,
         block_alignment: Option<Alignment>,
         numa_node: NumaNode,
     ) -> Option<ArenaPageAllocation<'h>> {
         let block_size_raw = block_size.get();
-        let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
-        let os_align = block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN;
+        let os_align = block_alignment.map_or(0, Alignment::get) > PAGE_MAX_OVERALLOC_ALIGN;
         let info_size = page_block_start_offset(block_size, os_align);
         let full_size = info_size.checked_add(block_size_raw)?;
-        let slice_count = slices_for_size(full_size);
-        let slice_count = SliceCount::from_usize(slice_count)?;
+        let slice_count = SliceCount::from_usize(slices_for_size(full_size))?;
         let page_uninit = self.alloc_fresh_page::<P>(
             slice_count,
             block_size,
@@ -1557,42 +1560,7 @@ impl HeapToken<'_> {
             numa_node,
             PageBackingScope::AnyArenaAndOs,
         )?;
-        alloc_debug_assert!(page_uninit.held().reserved().get() == 1);
-        // SAFETY: the singleton-allocation contract keeps the current thread heap
-        // and returned registered page stable through consuming init-or-cleanup.
-        unsafe { self.finish_fresh_page::<P>(page_uninit) }.map(ArenaPageAllocation::Fresh)
-    }
-
-    /// A fresh page of the fewest slices that hold one block of `block_size`,
-    /// for a medium block when no arena has a run of free slices as long as a
-    /// regular medium page (a small fixed-region heap, or one fragmented close
-    /// to exhaustion). It is an ordinary page of its bin, only with fewer
-    /// blocks: whatever fits those slices.
-    ///
-    /// The token carries the rest of what it needs: an exclusive current-thread
-    /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
-    ///
-    /// # Safety
-    /// The returned proof is not tied to the token: the caller must not use it past
-    /// its own borrow of the token.
-    #[inline(never)]
-    unsafe fn alloc_compact_page<'h, P: Pal>(
-        &mut self,
-        block_size: BlockSize,
-        numa_node: NumaNode,
-    ) -> Option<ArenaPageAllocation<'h>> {
-        let info_size = page_block_start_offset(block_size, false);
-        let full_size = info_size.checked_add(block_size.get())?;
-        let slice_count = SliceCount::from_usize(slices_for_size(full_size))?;
-        let page_uninit = self.alloc_fresh_page::<P>(
-            slice_count,
-            block_size,
-            None,
-            true,
-            numa_node,
-            PageBackingScope::AnyArenaAndOs,
-        )?;
-        // SAFETY: the regular-allocation contract keeps the current thread heap
+        // SAFETY: the allocation contract keeps the current thread heap
         // and returned registered page stable through consuming init-or-cleanup.
         unsafe { self.finish_fresh_page::<P>(page_uninit) }.map(ArenaPageAllocation::Fresh)
     }
@@ -1612,29 +1580,36 @@ impl HeapToken<'_> {
         let block_size_raw = block_size.get();
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
         let numa_node = os::effective_numa_node::<P>();
+        let mut expect_singleton = false;
         let allocation = if block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN
             || !fits_arena::<P>(block_size_raw)
         {
-            unsafe { self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node) }
+            expect_singleton = true;
+            unsafe { self.alloc_min_slice_page::<P>(block_size, block_alignment, numa_node) }
         } else if block_size_raw <= SMALL_MAX_OBJ_SIZE {
             unsafe { self.alloc_regular_page::<P>(SMALL_PAGE_SLICE_COUNT, block_size, numa_node) }
         } else if block_size_raw <= MEDIUM_MAX_OBJ_SIZE {
             // Fall back to a compact page when no arena can fit a full 512 KiB
             // medium page (for example small fixed-region arenas).
             unsafe { self.alloc_regular_page::<P>(MEDIUM_PAGE_SLICE_COUNT, block_size, numa_node) }
-                .or_else(|| unsafe { self.alloc_compact_page::<P>(block_size, numa_node) })
+                .or_else(|| unsafe { self.alloc_min_slice_page::<P>(block_size, None, numa_node) })
         } else if block_size_raw <= LARGE_MAX_OBJ_SIZE {
             // Fall back to a singleton page when an arena cannot fit a full 4 MiB
             // large page (for example 2-4 MiB fixed-region kernel heaps).
             unsafe { self.alloc_regular_page::<P>(LARGE_PAGE_SLICE_COUNT, block_size, numa_node) }
-                .or_else(|| unsafe {
-                    self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node)
+                .or_else(|| {
+                    expect_singleton = true;
+                    unsafe {
+                        self.alloc_min_slice_page::<P>(block_size, block_alignment, numa_node)
+                    }
                 })
         } else {
-            unsafe { self.alloc_singleton_page::<P>(block_size, block_alignment, numa_node) }
+            expect_singleton = true;
+            unsafe { self.alloc_min_slice_page::<P>(block_size, block_alignment, numa_node) }
         };
         let allocation = allocation?;
         let page = allocation.held();
+        alloc_debug_assert!(!expect_singleton || page.reserved().get() == 1);
         alloc_debug_assert!(ptr_is_aligned(page.slice_start(), PAGE_ALIGN));
         alloc_debug_assert!(
             // SAFETY: a live page's block area is registered in the page map.

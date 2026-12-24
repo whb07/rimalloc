@@ -632,9 +632,9 @@ fn failed_unprotect_quarantines_guarded_block_and_destroyed_heap_slices() {
     use crate::allocator::init::tests::is_child_running;
     use crate::pal::{
         CommitOutcome, DecommitOutcome, MemConfig, Memory, MemorySource, OptionDefaults, OsAlloc,
-        OsAllocRequest, OsError, PageAccess, Pal,
+        OsAllocRequest, OsError, PageAccess,
     };
-    use crate::test_pal::{StdServices, TestCtx, TestThreads};
+    use crate::test_pal::TestPalWith;
     use crate::{Allocator, Heap};
 
     static FAIL_UNPROTECT: AtomicBool = AtomicBool::new(false);
@@ -727,15 +727,7 @@ fn failed_unprotect_quarantines_guarded_block_and_destroyed_heap_slices() {
         }
     }
 
-    struct GuardPal;
-    // SAFETY: isolated child process testing `Memory::protect` failure recovery.
-    unsafe impl Pal for GuardPal {
-        type Tls = crate::parts::ContextTls<TestCtx>;
-        type Memory = RealProtectMemory;
-        type Lock = crate::parts::SpinLock<TestThreads>;
-        type Threads = TestThreads;
-        type Services = StdServices;
-    }
+    type GuardPal = TestPalWith<RealProtectMemory>;
 
     const TEST: &str = "allocator::free::tests::failed_unprotect_quarantines_guarded_block_and_destroyed_heap_slices";
     if !is_child_running(

@@ -682,9 +682,11 @@ fn option_from_env<P: Pal>(spec: &OptionSpec) -> Result<Option<i64>, ()> {
 /// yet then, so process initialization looks again.
 #[inline]
 pub(crate) fn load<P: Pal>() {
-    if LOAD_STATE.load(Ordering::Acquire) != LOADED {
-        load_slow::<P>();
+    let state = LOAD_STATE.load(Ordering::Acquire);
+    if state == LOADED || (state == LOADED_EARLY && is_preloading()) {
+        return;
     }
+    load_slow::<P>();
 }
 
 #[cold]
@@ -698,7 +700,8 @@ fn load_slow<P: Pal>() {
     }
     {
         let _lock = OPTIONS_LOCK.lock::<P>();
-        if LOAD_STATE.load(Ordering::Relaxed) == LOADED {
+        let current = LOAD_STATE.load(Ordering::Relaxed);
+        if current == LOADED || (current == LOADED_EARLY && early) {
             return;
         }
         for (spec, value) in OPTION_SPECS.iter().zip(from_env) {

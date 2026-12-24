@@ -12,7 +12,7 @@ use crate::allocator::config::{
     BIN_FULL, ENCODE_FREELIST, KIB, PADDING_ENABLED, PAGE_ALIGN, STATS_ENABLED,
 };
 use crate::allocator::heap::HeapRef;
-use crate::allocator::init::{default_theap, thread_init};
+use crate::allocator::init::{default_theap_peek, thread_init};
 use crate::allocator::layout::{AllocatedBlock, LayoutRequest, Zeroed};
 use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{self, error_message};
@@ -1272,17 +1272,10 @@ pub(crate) unsafe fn resolve_theap_or_default<P: Pal>(
         return Some(theap);
     }
     thread_init::<P>();
-    // SAFETY: initialization completed for this thread and its default TLS slot remains stable
-    // against concurrent teardown or mutation during this lookup.
-    let theap = unsafe { default_theap::<P>() };
-    // SAFETY: the default lookup returns a static sentinel or live allocator thread heap, so
-    // its heap pointer field is readable for this post-initialization check.
-    if !unsafe { theap.as_ref().is_initialized() } {
-        return None;
-    }
+    let theap = default_theap_peek::<P>()?;
     // SAFETY: preserve the original assertion-conditional second default-slot read after
     // successful initialization; the current thread's TLS slot remains stable for both reads.
-    alloc_debug_assert!(unsafe { default_theap::<P>() } == theap);
+    alloc_debug_assert!(default_theap_peek::<P>() == Some(theap));
     Some(theap)
 }
 

@@ -95,8 +95,7 @@ extern crate std;
 
 // Target support: a target is claimed by exactly one platform backend or
 // rejected here with one error; `supported_target!` keeps the rest of the crate
-// out of the build so that error is the only one. The claimed set repeats the
-// backend selection in `src/pal/mod.rs`.
+// out of the build so that error is the only one.
 macro_rules! supported_target {
     (@emit $claimed:meta; $($item:item)*) => {
         #[cfg(not(target_pointer_width = "64"))]

@@ -70,23 +70,9 @@ fn check_zero_fill(
 /// aarch64), `false` is the general-register kernel of an embedder.
 type ZeroPal<const SIMD: bool> = TestPalWith<StdMemory, SIMD>;
 
-unsafe fn memzero_simd_wrap(dst: *mut u8, n: usize) -> *mut u8 {
-    unsafe { super::memzero_fast::<ZeroPal<true>>(dst, n) }
-}
-
-unsafe fn memzero_gpr_wrap(dst: *mut u8, n: usize) -> *mut u8 {
-    unsafe { super::memzero_fast::<ZeroPal<false>>(dst, n) }
-}
-
 #[cfg(not(miri))]
-unsafe fn memset_zero_simd_wrap(dst: *mut u8, n: usize) -> *mut u8 {
-    unsafe { super::memset_fast::<ZeroPal<true>>(dst, 0, n) };
-    dst
-}
-
-#[cfg(not(miri))]
-unsafe fn memset_zero_gpr_wrap(dst: *mut u8, n: usize) -> *mut u8 {
-    unsafe { super::memset_fast::<ZeroPal<false>>(dst, 0, n) };
+unsafe fn memset_zero_wrap<const SIMD: bool>(dst: *mut u8, n: usize) -> *mut u8 {
+    unsafe { super::memset_fast::<ZeroPal<SIMD>>(dst, 0, n) };
     dst
 }
 
@@ -94,15 +80,21 @@ type ZeroKernel = (unsafe fn(*mut u8, usize) -> *mut u8, &'static str);
 
 /// `memzero_fast` under each `SIMD_ZERO` setting.
 const MEMZERO_KERNELS: [ZeroKernel; 2] = [
-    (memzero_simd_wrap, "memzero_fast(SIMD_ZERO)"),
-    (memzero_gpr_wrap, "memzero_fast(!SIMD_ZERO)"),
+    (
+        super::memzero_fast::<ZeroPal<true>>,
+        "memzero_fast(SIMD_ZERO)",
+    ),
+    (
+        super::memzero_fast::<ZeroPal<false>>,
+        "memzero_fast(!SIMD_ZERO)",
+    ),
 ];
 
 /// `memset_fast(.., 0, ..)`, which routes to the same kernels.
 #[cfg(not(miri))]
 const MEMSET_ZERO_KERNELS: [ZeroKernel; 2] = [
-    (memset_zero_simd_wrap, "memset_fast(0, SIMD_ZERO)"),
-    (memset_zero_gpr_wrap, "memset_fast(0, !SIMD_ZERO)"),
+    (memset_zero_wrap::<true>, "memset_fast(0, SIMD_ZERO)"),
+    (memset_zero_wrap::<false>, "memset_fast(0, !SIMD_ZERO)"),
 ];
 
 #[test]

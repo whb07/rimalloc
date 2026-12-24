@@ -104,142 +104,52 @@ mod cxx_delete_aliases {
 
     type NothrowTag = *mut c_void;
 
-    #[inline(always)]
-    unsafe fn free_bootstrap_if_live(p: *mut c_void) -> bool {
-        #[cfg(all(rimalloc_export_libc_aliases, not(rimalloc_no_bootstrap)))]
-        if crate::raw::bootstrap::any_live()
-            && unsafe { crate::raw::bootstrap::free_if_bootstrap(p) }
-        {
-            return true;
-        }
-        let _ = p;
-        false
-    }
-
-    #[cfg(not(rimalloc_c_malloc_fast))]
-    mod non_fast {
-        use super::free_bootstrap_if_live;
-        use crate::pal::ActivePal as P;
-        use core::ffi::c_void;
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdlPv")]
-        pub unsafe extern "C" fn cxx_delete(p: *mut c_void) {
-            if !unsafe { free_bootstrap_if_live(p) } {
-                unsafe { rimalloc_core::__raw::free::free::<P>(p) };
+    macro_rules! cxx_delete_exports {
+        ($(
+            $(#[$meta:meta])*
+            $export:literal => fn $name:ident($p:ident $(, $arg:ident : $ty:ty)*) $(with _ : $tag:ty)? => $free_fn:ident;
+        )*) => {$(
+            $(#[$meta])*
+            /// # Safety
+            /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
+            #[unsafe(export_name = $export)]
+            pub unsafe extern "C" fn $name($p: *mut c_void $(, $arg: $ty)* $(, _: $tag)?) {
+                #[cfg(all(rimalloc_export_libc_aliases, not(rimalloc_no_bootstrap)))]
+                if crate::raw::bootstrap::any_live() {
+                    #[cold]
+                    #[inline(never)]
+                    unsafe fn slow($p: *mut c_void $(, $arg: $ty)*) {
+                        unsafe {
+                            if !crate::raw::bootstrap::free_if_bootstrap($p) {
+                                rimalloc_core::__raw::free::$free_fn::<P>($p $(, $arg)*);
+                            }
+                        }
+                    }
+                    return unsafe { slow($p $(, $arg)*) };
+                }
+                unsafe { rimalloc_core::__raw::free::$free_fn::<P>($p $(, $arg)*) };
             }
-        }
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdaPv")]
-        pub unsafe extern "C" fn cxx_delete_array(p: *mut c_void) {
-            if !unsafe { free_bootstrap_if_live(p) } {
-                unsafe { rimalloc_core::__raw::free::free::<P>(p) };
-            }
-        }
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdlPvm")]
-        pub unsafe extern "C" fn cxx_delete_sized(p: *mut c_void, n: usize) {
-            if !unsafe { free_bootstrap_if_live(p) } {
-                unsafe { rimalloc_core::__raw::free::free_size::<P>(p, n) };
-            }
-        }
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdaPvm")]
-        pub unsafe extern "C" fn cxx_delete_array_sized(p: *mut c_void, n: usize) {
-            if !unsafe { free_bootstrap_if_live(p) } {
-                unsafe { rimalloc_core::__raw::free::free_size::<P>(p, n) };
-            }
-        }
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdlPvmSt11align_val_t")]
-        pub unsafe extern "C" fn cxx_delete_sized_aligned(p: *mut c_void, n: usize, al: usize) {
-            if !unsafe { free_bootstrap_if_live(p) } {
-                unsafe { rimalloc_core::__raw::free::free_size_aligned::<P>(p, n, al) };
-            }
-        }
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdaPvmSt11align_val_t")]
-        pub unsafe extern "C" fn cxx_delete_array_sized_aligned(
-            p: *mut c_void,
-            n: usize,
-            al: usize,
-        ) {
-            if !unsafe { free_bootstrap_if_live(p) } {
-                unsafe { rimalloc_core::__raw::free::free_size_aligned::<P>(p, n, al) };
-            }
-        }
+        )*};
     }
 
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdlPvSt11align_val_t")]
-    pub unsafe extern "C" fn cxx_delete_aligned(p: *mut c_void, al: usize) {
-        if !unsafe { free_bootstrap_if_live(p) } {
-            unsafe { rimalloc_core::__raw::free::free_aligned::<P>(p, al) };
-        }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdaPvSt11align_val_t")]
-    pub unsafe extern "C" fn cxx_delete_array_aligned(p: *mut c_void, al: usize) {
-        if !unsafe { free_bootstrap_if_live(p) } {
-            unsafe { rimalloc_core::__raw::free::free_aligned::<P>(p, al) };
-        }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdlPvRKSt9nothrow_t")]
-    pub unsafe extern "C" fn cxx_delete_nothrow(p: *mut c_void, _tag: NothrowTag) {
-        if !unsafe { free_bootstrap_if_live(p) } {
-            unsafe { rimalloc_core::__raw::free::free::<P>(p) };
-        }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdaPvRKSt9nothrow_t")]
-    pub unsafe extern "C" fn cxx_delete_array_nothrow(p: *mut c_void, _tag: NothrowTag) {
-        if !unsafe { free_bootstrap_if_live(p) } {
-            unsafe { rimalloc_core::__raw::free::free::<P>(p) };
-        }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdlPvSt11align_val_tRKSt9nothrow_t")]
-    pub unsafe extern "C" fn cxx_delete_aligned_nothrow(
-        p: *mut c_void,
-        al: usize,
-        _tag: NothrowTag,
-    ) {
-        if !unsafe { free_bootstrap_if_live(p) } {
-            unsafe { rimalloc_core::__raw::free::free_aligned::<P>(p, al) };
-        }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdaPvSt11align_val_tRKSt9nothrow_t")]
-    pub unsafe extern "C" fn cxx_delete_array_aligned_nothrow(
-        p: *mut c_void,
-        al: usize,
-        _tag: NothrowTag,
-    ) {
-        if !unsafe { free_bootstrap_if_live(p) } {
-            unsafe { rimalloc_core::__raw::free::free_aligned::<P>(p, al) };
-        }
+    cxx_delete_exports! {
+        #[cfg(not(rimalloc_c_malloc_fast))]
+        "_ZdlPv" => fn cxx_delete(p) => free;
+        #[cfg(not(rimalloc_c_malloc_fast))]
+        "_ZdaPv" => fn cxx_delete_array(p) => free;
+        #[cfg(not(rimalloc_c_malloc_fast))]
+        "_ZdlPvm" => fn cxx_delete_sized(p, n: usize) => free_size;
+        #[cfg(not(rimalloc_c_malloc_fast))]
+        "_ZdaPvm" => fn cxx_delete_array_sized(p, n: usize) => free_size;
+        #[cfg(not(rimalloc_c_malloc_fast))]
+        "_ZdlPvmSt11align_val_t" => fn cxx_delete_sized_aligned(p, n: usize, al: usize) => free_size_aligned;
+        #[cfg(not(rimalloc_c_malloc_fast))]
+        "_ZdaPvmSt11align_val_t" => fn cxx_delete_array_sized_aligned(p, n: usize, al: usize) => free_size_aligned;
+        "_ZdlPvSt11align_val_t" => fn cxx_delete_aligned(p, al: usize) => free_aligned;
+        "_ZdaPvSt11align_val_t" => fn cxx_delete_array_aligned(p, al: usize) => free_aligned;
+        "_ZdlPvRKSt9nothrow_t" => fn cxx_delete_nothrow(p) with _: NothrowTag => free;
+        "_ZdaPvRKSt9nothrow_t" => fn cxx_delete_array_nothrow(p) with _: NothrowTag => free;
+        "_ZdlPvSt11align_val_tRKSt9nothrow_t" => fn cxx_delete_aligned_nothrow(p, al: usize) with _: NothrowTag => free_aligned;
+        "_ZdaPvSt11align_val_tRKSt9nothrow_t" => fn cxx_delete_array_aligned_nothrow(p, al: usize) with _: NothrowTag => free_aligned;
     }
 }

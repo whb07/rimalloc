@@ -19,18 +19,11 @@ use rimalloc_core::parts::{
 };
 use rimalloc_core::{
     CommitMode, CommitOutcome, DecommitOutcome, LockWord, MemConfig, Memory, MemorySource, OsAlloc,
-    OsAllocRequest, OsError, PageAccess, Pal, RawLock, Services, Threads, Tls,
+    OsAllocRequest, OsError, PageAccess, Pal, RawLock, Services, Tls,
 };
 
-struct StdThreads;
-
-// SAFETY: default exit hooks are no-ops and `thread::yield_now` neither
-// allocates nor unwinds.
-unsafe impl Threads for StdThreads {
-    fn yield_now() {
-        thread::yield_now();
-    }
-}
+#[path = "support/pal_embedder.rs"]
+mod embedder;
 
 struct TestServices;
 
@@ -59,8 +52,8 @@ struct TestPal;
 unsafe impl Pal for TestPal {
     type Tls = ContextTls<ThreadLocalCtx>;
     type Memory = StdAllocMemory;
-    type Lock = SpinLock<StdThreads>;
-    type Threads = StdThreads;
+    type Lock = SpinLock<embedder::StdThreads>;
+    type Threads = embedder::StdThreads;
     type Services = TestServices;
 }
 
@@ -162,7 +155,7 @@ unsafe impl Memory for StdAllocMemory {
 fn ready_made_parts_pass_conformance_checks() {
     check_tls::<ContextTls<ThreadLocalCtx>>().expect("ContextTls conformance");
     check_lock::<SpinLock<ManualExit>>().expect("SpinLock<ManualExit> conformance");
-    check_lock::<SpinLock<StdThreads>>().expect("SpinLock<StdThreads> conformance");
+    check_lock::<SpinLock<embedder::StdThreads>>().expect("SpinLock<StdThreads> conformance");
     check_lock::<WaitLock<CondvarWait>>().expect("WaitLock conformance");
     check_memory::<FixedRegion>().expect("FixedRegion default conformance");
     check_memory::<FixedRegion<0x4000_0000, 25, { 2 << 20 }>>()
@@ -183,6 +176,202 @@ fn ready_made_parts_pass_conformance_checks() {
         || FAKE_ERR.with(Cell::get),
     )
     .expect("error preservation conformance");
+}
+
+#[test]
+fn check_getenv_case_insensitive_handles_edge_lengths_and_rejects_bugs() {
+    struct LenServices<const LEN: usize>;
+    unsafe impl<const LEN: usize> Services for LenServices<LEN> {
+        fn abort() -> ! {
+            std::process::abort()
+        }
+        fn getenv(name: &core::ffi::CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+            if name.to_bytes().eq_ignore_ascii_case(b"RIMALLOC_EDGE_VAR") {
+                if LEN > result.len() {
+                    return Err(());
+                }
+                result[..LEN].fill(b'a');
+                return Ok(Some(LEN));
+            }
+            Ok(None)
+        }
+    }
+
+    // Positive boundary lengths including empty, 64, 128/129, 256, and >256.
+    check_getenv_case_insensitive::<LenServices<0>>(c"rimalloc_edge_var").expect("len=0");
+    check_getenv_case_insensitive::<LenServices<1>>(c"rimalloc_edge_var").expect("len=1");
+    check_getenv_case_insensitive::<LenServices<64>>(c"rimalloc_edge_var").expect("len=64");
+    check_getenv_case_insensitive::<LenServices<128>>(c"rimalloc_edge_var").expect("len=128");
+    check_getenv_case_insensitive::<LenServices<129>>(c"rimalloc_edge_var").expect("len=129");
+    check_getenv_case_insensitive::<LenServices<256>>(c"rimalloc_edge_var").expect("len=256");
+    check_getenv_case_insensitive::<LenServices<300>>(c"rimalloc_edge_var").expect("len=300");
+
+    // 1. Case-sensitive lookup misses lowercase query.
+    struct CaseSensitiveServices;
+    unsafe impl Services for CaseSensitiveServices {
+        fn abort() -> ! {
+            std::process::abort()
+        }
+        fn getenv(name: &core::ffi::CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+            if name.to_bytes() == b"RIMALLOC_EDGE_VAR" {
+                if 5 > result.len() {
+                    return Err(());
+                }
+                result[..5].copy_from_slice(b"12345");
+                return Ok(Some(5));
+            }
+            Ok(None)
+        }
+    }
+    assert!(check_getenv_case_insensitive::<CaseSensitiveServices>(c"rimalloc_edge_var").is_err());
+
+    // 2. Exact-fit NUL off-by-one bug (requires `len + 1` bytes).
+    struct NeedsExtraNulServices;
+    unsafe impl Services for NeedsExtraNulServices {
+        fn abort() -> ! {
+            std::process::abort()
+        }
+        fn getenv(name: &core::ffi::CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+            if name.to_bytes().eq_ignore_ascii_case(b"RIMALLOC_EDGE_VAR") {
+                if 5 >= result.len() {
+                    return Err(());
+                }
+                result[..5].copy_from_slice(b"12345");
+                return Ok(Some(5));
+            }
+            Ok(None)
+        }
+    }
+    assert!(check_getenv_case_insensitive::<NeedsExtraNulServices>(c"rimalloc_edge_var").is_err());
+
+    // 3. Bogus `Ok(Some(0))` on `&mut []` even when the value exceeds 256 bytes.
+    struct BogusEmptyProbeLongServices;
+    unsafe impl Services for BogusEmptyProbeLongServices {
+        fn abort() -> ! {
+            std::process::abort()
+        }
+        fn getenv(name: &core::ffi::CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+            if name.to_bytes().eq_ignore_ascii_case(b"RIMALLOC_EDGE_VAR") {
+                return if result.is_empty() {
+                    Ok(Some(0))
+                } else {
+                    Err(())
+                };
+            }
+            Ok(None)
+        }
+    }
+    assert!(
+        check_getenv_case_insensitive::<BogusEmptyProbeLongServices>(c"rimalloc_edge_var").is_err()
+    );
+
+    // 4. Silent truncation on an undersized buffer instead of returning `Err(())`.
+    struct TruncatingServices;
+    unsafe impl Services for TruncatingServices {
+        fn abort() -> ! {
+            std::process::abort()
+        }
+        fn getenv(name: &core::ffi::CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+            if name.to_bytes().eq_ignore_ascii_case(b"RIMALLOC_EDGE_VAR") {
+                if result.is_empty() {
+                    return Err(());
+                }
+                let val = b"12345";
+                let n = val.len().min(result.len());
+                result[..n].copy_from_slice(&val[..n]);
+                return Ok(Some(n));
+            }
+            Ok(None)
+        }
+    }
+    assert!(check_getenv_case_insensitive::<TruncatingServices>(c"rimalloc_edge_var").is_err());
+
+    // 5. Inconsistent `Ok(None)` on a non-empty buffer after matching `&mut []`.
+    struct FlakyPresenceServices;
+    unsafe impl Services for FlakyPresenceServices {
+        fn abort() -> ! {
+            std::process::abort()
+        }
+        fn getenv(name: &core::ffi::CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+            if name.to_bytes().eq_ignore_ascii_case(b"RIMALLOC_EDGE_VAR") && result.is_empty() {
+                return Err(());
+            }
+            Ok(None)
+        }
+    }
+    assert!(check_getenv_case_insensitive::<FlakyPresenceServices>(c"rimalloc_edge_var").is_err());
+}
+
+#[test]
+fn check_error_preserved_matches_obligation_5_boundary() {
+    thread_local! {
+        static ERR: Cell<i32> = const { Cell::new(0) };
+    }
+    let set_err = |e| ERR.with(|c| c.set(e));
+    let get_err = || ERR.with(Cell::get);
+
+    // `Services::getenv` is only called at startup (not in Obligation 5), so a
+    // `Pal` whose `getenv` sets `errno`/`LastError` must still pass.
+    struct ErrnoSettingGetenv;
+    unsafe impl Services for ErrnoSettingGetenv {
+        fn abort() -> ! {
+            std::process::abort()
+        }
+        fn getenv(_name: &core::ffi::CStr, _result: &mut [u8]) -> Result<Option<usize>, ()> {
+            ERR.with(|c| c.set(99));
+            Ok(None)
+        }
+    }
+    struct GetenvPal;
+    unsafe impl Pal for GetenvPal {
+        type Tls = ContextTls<ThreadLocalCtx>;
+        type Memory = StdAllocMemory;
+        type Lock = SpinLock<embedder::StdThreads>;
+        type Threads = embedder::StdThreads;
+        type Services = ErrnoSettingGetenv;
+    }
+    check_error_preserved::<GetenvPal>(set_err, get_err)
+        .expect("Services::getenv is outside Obligation 5 and must not fail check_error_preserved");
+
+    // Obligation 5 services (`clock_now_ms`, `write_stderr`) MUST fail if they clobber errno.
+    struct ClobbersClock;
+    unsafe impl Services for ClobbersClock {
+        fn abort() -> ! {
+            std::process::abort()
+        }
+        fn clock_now_ms() -> Option<u64> {
+            ERR.with(|c| c.set(99));
+            Some(1)
+        }
+    }
+    struct BadClockPal;
+    unsafe impl Pal for BadClockPal {
+        type Tls = ContextTls<ThreadLocalCtx>;
+        type Memory = StdAllocMemory;
+        type Lock = SpinLock<embedder::StdThreads>;
+        type Threads = embedder::StdThreads;
+        type Services = ClobbersClock;
+    }
+    assert!(check_error_preserved::<BadClockPal>(set_err, get_err).is_err());
+
+    struct ClobbersStderr;
+    unsafe impl Services for ClobbersStderr {
+        fn abort() -> ! {
+            std::process::abort()
+        }
+        fn write_stderr(_msg: &[u8]) {
+            ERR.with(|c| c.set(99));
+        }
+    }
+    struct BadStderrPal;
+    unsafe impl Pal for BadStderrPal {
+        type Tls = ContextTls<ThreadLocalCtx>;
+        type Memory = StdAllocMemory;
+        type Lock = SpinLock<embedder::StdThreads>;
+        type Threads = embedder::StdThreads;
+        type Services = ClobbersStderr;
+    }
+    assert!(check_error_preserved::<BadStderrPal>(set_err, get_err).is_err());
 }
 
 /// `StdAllocMemory` that can reserve, with one promise broken: `ZERO` claims a
@@ -208,25 +397,12 @@ unsafe impl<const ZERO: bool, const BITS: usize> Memory for Broken<ZERO, BITS> {
             ..alloc
         })
     }
-    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
-        // SAFETY: forwarded.
-        unsafe { StdAllocMemory::free(addr, size) }
-    }
     unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
         // SAFETY: the range is live and exclusively owned.
         unsafe { start.as_ptr().write_bytes(0xAA, size) };
         Ok(CommitOutcome { is_zero: false })
     }
-    unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
-        // SAFETY: forwarded.
-        unsafe { StdAllocMemory::decommit(start, size) }
-    }
-    unsafe fn reset(_start: NonNull<u8>, _size: usize) -> Result<(), OsError> {
-        Ok(())
-    }
-    unsafe fn protect(_: NonNull<u8>, _: usize, _: PageAccess) -> Result<(), OsError> {
-        Err(OsError::ENOSYS)
-    }
+    embedder::forward_memory!(StdAllocMemory: free, decommit, reset, protect);
 }
 
 /// Slots shared by every thread and thread identity, as if `Tls` were a global.
@@ -290,26 +466,7 @@ fn check_memory_rejects_false_zero_claims_bad_geometry_and_unreachable_addresses
         fn mem_config() -> MemConfig {
             MemConfig::new(4096, 4096, 30).with_address_range(0x10_0000, 1 << 30)
         }
-        unsafe fn alloc(_: OsAllocRequest) -> Result<OsAlloc, OsError> {
-            Err(OsError::ENOMEM)
-        }
-        unsafe fn free(_: NonNull<u8>, _: usize) -> Result<(), OsError> {
-            Ok(())
-        }
-        unsafe fn commit(_: NonNull<u8>, _: usize) -> Result<CommitOutcome, OsError> {
-            Ok(CommitOutcome { is_zero: false })
-        }
-        unsafe fn decommit(_: NonNull<u8>, _: usize) -> Result<DecommitOutcome, OsError> {
-            Ok(DecommitOutcome {
-                needs_recommit: false,
-            })
-        }
-        unsafe fn reset(_: NonNull<u8>, _: usize) -> Result<(), OsError> {
-            Ok(())
-        }
-        unsafe fn protect(_: NonNull<u8>, _: usize, _: PageAccess) -> Result<(), OsError> {
-            Err(OsError::ENOSYS)
-        }
+        embedder::forward_memory!(FixedRegion: alloc, free, commit, decommit, reset, protect);
     }
     assert!(check_memory::<BadBase>().is_err());
 
@@ -328,21 +485,7 @@ fn check_memory_rejects_false_zero_claims_bad_geometry_and_unreachable_addresses
             }
             unsafe { StdAllocMemory::alloc(req) }
         }
-        unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
-            unsafe { StdAllocMemory::free(addr, size) }
-        }
-        unsafe fn commit(s: NonNull<u8>, n: usize) -> Result<CommitOutcome, OsError> {
-            unsafe { StdAllocMemory::commit(s, n) }
-        }
-        unsafe fn decommit(s: NonNull<u8>, n: usize) -> Result<DecommitOutcome, OsError> {
-            unsafe { StdAllocMemory::decommit(s, n) }
-        }
-        unsafe fn reset(s: NonNull<u8>, n: usize) -> Result<(), OsError> {
-            unsafe { StdAllocMemory::reset(s, n) }
-        }
-        unsafe fn protect(s: NonNull<u8>, n: usize, a: PageAccess) -> Result<(), OsError> {
-            unsafe { StdAllocMemory::protect(s, n, a) }
-        }
+        embedder::forward_memory!(StdAllocMemory: free, commit, decommit, reset, protect);
     }
     assert!(check_memory::<RejectsSmallAlloc>().is_err());
 
@@ -355,15 +498,6 @@ fn check_memory_rejects_false_zero_claims_bad_geometry_and_unreachable_addresses
         fn mem_config() -> MemConfig {
             MemConfig::new(4096, 4096, BITS).with_can_decommit(true)
         }
-        unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
-            unsafe { StdAllocMemory::alloc(req) }
-        }
-        unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
-            unsafe { StdAllocMemory::free(addr, size) }
-        }
-        unsafe fn commit(_: NonNull<u8>, _: usize) -> Result<CommitOutcome, OsError> {
-            Ok(CommitOutcome { is_zero: false })
-        }
         unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
             // Simulate over-rounding into the next page when decommitting 1 page.
             if size == 4096 {
@@ -374,12 +508,7 @@ fn check_memory_rejects_false_zero_claims_bad_geometry_and_unreachable_addresses
                 needs_recommit: false,
             })
         }
-        unsafe fn reset(s: NonNull<u8>, n: usize) -> Result<(), OsError> {
-            unsafe { StdAllocMemory::reset(s, n) }
-        }
-        unsafe fn protect(s: NonNull<u8>, n: usize, a: PageAccess) -> Result<(), OsError> {
-            unsafe { StdAllocMemory::protect(s, n, a) }
-        }
+        embedder::forward_memory!(StdAllocMemory: alloc, free, commit, reset, protect);
     }
     assert!(check_memory::<ClobbersNeighbors>().is_err());
 }

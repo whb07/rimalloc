@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use crate::allocator::heap::HeapMeta;
-use crate::allocator::init::{subproc_stats, thread_is_initialized, visit_heaps};
+use crate::allocator::init::{default_theap_peek, subproc_stats, visit_heaps};
 use crate::internal::alloc_debug_assert;
 use crate::pal::Pal;
 use crate::pal::ProcessInfo;
@@ -73,7 +73,7 @@ impl HeapMeta {
 /// subprocess and all live heaps (merging the calling thread's local counters).
 pub fn subproc_snapshot<P: Pal>() -> LocalStats {
     let mut stats = subproc_stats().snapshot();
-    let thread_initialized = unsafe { thread_is_initialized::<P>() };
+    let thread_initialized = default_theap_peek::<P>().is_some();
     unsafe {
         visit_heaps::<P>(|heap| {
             let heap_stats = heap.stats();
@@ -177,7 +177,7 @@ pub fn summary<P: Pal>() -> StatsSummary {
     let mut summary = StatsSummary::from_atomic(subproc_stats());
     // Whether the calling thread has unflushed statistics of its own to add.
     // This never initializes the thread.
-    let thread_initialized = unsafe { thread_is_initialized::<P>() };
+    let thread_initialized = default_theap_peek::<P>().is_some();
     unsafe {
         visit_heaps::<P>(|heap| {
             summary.merge(StatsSummary::from_atomic(heap.stats()));

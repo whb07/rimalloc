@@ -567,7 +567,7 @@ mod libc_aliases {
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "malloc_good_size")]
     pub unsafe extern "C" fn unix_malloc_good_size_export(size: usize) -> usize {
-        rimalloc_core::__raw::page::bins::rounded_alloc_size::<crate::pal::ActivePal>(size)
+        rimalloc_core::Allocator::<crate::pal::ActivePal>::new().good_size(size)
     }
 
     /// # Safety
@@ -741,7 +741,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         unsafe {
-            rimalloc_core::__raw::init::process_init::<crate::pal::ActivePal>();
+            rimalloc_core::Allocator::<crate::pal::ActivePal>::new().init();
 
             let p = bootstrap::malloc(8);
             assert!(!p.is_null());

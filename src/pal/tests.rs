@@ -127,7 +127,7 @@ fn a_slot_is_private_to_its_thread() {
 #[cfg(all(unix, not(miri)))]
 #[test]
 fn explicit_thread_done_disarms_the_exit_hook() {
-    use rimalloc_core::__raw::{init::thread_done, testing::thread_init};
+    use rimalloc_core::__raw::testing::thread_init;
 
     let key = super::backend::thread_exit_key();
     let cleared = run_in_new_thread(move || {
@@ -137,7 +137,7 @@ fn explicit_thread_done_disarms_the_exit_hook() {
             // SAFETY: initialization registered the process-lifetime key;
             // `pthread_getspecific` only reads this thread's value.
             assert!(!unsafe { libc::pthread_getspecific(key) }.is_null());
-            unsafe { thread_done::<P>(core::ptr::null_mut()) };
+            unsafe { rimalloc_core::Allocator::<P>::new().thread_exit() };
             // SAFETY: the key stays registered after thread teardown. Only the
             // pointer value is inspected, never the released heap.
             cleared &= unsafe { libc::pthread_getspecific(key) }.is_null();
@@ -226,6 +226,7 @@ fn getenv_reports_too_long_present_and_missing() {
                 "--exact",
                 "pal::tests::getenv_reports_too_long_present_and_missing",
             ])
+            .stderr(std::process::Stdio::null())
             .status()
             .expect("spawn test child");
         assert!(status.success(), "getenv child failed: {status}");
@@ -237,9 +238,34 @@ fn getenv_reports_too_long_present_and_missing() {
         Err(())
     );
     assert_eq!(
+        <P as Pal>::Services::getenv(c"rimalloc_test_long_env", &mut []),
+        Err(())
+    );
+    assert_eq!(
         <P as Pal>::Services::getenv(c"rimalloc_test_empty_env", &mut small),
         Ok(Some(0))
     );
+    assert_eq!(
+        <P as Pal>::Services::getenv(c"rimalloc_test_empty_env", &mut []),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        <P as Pal>::Services::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut []),
+        Ok(None)
+    );
+    rimalloc_core::conformance::check_getenv_case_insensitive::<<P as Pal>::Services>(
+        c"rimalloc_test_long_env",
+    )
+    .expect("case-insensitive getenv conformance");
+
+    // Child stderr is redirected to `/dev/null`, so verify non-empty
+    // `write_stderr` reaches the OS write syscall without clobbering `errno`.
+    #[cfg(not(miri))]
+    {
+        super::set_errno(42);
+        <P as Pal>::Services::write_stderr(b"rimalloc stderr errno preservation probe\n");
+        assert_eq!(super::get_errno(), 42);
+    }
 
     let mut fits = [0u8; 100];
     assert_eq!(

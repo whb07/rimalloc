@@ -304,8 +304,6 @@ pub struct HostHooks {
     pub release_thread_slots: fn(),
     /// Removes the thread exit hook, at destructive teardown.
     pub remove_exit_hook: fn(),
-    /// Whether the calling thread is a Windows thread-pool worker.
-    pub is_in_threadpool: fn() -> bool,
     /// True if [`Services::random_buf`] cannot run while a thread heap is
     /// being initialized (macOS): it is seeded weakly, and the main thread's
     /// heap is reseeded afterwards.
@@ -326,7 +324,6 @@ impl HostHooks {
         lazy_cold_slots: false,
         release_thread_slots: || {},
         remove_exit_hook: || {},
-        is_in_threadpool: || false,
         random_after_init: false,
         missing_cpu_feature: || None,
         process_info: |pinfo| pinfo,
@@ -935,6 +932,14 @@ pub unsafe trait Threads: 'static {
 
     /// Hints the scheduler to let another runnable thread proceed.
     fn yield_now();
+
+    /// Whether the calling thread is a managed thread-pool worker (for example,
+    /// a Windows thread-pool thread), selecting tighter full-page retention and
+    /// abandoned-page reclaim heuristics.
+    #[inline(always)]
+    fn is_in_threadpool() -> bool {
+        false
+    }
 }
 
 /// Process abort and optional platform services.

@@ -14,8 +14,8 @@ use crate::allocator::arena::{
 use crate::allocator::config::{BIN_COUNT, MAX_ARENAS, MIB};
 use crate::allocator::free::free;
 use crate::allocator::init::{
-    default_theap_safe, heap_main, heap_main_stats, theap_cached_set, thread_init,
-    thread_is_initialized,
+    default_theap_peek, default_theap_safe, heap_main, heap_main_stats, theap_cached_set,
+    thread_init, thread_is_initialized,
 };
 use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::os;
@@ -945,7 +945,7 @@ impl HeapRef<'_> {
         // so final publication cannot fail due to slot-table growth.
         if !key.reserve::<P>() {
             error_message::<P>(
-                DiagnosticError::Corruption,
+                DiagnosticError::OutOfMemory,
                 format_args!("unable to allocate memory for thread local storage\n"),
             );
             return None;
@@ -958,7 +958,7 @@ impl HeapRef<'_> {
             (unsafe { create_theap::<P>(self.ptr(), default_theap.as_ref().tld_local()) })
         else {
             error_message::<P>(
-                DiagnosticError::Corruption,
+                DiagnosticError::OutOfMemory,
                 format_args!("unable to allocate memory for a thread local heap\n"),
             );
             return None;
@@ -973,7 +973,7 @@ impl HeapRef<'_> {
     #[inline(never)]
     pub(crate) fn peek_theap<P: Pal>(self) -> Option<ThreadHeapPtr> {
         if self.is_main() {
-            Some(default_theap_safe::<P>())
+            default_theap_peek::<P>()
         } else {
             self.theap_key().and_then(ThreadLocalKey::load::<P>)
         }
@@ -1027,7 +1027,7 @@ pub unsafe fn create<P: Pal>() -> *mut HeapMeta {
 
     let Some(theap_slot) = ThreadLocalKey::create::<P>() else {
         error_message::<P>(
-            DiagnosticError::Corruption,
+            DiagnosticError::OutOfMemory,
             format_args!("unable to dynamically create a thread local for a heap\n"),
         );
         // SAFETY: the zeroed heap metadata remains uniquely owned and

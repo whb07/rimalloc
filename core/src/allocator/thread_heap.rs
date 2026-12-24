@@ -118,7 +118,7 @@ impl Tld {
             thread_seq,
             subproc: Some(NonNull::from(subproc)),
             theaps: AllocMutex::new(IntrusiveList::new()),
-            is_in_threadpool: (P::HOSTED.is_in_threadpool)(),
+            is_in_threadpool: <P::Threads as crate::pal::Threads>::is_in_threadpool(),
             memid,
         }
     }

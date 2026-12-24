@@ -20,10 +20,6 @@ use super::contract::{
 // Context-backed TLS & manual thread exit (`ContextTls<C>`, `ManualExit`)
 // ---------------------------------------------------------------------------
 
-const CONTEXT_WORDS: usize = 8;
-
-const _: () = assert!(ThreadSlot::COUNT <= CONTEXT_WORDS);
-
 /// Cache-line-aligned per-thread allocator state for embedders without OS TLS.
 ///
 /// All-zero is the valid initial state, matching [`ThreadContext::new`] and
@@ -31,8 +27,10 @@ const _: () = assert!(ThreadSlot::COUNT <= CONTEXT_WORDS);
 /// [`ContextTls`], so a context must not move while its thread can allocate.
 #[repr(C, align(64))]
 pub struct ThreadContext {
-    words: [Cell<*mut u8>; CONTEXT_WORDS],
+    words: [Cell<*mut u8>; ThreadSlot::COUNT],
 }
+
+const _: () = assert!(core::mem::size_of::<ThreadContext>() == 64);
 
 // SAFETY: the allocator accesses a context only on the thread whose
 // `ThreadContextSource::current` returns it.
@@ -46,7 +44,7 @@ impl ThreadContext {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            words: [const { Cell::new(ptr::null_mut()) }; CONTEXT_WORDS],
+            words: [const { Cell::new(ptr::null_mut()) }; ThreadSlot::COUNT],
         }
     }
 

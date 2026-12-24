@@ -7,9 +7,8 @@ use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::allocator::alloc::aligned::zalloc_aligned;
-use crate::allocator::alloc::realloc_with_usable;
+use crate::allocator::alloc::zalloc;
 use crate::allocator::free::free;
-use crate::allocator::layout::{ShrinkPolicy, Zeroed};
 use crate::allocator::scalar::ThreadLocalKey;
 use crate::allocator::thread_heap::ThreadHeapPtr;
 use crate::internal::alloc_debug_assert;
@@ -200,23 +199,34 @@ impl CurrentThreadLocals {
 
         let size_new =
             size_of::<ThreadLocals>().checked_add(count.checked_mul(size_of::<TlsSlot>())?)?;
-        let old_ptr = if count_old == 0 {
-            ptr::null_mut()
-        } else {
-            old.as_ptr().cast()
-        };
-        // SAFETY: a nonempty token owns this thread's allocation; the empty
-        // sentinel maps to null. `size_new` covers the requested slot count.
-        let ptr = unsafe {
-            realloc_with_usable::<P>(old_ptr, size_new, Zeroed::Yes, ShrinkPolicy::MayShrink)
-        }?
-        .block()
-        .ptr
-        .cast::<ThreadLocals>();
-        // SAFETY: the allocation is writable and sized for `count` slots.
-        unsafe { (*ptr.as_ptr()).count = count };
-        THREAD_LOCALS_EVER_USED.store(true, Ordering::Release);
+        let ptr = ptr::NonNull::new(zalloc::<P>(size_new).cast::<ThreadLocals>())?;
+        // SAFETY: `ptr` is freshly zeroed for `size_new` bytes, and when
+        // `count_old > 0`, `old` holds `count_old < count` live `TlsSlot`s.
+        unsafe {
+            if count_old > 0 {
+                let size_old = size_of::<ThreadLocals>() + count_old * size_of::<TlsSlot>();
+                ptr::copy_nonoverlapping(
+                    old.as_ptr().cast::<u8>(),
+                    ptr.as_ptr().cast::<u8>(),
+                    size_old,
+                );
+            }
+            (*ptr.as_ptr()).count = count;
+        }
         set_thread_locals_ptr::<P>(ptr.as_ptr());
+        // Dynamic OS TLS backends (e.g. macOS/Android lazy pthread keys or
+        // Windows expansion slots) may silently drop writes under slot
+        // exhaustion. Roll back `ptr` and leave any prior table intact.
+        if thread_locals_ptr::<P>() != ptr.as_ptr() {
+            // SAFETY: `ptr` was allocated above and never retained in TLS.
+            unsafe { free::<P>(ptr.as_ptr().cast()) };
+            return None;
+        }
+        THREAD_LOCALS_EVER_USED.store(true, Ordering::Release);
+        if count_old > 0 {
+            // SAFETY: TLS now points to `ptr`, so the old table is unreferenced.
+            unsafe { free::<P>(old.as_ptr().cast()) };
+        }
         Some(Self {
             ptr,
             _current_thread: PhantomData,

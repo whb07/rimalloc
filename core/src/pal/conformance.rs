@@ -12,8 +12,8 @@ use core::num::NonZeroUsize;
 use core::ptr::{self, NonNull};
 
 use super::contract::{
-    CommitMode, LargePageRequest, LockWord, MemConfig, Memory, OsAlloc, OsAllocRequest, PageAccess,
-    Pal, RawLock, Services, ThreadSlot, Tls,
+    CommitMode, LargePageRequest, LockWord, MemConfig, Memory, NumaNodeMask, OsAlloc,
+    OsAllocRequest, PageAccess, Pal, RawLock, Services, ThreadSlot, Tls,
 };
 use crate::allocator::config::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
 
@@ -506,7 +506,8 @@ pub fn check_memory<M: Memory>() -> Result<(), ConformanceError> {
 ///
 /// - `clock_now_ms()` is monotonic across consecutive calls when present.
 /// - `write_stderr(&[])` and `random_buf` run cleanly without unwinding.
-/// - `getenv` cleanly handles an unset probe variable without panicking.
+/// - `getenv` returns `Ok(None)` for an unset probe variable (both non-empty
+///   and empty output buffers).
 pub fn check_services<S: Services>() -> Result<(), ConformanceError> {
     if let (Some(t1), Some(t2)) = (S::clock_now_ms(), S::clock_now_ms()) {
         require(
@@ -522,7 +523,48 @@ pub fn check_services<S: Services>() -> Result<(), ConformanceError> {
     let _ = S::random_buf(&mut entropy);
 
     let mut env_buf = [0u8; 32];
-    let _ = S::getenv(c"rimalloc_conformance_probe_unset_7f9a", &mut env_buf);
+    require(
+        S::getenv(c"rimalloc_conformance_probe_unset_7f9a", &mut env_buf) == Ok(None),
+        "check_services",
+        "getenv must return Ok(None) for an unset variable",
+    )?;
+    require(
+        S::getenv(c"rimalloc_conformance_probe_unset_7f9a", &mut []) == Ok(None),
+        "check_services",
+        "getenv must return Ok(None) for an unset variable with an empty buffer",
+    )?;
+    Ok(())
+}
+
+/// Validates ASCII case-insensitive lookup and undersized-buffer reporting on
+/// [`Services::getenv`].
+///
+/// Pass a lowercase name `lowercase_set_name` whose uppercase (or mixed-case)
+/// counterpart is set in the current non-privileged environment.
+pub fn check_getenv_case_insensitive<S: Services>(
+    lowercase_set_name: &core::ffi::CStr,
+) -> Result<(), ConformanceError> {
+    let empty_probe = S::getenv(lowercase_set_name, &mut []);
+    require(
+        empty_probe != Ok(None),
+        "check_getenv_case_insensitive",
+        "getenv missed a set variable when queried in lowercase (must ignore ASCII case)",
+    )?;
+    let mut buf = [0u8; 64];
+    if let Ok(Some(len)) = S::getenv(lowercase_set_name, &mut buf)
+        && len > 0
+    {
+        require(
+            empty_probe == Err(()),
+            "check_getenv_case_insensitive",
+            "getenv must return Err(()) when a non-empty value does not fit in an empty buffer",
+        )?;
+        require(
+            S::getenv(lowercase_set_name, &mut buf[..len - 1]) == Err(()),
+            "check_getenv_case_insensitive",
+            "getenv must return Err(()) when the buffer is 1 byte shorter than the value",
+        )?;
+    }
     Ok(())
 }
 
@@ -569,7 +611,7 @@ pub fn check_error_preserved<P: Pal>(
 
     let _restore = Restore(get_err(), set_err);
 
-    let saved_recurse = P::Tls::get::<{ ThreadSlot::RECURSE }>();
+    let saved_slots = read_all_slots::<P::Tls>();
     let _ = check_preserved(
         set_err,
         get_err,
@@ -580,45 +622,57 @@ pub fn check_error_preserved<P: Pal>(
         set_err,
         get_err,
         "Tls::get modified errno/LastError",
-        P::Tls::get::<{ ThreadSlot::RECURSE }>,
+        read_all_slots::<P::Tls>,
     )?;
     let mut marker = 0u8;
-    let set_res = check_preserved(
-        set_err,
-        get_err,
-        "Tls::set modified errno/LastError",
-        || {
-            P::Tls::set::<{ ThreadSlot::RECURSE }>(ptr::from_mut(&mut marker));
-        },
-    );
-    let restore_res = check_preserved(
-        set_err,
-        get_err,
-        "Tls::set modified errno/LastError",
-        || {
-            P::Tls::set::<{ ThreadSlot::RECURSE }>(saved_recurse);
-        },
-    );
-    set_res?;
-    restore_res?;
+    for (slot, &saved) in saved_slots.iter().enumerate() {
+        let set_res = check_preserved(
+            set_err,
+            get_err,
+            "Tls::set modified errno/LastError",
+            || write_slot::<P::Tls>(slot, ptr::from_mut(&mut marker)),
+        );
+        let restore_res = check_preserved(
+            set_err,
+            get_err,
+            "Tls::set modified errno/LastError",
+            || write_slot::<P::Tls>(slot, saved),
+        );
+        set_res?;
+        restore_res?;
+    }
 
     let word = LockWord::new();
-    set_err(ERR_SENTINEL);
-    let locked = P::Lock::try_lock(&word);
-    let err_try = get_err();
-    if locked {
-        // SAFETY: acquired above.
-        unsafe { P::Lock::unlock(&word) };
-    }
-    let err_unlock = get_err();
-    P::Lock::lock(&word);
-    let err_lock = get_err();
-    // SAFETY: acquired above.
-    unsafe { P::Lock::unlock(&word) };
+    let locked = check_preserved(
+        set_err,
+        get_err,
+        "RawLock::try_lock modified errno/LastError",
+        || P::Lock::try_lock(&word),
+    )?;
     require(
-        locked && err_try == ERR_SENTINEL && err_unlock == ERR_SENTINEL && err_lock == ERR_SENTINEL,
+        locked,
         "check_error_preserved",
-        "RawLock operation modified errno/LastError",
+        "RawLock::try_lock failed on fresh LockWord",
+    )?;
+    check_preserved(
+        set_err,
+        get_err,
+        "RawLock::unlock modified errno/LastError",
+        // SAFETY: acquired above.
+        || unsafe { P::Lock::unlock(&word) },
+    )?;
+    check_preserved(
+        set_err,
+        get_err,
+        "RawLock::lock modified errno/LastError",
+        || P::Lock::lock(&word),
+    )?;
+    check_preserved(
+        set_err,
+        get_err,
+        "RawLock::unlock modified errno/LastError",
+        // SAFETY: acquired above.
+        || unsafe { P::Lock::unlock(&word) },
     )?;
 
     let _ = check_preserved(
@@ -632,6 +686,37 @@ pub fn check_error_preserved<P: Pal>(
         get_err,
         "Services::write_stderr modified errno/LastError",
         || P::Services::write_stderr(b""),
+    )?;
+    let mut env_buf = [0u8; 32];
+    let _ = check_preserved(
+        set_err,
+        get_err,
+        "Services::getenv modified errno/LastError",
+        || P::Services::getenv(c"rimalloc_conformance_probe_unset_7f9a", &mut env_buf),
+    )?;
+    let _ = check_preserved(
+        set_err,
+        get_err,
+        "Services::NUMA.current_node modified errno/LastError",
+        P::Services::NUMA.current_node,
+    )?;
+    let nodes = check_preserved(
+        set_err,
+        get_err,
+        "Services::NUMA.nodes modified errno/LastError",
+        P::Services::NUMA.nodes,
+    )?;
+    let _ = check_preserved(
+        set_err,
+        get_err,
+        "Services::NUMA.cpu_nodes modified errno/LastError",
+        P::Services::NUMA.cpu_nodes,
+    )?;
+    let _ = check_preserved(
+        set_err,
+        get_err,
+        "Services::NUMA.nearest_node modified errno/LastError",
+        || (P::Services::NUMA.nearest_node)(0, nodes.intersect(NumaNodeMask::SINGLE_ZERO)),
     )?;
 
     if P::Memory::SOURCE.has_os_alloc() {

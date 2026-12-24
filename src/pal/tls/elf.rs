@@ -10,11 +10,11 @@ use core::num::NonZeroUsize;
 
 use rimalloc_core::{HostHooks, ThreadSlot};
 
-const _: () = assert!(ThreadSlot::COUNT <= 8 && size_of::<usize>() == 8);
+const _: () = assert!(ThreadSlot::COUNT == 4 && size_of::<usize>() == 8);
 const _: () = assert!(ThreadSlot::THEAP_DEFAULT == 0 && ThreadSlot::THEAP_CACHED == 1);
 const _: () = assert!(ThreadSlot::THREAD_LOCALS == 2 && ThreadSlot::RECURSE == 3);
 
-// The block: eight words, aligned as a pointer is. A stricter alignment than
+// The block: four words, aligned as a pointer is. A stricter alignment than
 // the process's static thread-local area has (16 bytes on aarch64 glibc)
 // makes the loader refuse to `dlopen` a library that holds this block. The
 // heap and thread-local-table slots start at their empty sentinels so the
@@ -26,16 +26,12 @@ global_asm!(
     ".globl __rimalloc_tls_v1",
     ".hidden __rimalloc_tls_v1",
     ".type __rimalloc_tls_v1,%tls_object",
-    ".size __rimalloc_tls_v1,64",
+    ".size __rimalloc_tls_v1,32",
     ".p2align 3",
     "__rimalloc_tls_v1:",
     ".quad {theap_empty}",
     ".quad {theap_empty}",
     ".quad {thread_locals_empty}",
-    ".quad 0",
-    ".quad 0",
-    ".quad 0",
-    ".quad 0",
     ".quad 0",
     ".popsection",
     theap_empty = sym rimalloc_core::__raw::init::THEAP_EMPTY,

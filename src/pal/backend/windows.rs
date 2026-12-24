@@ -84,7 +84,6 @@ unsafe impl rimalloc_core::Pal for HostPal {
     const SIMD_ZERO: bool = true;
     #[cfg(not(miri))]
     const HOSTED: HostHooks = HostHooks {
-        is_in_threadpool,
         process_info,
         ..tls::HOOKS
     };
@@ -351,12 +350,13 @@ unsafe impl rimalloc_core::Threads for Os {
         // SAFETY: `SwitchToThread` has no preconditions.
         let _ = unsafe { sys::SwitchToThread() };
     }
-}
 
-#[cfg(not(miri))]
-fn is_in_threadpool() -> bool {
-    // SAFETY: the TEB is live for the calling thread.
-    !unsafe { sys::teb_thread_pool_data() }.is_null()
+    #[cfg(not(miri))]
+    #[inline]
+    fn is_in_threadpool() -> bool {
+        // SAFETY: the TEB is live for the calling thread.
+        !unsafe { sys::teb_thread_pool_data() }.is_null()
+    }
 }
 
 #[cfg(not(miri))]
@@ -532,25 +532,36 @@ unsafe impl rimalloc_core::Services for Os {
 
     #[cfg(not(miri))]
     fn getenv(name: &CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
-        let size = u32::try_from(result.len()).unwrap_or(u32::MAX);
-        if size == 0 {
-            return Ok(None);
-        }
         let _last_error = PreserveLastError::enter();
-        // SAFETY: `SetLastError` and `GetLastError` have no preconditions;
-        // `name` is nul-terminated and `result` is writable for `size` bytes.
-        unsafe { sys::SetLastError(0) };
-        let len = unsafe {
-            sys::GetEnvironmentVariableA(name.as_ptr(), result.as_mut_ptr().cast::<c_char>(), size)
+        // `GetEnvironmentVariableA` needs 1 extra byte in `lpBuffer` for a
+        // trailing NUL (`nSize == value_len + 1`). Probe through a stack buffer
+        // for small slices (including `&mut []` and 64-byte option buffers) so
+        // exact-fit values succeed without trailing-NUL truncation and empty
+        // `result` buffers report `Err(())` / `Ok(Some(0))` truthfully.
+        let mut scratch = [0u8; 129];
+        let (buf_ptr, cap) = if result.len() < scratch.len() {
+            (scratch.as_mut_ptr(), (result.len() + 1) as u32)
+        } else {
+            let cap = u32::try_from(result.len()).unwrap_or(u32::MAX);
+            (result.as_mut_ptr(), cap)
         };
+        // SAFETY: `SetLastError` and `GetLastError` have no preconditions;
+        // `name` is nul-terminated and `buf_ptr` is writable for `cap` bytes.
+        unsafe { sys::SetLastError(0) };
+        let len =
+            unsafe { sys::GetEnvironmentVariableA(name.as_ptr(), buf_ptr.cast::<c_char>(), cap) };
         let err = unsafe { sys::GetLastError() };
         if len == 0 {
             // Only `err == 0` indicates an explicitly empty variable; any
             // Win32 error (including `ERROR_ENVVAR_NOT_FOUND`) is treated
             // as missing rather than a truthy empty string.
             if err == 0 { Ok(Some(0)) } else { Ok(None) }
-        } else if len < size {
-            Ok(Some(len as usize))
+        } else if len < cap {
+            let n = len as usize;
+            if result.len() < scratch.len() {
+                result[..n].copy_from_slice(&scratch[..n]);
+            }
+            Ok(Some(n))
         } else {
             Err(())
         }
@@ -650,7 +661,7 @@ unsafe extern "system" fn loader_detach(module: *mut c_void, reason: u32, _reser
                 crate::pal::process_detach();
             }
             sys::DLL_THREAD_DETACH => {
-                rimalloc_core::__raw::init::thread_done::<HostPal>(ptr::null_mut())
+                rimalloc_core::Allocator::<HostPal>::new().thread_exit();
             }
             _ => {}
         }

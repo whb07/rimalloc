@@ -25,6 +25,7 @@ pub(crate) use subproc::{
     visit_heaps,
 };
 pub use thread::{default_safe as default_theap_safe, done as thread_done, init as thread_init};
+pub(crate) use tls::default_theap_peek;
 pub use tls::{default_theap, empty_theap, theap_cached_set, thread_id, thread_is_initialized};
 
 static PROCESS_INIT: ReentrantOnce = ReentrantOnce::new();
@@ -307,6 +308,9 @@ pub unsafe fn process_init<P: Pal>() {
         P::Services::abort();
     }
     check_bound_pal::<P>();
+    if subproc::main_destroyed() {
+        return;
+    }
     #[cfg(debug_assertions)]
     crate::internal::install_debug_fail_handler(options::debug_assert_fail_handler::<P>);
     #[cfg(rimalloc_model_trace)]
@@ -377,6 +381,7 @@ pub unsafe fn process_done<P: Pal>() {
     unsafe {
         let destroy_on_exit = options::destroy_on_exit();
         if destroy_on_exit {
+            tls::disarm_current_theap_tls::<P>();
             thread_local::done::<P>();
             (P::HOSTED.remove_exit_hook)();
             subproc::unsafe_destroy_all::<P>();
@@ -388,13 +393,14 @@ pub unsafe fn process_done<P: Pal>() {
         if options::show_stats() || options::verbose() {
             stats::print_subproc::<P>();
         }
-        // Only release process-wide TLS keys/indices when the caller opted into
-        // destructive teardown; during normal exit detached threads and later
-        // destructors may still invoke the allocator.
+        // Only release process-wide TLS keys/indices and divert interposed
+        // callers to `AfterDestroy` when the caller opted into destructive
+        // teardown; during normal exit detached threads, later destructors,
+        // arena growth, purging, and diagnostics keep working normally.
         if destroy_on_exit {
             (P::HOSTED.release_thread_slots)();
+            OS_PRELOADING.store(true, Ordering::Release);
         }
-        OS_PRELOADING.store(true, Ordering::Release);
     }
 }
 
@@ -437,10 +443,16 @@ pub(crate) mod tests {
         unsafe {
             super::process_init::<P>();
             assert_eq!(interposed_alloc(), InterposedAlloc::Allocator);
+            assert!(!super::is_preloading());
             let before = crate::allocator::alloc::malloc::<P>(64);
             assert!(!before.is_null());
             super::process_done::<P>();
             assert_eq!(interposed_alloc(), InterposedAlloc::Allocator);
+            assert!(
+                !super::is_preloading(),
+                "ordinary non-destructive teardown must not re-enter preloading mode"
+            );
+            crate::Allocator::<P>::new().print_stats();
             // Far more blocks than the bootstrap allocator has slots.
             let mut blocks = [core::ptr::null_mut(); 1024];
             for block in &mut blocks {
@@ -573,21 +585,25 @@ pub(crate) mod tests {
 
         use crate::pal::{Pal, ThreadSlot, Tls};
         use crate::test_pal::{StdMemory, StdServices, TestThreads};
-        use crate::{Allocator, Stats};
+        use crate::{Allocator, Heap, Stats};
 
         static DROP_DEFAULT: AtomicBool = AtomicBool::new(false);
+        static DROP_LOCALS: AtomicBool = AtomicBool::new(false);
 
         struct DroppingTls;
 
         // SAFETY: delegates to `TestPal::Tls` except deliberately drops writes
-        // to `THEAP_DEFAULT` while `DROP_DEFAULT` is set (simulating exhausted
-        // dynamic OS TLS slots).
+        // to `THEAP_DEFAULT` / `THREAD_LOCALS` while enabled (simulating
+        // exhausted dynamic OS TLS slots).
         unsafe impl Tls for DroppingTls {
             fn get<const SLOT: usize>() -> *mut u8 {
                 <P as Pal>::Tls::get::<SLOT>()
             }
             fn set<const SLOT: usize>(value: *mut u8) {
                 if SLOT == ThreadSlot::THEAP_DEFAULT && DROP_DEFAULT.load(Ordering::Acquire) {
+                    return;
+                }
+                if SLOT == ThreadSlot::THREAD_LOCALS && DROP_LOCALS.load(Ordering::Acquire) {
                     return;
                 }
                 <P as Pal>::Tls::set::<SLOT>(value);
@@ -632,6 +648,26 @@ pub(crate) mod tests {
             before,
             "dropped THEAP_DEFAULT writes must not leak thread heaps or thread stats"
         );
+
+        // Regression (2.1): dropping `THREAD_LOCALS` writes on an already-
+        // initialized thread must fail `Heap::allocate` cleanly without
+        // panicking debug assertions or leaking `ThreadLocals` / `ThreadHeap`s.
+        let heap_a = Heap::<DropPal>::new().expect("heap_a");
+        let heap_b = Heap::<DropPal>::new().expect("heap_b");
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        DROP_LOCALS.store(true, Ordering::Release);
+        for _ in 0..4 {
+            assert!(heap_a.allocate(layout).is_err());
+            assert!(heap_b.allocate(layout).is_err());
+        }
+        DROP_LOCALS.store(false, Ordering::Release);
+        let ok = heap_a
+            .allocate(layout)
+            .expect("heap_a recovers once TLS accepts writes");
+        unsafe { heap_a.deallocate(ok.cast(), layout) };
+        drop(heap_a);
+        drop(heap_b);
+        unsafe { alloc.thread_exit() };
     }
 
     /// Regression (2.5): setting `RIMALLOC_MAX_VABITS` below the addresses the

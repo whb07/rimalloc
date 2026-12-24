@@ -4,7 +4,7 @@ use crate::pal::ActivePal as P;
 #[cfg(all(target_os = "linux", not(miri)))]
 #[test]
 fn process_init_initializes_large_page_config() {
-    unsafe { rimalloc_core::__raw::init::process_init::<P>() };
+    rimalloc_core::Allocator::<P>::new().init();
     assert!(rimalloc_core::__raw::testing::os::can_use_large_page(
         1 << 30,
         2 << 20
@@ -20,16 +20,27 @@ fn interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown() {
         "RIMALLOC_TEST_AFTER_DESTROY_CHILD",
         "host_tests::init::interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown",
         || unsafe {
-            rimalloc_core::__raw::init::process_init::<P>();
+            let alloc = rimalloc_core::Allocator::<P>::new();
+            alloc.init();
             let mut options = rimalloc_core::__raw::testing::OptionOverrides::<P>::lock();
             options.set_enabled(rimalloc_core::__raw::testing::OptionId::DestroyOnExit, true);
-            rimalloc_core::__raw::init::process_done::<P>();
+            alloc.process_exit();
             let state = interposed_alloc();
-            libc::_exit(if state == InterposedAlloc::AfterDestroy {
-                0
-            } else {
-                1
-            });
+            // Post-destroy core allocation attempts must fail closed without
+            // clearing `AfterDestroy` back to `Allocator`.
+            let layout = core::alloc::Layout::from_size_align(64, 8).unwrap();
+            let post_alloc = alloc.allocate(layout);
+            let state_after = interposed_alloc();
+            libc::_exit(
+                if state == InterposedAlloc::AfterDestroy
+                    && post_alloc.is_err()
+                    && state_after == InterposedAlloc::AfterDestroy
+                {
+                    0
+                } else {
+                    1
+                },
+            );
         },
     );
 }

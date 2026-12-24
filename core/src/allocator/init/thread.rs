@@ -17,7 +17,7 @@ use crate::pal::{Pal, Threads as _, Tls as _};
 
 use super::{
     MAIN_THREAD_ID, THEAP_MAIN, TLD_MAIN, default_theap, empty_theap, heap_main, heap_main_stats,
-    init_main_heap, is_main_thread_fast, theap_cached_set, thread_is_initialized,
+    init_main_heap, is_main_thread_fast, thread_is_initialized,
 };
 
 /// # Safety
@@ -228,11 +228,7 @@ impl TldPtr {
         // current-thread teardown exclusively owns these TLS publications. Clear
         // the destructor association before releasing metadata: publishing the
         // empty sentinel alone leaves the old pthread/FLS value registered.
-        unsafe {
-            P::Threads::exit_hook_arm(None);
-            empty.set_as_default::<P>();
-            theap_cached_set::<P>(None);
-        }
+        unsafe { super::tls::disarm_current_theap_tls::<P>() };
 
         // SAFETY: the caller keeps the initialized TLD, its subprocess association,
         // and its linked thread heaps live for exclusive thread teardown.
@@ -278,6 +274,9 @@ pub fn default_safe<P: Pal>() -> ThreadHeapPtr {
 
 #[inline(always)]
 pub(super) fn init_default<P: Pal>() -> Option<ThreadHeapPtr> {
+    if super::subproc::main_destroyed() {
+        return None;
+    }
     // SAFETY: `process_init_inner` reaches this point after establishing the
     // primitive and allocator TLS scaffolding, while `init` first completes
     // process initialization. Both are the current thread's initialization

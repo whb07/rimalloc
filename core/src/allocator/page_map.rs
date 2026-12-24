@@ -402,14 +402,14 @@ unsafe fn commit_chunk<P: Pal>(
 
 /// The number of address bits the page map covers.
 fn address_bits<P: Pal>() -> usize {
-    // A platform with an address base fixes the mapped span itself.
-    let configured = if P::Memory::ADDRESS_BASE {
-        None
+    let vbits = if P::Memory::ADDRESS_BASE {
+        // A platform with an address base fixes the mapped span itself.
+        let (_, span) = os::address_range::<P>();
+        (usize::BITS - span.saturating_sub(1).leading_zeros()) as usize
     } else {
-        options::max_va_bits(MAX_VA_BITS)
+        options::max_va_bits(MAX_VA_BITS).unwrap_or_else(os::virtual_address_bits)
     };
-    let vbits = configured.unwrap_or_else(|| os::virtual_address_bits().min(MAX_VA_BITS));
-    vbits.max(PAGE_MAP_SUB_SHIFT + ARENA_SLICE_SHIFT)
+    vbits.clamp(PAGE_MAP_SUB_SHIFT + ARENA_SLICE_SHIFT, MAX_VA_BITS)
 }
 
 /// The number of top-level entries for `vbits` address bits.
@@ -1203,5 +1203,81 @@ mod tests {
         assert_eq!(at(BASE + SPAN), None);
         assert_eq!(at(BASE - 1), None);
         assert_eq!(at(0), None);
+    }
+
+    /// Regression (2.3): when `Memory::ADDRESS_BASE` is true and `address_span`
+    /// is much smaller than `1 << virtual_address_bits` (for example,
+    /// `MemConfig::DEFAULT.with_address_range(base, 4 << 20)`), `address_bits`
+    /// must size the top-level page map to `address_span` rather than demanding
+    /// a multi-MiB 47/48-bit top-level table that exceeds the donated region.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn address_base_page_map_sizes_to_address_span_not_max_va_bits() {
+        use crate::allocator::init::tests::is_child_running;
+        use crate::pal::{
+            CommitOutcome, DecommitOutcome, MemConfig, Memory, MemorySource, OsAlloc,
+            OsAllocRequest, OsError, PageAccess, Pal,
+        };
+        use crate::test_pal::{StdServices, TestCtx, TestThreads};
+
+        const TEST: &str = "allocator::page_map::tests::address_base_page_map_sizes_to_address_span_not_max_va_bits";
+        if !is_child_running("RIMALLOC_TEST_SMALL_SPAN_CHILD", TEST, &[]) {
+            return;
+        }
+
+        struct SmallSpanMemory;
+        unsafe impl Memory for SmallSpanMemory {
+            const SOURCE: MemorySource = MemorySource::Donated;
+            const FOREIGN_POINTERS: bool = true;
+            const ADDRESS_BASE: bool = true;
+
+            fn mem_config() -> MemConfig {
+                MemConfig::DEFAULT
+                    .with_can_decommit(false)
+                    .with_overcommit(false)
+                    .with_min_arena_size(2 << 20)
+                    .with_address_range(0xffff_8000_0000_0000, 4 << 20)
+            }
+
+            unsafe fn alloc(_: OsAllocRequest) -> Result<OsAlloc, OsError> {
+                Err(OsError::ENOMEM)
+            }
+            unsafe fn free(_: NonNull<u8>, _: usize) -> Result<(), OsError> {
+                Ok(())
+            }
+            unsafe fn commit(_: NonNull<u8>, _: usize) -> Result<CommitOutcome, OsError> {
+                Ok(CommitOutcome { is_zero: false })
+            }
+            unsafe fn decommit(_: NonNull<u8>, _: usize) -> Result<DecommitOutcome, OsError> {
+                Ok(DecommitOutcome {
+                    needs_recommit: false,
+                })
+            }
+            unsafe fn reset(_: NonNull<u8>, _: usize) -> Result<(), OsError> {
+                Ok(())
+            }
+            unsafe fn protect(_: NonNull<u8>, _: usize, _: PageAccess) -> Result<(), OsError> {
+                Err(OsError::ENOSYS)
+            }
+        }
+
+        struct SmallSpanPal;
+        unsafe impl Pal for SmallSpanPal {
+            type Tls = crate::parts::ContextTls<TestCtx>;
+            type Memory = SmallSpanMemory;
+            type Lock = crate::parts::SpinLock<TestThreads>;
+            type Threads = TestThreads;
+            type Services = StdServices;
+        }
+
+        assert_eq!(
+            super::address_bits::<SmallSpanPal>(),
+            PAGE_MAP_SUB_SHIFT + ARENA_SLICE_SHIFT,
+            "4 MiB address_span must clamp to a single top-level page-map entry"
+        );
+        assert_eq!(
+            super::top_level_count(super::address_bits::<SmallSpanPal>()),
+            1
+        );
     }
 }

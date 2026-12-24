@@ -10,7 +10,8 @@ use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
 use std::thread;
 
 use rimalloc_core::conformance::{
-    check_error_preserved, check_lock, check_memory, check_pal, check_services, check_tls,
+    check_error_preserved, check_getenv_case_insensitive, check_lock, check_memory, check_pal,
+    check_services, check_tls,
 };
 use rimalloc_core::parts::{
     ContextTls, FixedRegion, ManualExit, SpinLock, ThreadContext, ThreadContextSource, WaitLock,
@@ -37,6 +38,18 @@ struct TestServices;
 unsafe impl Services for TestServices {
     fn abort() -> ! {
         std::process::abort()
+    }
+
+    fn getenv(name: &core::ffi::CStr, result: &mut [u8]) -> Result<Option<usize>, ()> {
+        if name.to_bytes().eq_ignore_ascii_case(b"RIMALLOC_FAKE_VAR") {
+            let val = b"12345";
+            if val.len() > result.len() {
+                return Err(());
+            }
+            result[..val.len()].copy_from_slice(val);
+            return Ok(Some(val.len()));
+        }
+        Ok(None)
     }
 }
 
@@ -158,6 +171,8 @@ fn ready_made_parts_pass_conformance_checks() {
         .expect("FixedRegion 16 KiB page conformance");
     check_memory::<StdAllocMemory>().expect("StdAllocMemory conformance");
     check_services::<TestServices>().expect("Services conformance");
+    check_getenv_case_insensitive::<TestServices>(c"rimalloc_fake_var")
+        .expect("case-insensitive getenv conformance");
     check_pal::<TestPal>().expect("Pal conformance");
 
     thread_local! {

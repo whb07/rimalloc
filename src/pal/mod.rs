@@ -120,7 +120,7 @@ pub(crate) use backend::{EINVAL, ENOMEM, set_errno};
 #[cfg(not(miri))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn process_attach() {
-    unsafe { rimalloc_core::__raw::init::process_init::<ActivePal>() }
+    rimalloc_core::Allocator::<ActivePal>::new().init();
 }
 
 /// # Safety
@@ -130,7 +130,7 @@ pub(crate) unsafe extern "C" fn process_attach() {
 #[cfg(not(miri))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn process_detach() {
-    unsafe { rimalloc_core::__raw::init::process_done::<ActivePal>() }
+    unsafe { rimalloc_core::Allocator::<ActivePal>::new().process_exit() };
 }
 
 #[cfg(test)]

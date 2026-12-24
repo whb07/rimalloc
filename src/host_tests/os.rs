@@ -14,7 +14,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
         "RIMALLOC_TEST_OS_TRIM_STATS_CHILD",
         "host_tests::os::committed_aligned_os_trim_balances_reserved_and_committed_stats",
         || unsafe {
-            rimalloc_core::__raw::init::process_init::<P>();
+            rimalloc_core::Allocator::<P>::new().init();
             let page = page_size();
             let size = page;
             let alignment = page.checked_mul(256).unwrap();
@@ -74,7 +74,7 @@ fn page_faults_include_memory_touched_for_the_first_time() {
 #[test]
 fn unix_prim_decommit_and_recommit_round_trip() {
     unsafe {
-        rimalloc_core::__raw::init::process_init::<P>();
+        rimalloc_core::Allocator::<P>::new().init();
         let page = page_size();
         let size = page * 4;
         let req = OsAllocRequest {

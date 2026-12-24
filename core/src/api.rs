@@ -63,6 +63,18 @@ impl core::error::Error for CAllocError {}
 /// `max_align_t`) and every zero-size request returns a unique non-null block.
 const C_MIN_ALIGN_SIZE: usize = 16;
 
+#[inline(always)]
+fn c_aligned_req(size: usize, align: usize) -> Result<usize, CAllocError> {
+    if !align.is_power_of_two() {
+        return Err(CAllocError::InvalidAlignment);
+    }
+    Ok(if align <= C_MIN_ALIGN_SIZE {
+        size.max(C_MIN_ALIGN_SIZE)
+    } else {
+        size.max(1)
+    })
+}
+
 #[inline]
 fn c_alloc_in<P: Pal>(
     heap_ptr: Option<HeapRef<'_>>,
@@ -79,14 +91,7 @@ fn c_alloc_aligned_in<P: Pal>(
     align: usize,
     zero: bool,
 ) -> Result<NonNull<u8>, CAllocError> {
-    if !align.is_power_of_two() {
-        return Err(CAllocError::InvalidAlignment);
-    }
-    let req = if align <= C_MIN_ALIGN_SIZE {
-        size.max(C_MIN_ALIGN_SIZE)
-    } else {
-        size.max(1)
-    };
+    let req = c_aligned_req(size, align)?;
     // SAFETY: `req >= 1`, `align` is a power of two, and any `Some(h)` is live.
     let ptr = unsafe { alloc_routed::<P, *mut core::ffi::c_void>(heap_ptr, req, align, zero) };
     NonNull::new(ptr.cast()).ok_or(CAllocError::OutOfMemory)
@@ -98,21 +103,31 @@ unsafe fn c_realloc_in<P: Pal>(
     ptr: Option<NonNull<u8>>,
     new_size: usize,
 ) -> Result<NonNull<u8>, CAllocError> {
+    unsafe { c_realloc_aligned_in::<P>(heap_ptr, ptr, new_size, C_MIN_ALIGN_SIZE) }
+}
+
+#[inline]
+unsafe fn c_realloc_aligned_in<P: Pal>(
+    heap_ptr: Option<HeapRef<'_>>,
+    ptr: Option<NonNull<u8>>,
+    new_size: usize,
+    align: usize,
+) -> Result<NonNull<u8>, CAllocError> {
     let Some(p) = ptr else {
-        return c_alloc_in::<P>(heap_ptr, new_size, false);
+        return c_alloc_aligned_in::<P>(heap_ptr, new_size, align, false);
     };
-    let req = new_size.max(C_MIN_ALIGN_SIZE);
-    let aligned = is_aligned_pow2(p.as_ptr(), C_MIN_ALIGN_SIZE);
+    let req = c_aligned_req(new_size, align)?;
+    let ptr_aligned = is_aligned_pow2(p.as_ptr(), align);
     // SAFETY: caller proves `p` is a live allocation from this allocator/heap.
     let outcome = unsafe {
         realloc_in::<P>(
             heap_ptr,
             p.as_ptr(),
             req,
-            C_MIN_ALIGN_SIZE,
+            align,
             Zeroed::No,
             ShrinkPolicy::MayShrink,
-            aligned,
+            ptr_aligned,
         )
     }
     .ok_or(CAllocError::OutOfMemory)?;
@@ -127,7 +142,6 @@ fn dangling_for(layout: Layout) -> NonNull<u8> {
 
 #[inline]
 unsafe fn dealloc_raw<P: Pal>(ptr: *mut u8, layout: Layout) {
-    init::debug_assert_bound_pal::<P>();
     // SAFETY: caller proves `ptr` is a live allocation from this allocator
     // matching `layout`; `free_size_aligned` validates size and alignment
     // only when `DEBUG_MODE` is true and inlines straight to `free` in release.
@@ -153,6 +167,7 @@ pub unsafe fn alloc_routed<P: Pal, R: alloc::AllocResult>(
     align: usize,
     zero: bool,
 ) -> R {
+    init::debug_assert_bound_pal::<P>();
     let natural = aligned::malloc_satisfies_alignment(size, align);
     unsafe {
         match (heap, natural) {
@@ -207,6 +222,7 @@ pub unsafe fn realloc_in<P: Pal>(
     shrink: ShrinkPolicy,
     ptr_aligned: bool,
 ) -> Option<ReallocOutcome> {
+    init::debug_assert_bound_pal::<P>();
     debug_assert!(!ptr_aligned || is_aligned_pow2(ptr, new_align));
     let natural = ptr_aligned && aligned::malloc_satisfies_alignment(new_size, new_align);
     // SAFETY: forwarded from the caller's contract.
@@ -397,11 +413,20 @@ impl<P: Pal> Allocator<P> {
     /// Runs process-wide teardown once: folds main-heap statistics into the
     /// subprocess, prints statistics if [`Config::show_stats_on_exit`] (or
     /// verbose mode) is enabled, and releases process-global resources if
-    /// destructive teardown is configured.
+    /// destructive teardown (`RIMALLOC_DESTROY_ON_EXIT=1`) is configured.
+    ///
+    /// In default (non-destructive) mode the allocator, arenas, purging, and
+    /// diagnostics remain usable afterward for late destructors and detached
+    /// threads.
     ///
     /// # Safety
     /// Must be called at most once during process shutdown after no other
-    /// threads are performing destructive lifecycle operations.
+    /// threads are performing destructive lifecycle operations. When
+    /// destructive teardown (`RIMALLOC_DESTROY_ON_EXIT=1`) is enabled, all
+    /// heaps, arenas, and the page map are unmapped: no other threads may
+    /// remain active in the allocator or fire thread-exit hooks afterward, and
+    /// no pre-existing allocations or [`Heap<P>`] handles may be accessed or
+    /// freed after this call (subsequent allocation attempts fail closed).
     #[inline]
     pub unsafe fn process_exit(&self) {
         init::check_bound_pal::<P>();
@@ -435,6 +460,17 @@ impl<P: Pal> Allocator<P> {
         unsafe { init::thread_done::<P>(ptr::null_mut()) };
     }
 
+    #[inline(always)]
+    fn check_fork_pal() {
+        const {
+            assert!(
+                <P::Services as pal::Services>::HAS_FORK,
+                "fork hooks require a platform whose `Services::HAS_FORK` is true"
+            );
+        }
+        init::check_bound_pal::<P>();
+    }
+
     /// Quiesces allocator locks and fork-sensitive critical sections before
     /// `fork(2)`.
     ///
@@ -450,13 +486,7 @@ impl<P: Pal> Allocator<P> {
     /// exactly once with `fork_parent` / `fork_child`.
     #[inline]
     pub unsafe fn fork_prepare(&self) {
-        const {
-            assert!(
-                <P::Services as crate::pal::Services>::HAS_FORK,
-                "`fork_prepare` needs a platform whose `Services::HAS_FORK` is true"
-            );
-        }
-        init::check_bound_pal::<P>();
+        Self::check_fork_pal();
         init::fork_prepare::<P>();
     }
 
@@ -467,7 +497,7 @@ impl<P: Pal> Allocator<P> {
     /// calling thread.
     #[inline]
     pub unsafe fn fork_parent(&self) {
-        init::check_bound_pal::<P>();
+        Self::check_fork_pal();
         init::fork_reopen();
     }
 
@@ -483,7 +513,7 @@ impl<P: Pal> Allocator<P> {
     /// while freeing blocks owned by that vanished thread.
     #[inline]
     pub unsafe fn fork_child(&self) {
-        init::check_bound_pal::<P>();
+        Self::check_fork_pal();
         init::fork_reopen();
     }
 
@@ -552,6 +582,32 @@ impl<P: Pal> Allocator<P> {
         unsafe { c_realloc_in::<P>(None, ptr, new_size) }
     }
 
+    /// Aligned variant of [`realloc_raw`](Self::realloc_raw): resizes `ptr` to
+    /// at least `new_size` bytes aligned to `align`, preserving the smaller of
+    /// the old and new byte counts.
+    ///
+    /// - Rejects zero or non-power-of-two `align` with
+    ///   [`CAllocError::InvalidAlignment`], leaving any `Some(p)` untouched.
+    /// - `ptr = None` behaves like
+    ///   [`alloc_aligned_raw(new_size, align)`](Self::alloc_aligned_raw).
+    /// - On [`Err(CAllocError::OutOfMemory)`](CAllocError::OutOfMemory), the
+    ///   original allocation remains live and untouched.
+    /// - Never writes `errno`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this allocator that is not concurrently freed or reallocated.
+    #[inline]
+    pub unsafe fn realloc_aligned_raw(
+        &self,
+        ptr: Option<NonNull<u8>>,
+        new_size: usize,
+        align: usize,
+    ) -> Result<NonNull<u8>, CAllocError> {
+        // SAFETY: forwarded from caller contract.
+        unsafe { c_realloc_aligned_in::<P>(None, ptr, new_size, align) }
+    }
+
     /// C-shaped `free`: releases `ptr` (no-op when `None`). Never writes
     /// `errno`.
     ///
@@ -560,6 +616,7 @@ impl<P: Pal> Allocator<P> {
     /// this allocator or a live [`Heap<P>`] that has not already been freed.
     #[inline]
     pub unsafe fn free_raw(&self, ptr: Option<NonNull<u8>>) {
+        init::debug_assert_bound_pal::<P>();
         if let Some(p) = ptr {
             // SAFETY: caller proves `p` is a live allocation from this allocator.
             unsafe { free::free::<P>(p.as_ptr().cast()) };
@@ -576,6 +633,7 @@ impl<P: Pal> Allocator<P> {
     /// not already been freed.
     #[inline]
     pub unsafe fn free_sized_raw(&self, ptr: Option<NonNull<u8>>, size: usize) {
+        init::debug_assert_bound_pal::<P>();
         if let Some(p) = ptr {
             // SAFETY: caller proves `p` is live and matches `size`.
             unsafe { free::free_size::<P>(p.as_ptr().cast(), size) };
@@ -597,6 +655,7 @@ impl<P: Pal> Allocator<P> {
         size: usize,
         align: usize,
     ) {
+        init::debug_assert_bound_pal::<P>();
         if let Some(p) = ptr {
             // SAFETY: caller proves `p` is live and matches `size` and `align`.
             unsafe { free::free_size_aligned::<P>(p.as_ptr().cast(), size, align) };
@@ -609,7 +668,7 @@ impl<P: Pal> Allocator<P> {
     #[inline]
     #[must_use]
     pub fn good_size(&self, size: usize) -> usize {
-        init::prepare::<P>();
+        init::check_bound_pal::<P>();
         alloc::rounded_alloc_size::<P>(size)
     }
 
@@ -622,6 +681,7 @@ impl<P: Pal> Allocator<P> {
     #[inline]
     #[must_use]
     pub unsafe fn usable_size_raw(&self, ptr: Option<NonNull<u8>>) -> usize {
+        init::debug_assert_bound_pal::<P>();
         match ptr {
             // SAFETY: caller proves `p` is a live allocation from this allocator.
             Some(p) => unsafe { free::usable_size::<P>(p.as_ptr().cast()) },
@@ -725,9 +785,11 @@ impl<P: Pal> Allocator<P> {
     /// Never initializes a thread heap or refills an empty direct-cache bin.
     /// Embedders using a dedicated interrupt [`ThreadContext`](crate::parts::ThreadContext)
     /// (per `Pal` obligation 9) must pre-warm the required size classes on that
-    /// context from non-interrupt code (for example, by allocating and freeing
-    /// blocks of those sizes while interrupts are masked) before atomic
-    /// allocations can hit.
+    /// context from non-interrupt code while interrupts are masked, **keeping at
+    /// least one live anchor block allocated per pre-warmed size class** until
+    /// context teardown (for example, allocating two blocks and freeing one) so
+    /// periodic retired-page collection never releases the page and local
+    /// [`try_free_atomic`](Self::try_free_atomic) sees `used > 1`.
     ///
     /// # Safety
     /// The caller must hold exclusive access to the calling thread/CPU's
@@ -1011,6 +1073,25 @@ impl<P: Pal> Heap<P> {
         unsafe { c_realloc_in::<P>(Some(self.heap()), ptr, new_size) }
     }
 
+    /// Aligned variant of [`realloc_raw`](Self::realloc_raw) scoped to this
+    /// heap. Rejects zero or non-power-of-two `align` with
+    /// [`CAllocError::InvalidAlignment`] (leaving `ptr` live) and never writes
+    /// `errno`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this heap.
+    #[inline]
+    pub unsafe fn realloc_aligned_raw(
+        &self,
+        ptr: Option<NonNull<u8>>,
+        new_size: usize,
+        align: usize,
+    ) -> Result<NonNull<u8>, CAllocError> {
+        // SAFETY: forwarded from caller contract.
+        unsafe { c_realloc_aligned_in::<P>(Some(self.heap()), ptr, new_size, align) }
+    }
+
     /// C-shaped `free` for a block allocated from this heap (`None` is a
     /// no-op). Never writes `errno`.
     ///
@@ -1021,6 +1102,36 @@ impl<P: Pal> Heap<P> {
     pub unsafe fn free_raw(&self, ptr: Option<NonNull<u8>>) {
         // SAFETY: forwarded from caller contract.
         unsafe { Allocator::<P>::new().free_raw(ptr) };
+    }
+
+    /// C23-shaped `free_sized` for a block allocated from this heap (`None` is
+    /// a no-op), validating `size` in debug builds. Never writes `errno`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this heap with requested size `size`.
+    #[inline]
+    pub unsafe fn free_sized_raw(&self, ptr: Option<NonNull<u8>>, size: usize) {
+        // SAFETY: forwarded from caller contract.
+        unsafe { Allocator::<P>::new().free_sized_raw(ptr, size) };
+    }
+
+    /// C23-shaped `free_aligned_sized` for a block allocated from this heap
+    /// (`None` is a no-op), validating `size` and power-of-two `align` in debug
+    /// builds. Never writes `errno`.
+    ///
+    /// # Safety
+    /// If `ptr` is `Some(p)`, `p` must denote a live allocation returned by
+    /// this heap with requested size `size` and power-of-two alignment `align`.
+    #[inline]
+    pub unsafe fn free_aligned_sized_raw(
+        &self,
+        ptr: Option<NonNull<u8>>,
+        size: usize,
+        align: usize,
+    ) {
+        // SAFETY: forwarded from caller contract.
+        unsafe { Allocator::<P>::new().free_aligned_sized_raw(ptr, size, align) };
     }
 
     /// C-shaped usable-size query (`0` for `None`).

@@ -26,15 +26,24 @@ use crate::pal::parts::{ContextTls, SpinLock, ThreadContext, ThreadContextSource
 
 const PAGE_SIZE: usize = 4096;
 
+static EXIT_HOOK: OnceLock<unsafe extern "C" fn(*mut core::ffi::c_void)> = OnceLock::new();
+
 struct ThreadCtxGuard {
     ctx: NonNull<ThreadContext>,
 }
 
 impl Drop for ThreadCtxGuard {
     fn drop(&mut self) {
-        // `CURRENT_CTX` is a `const`-initialized `!needs_drop` TLS cell, so it
-        // remains valid while `thread_done` reads and clears thread slots.
-        unsafe { crate::allocator::init::thread_done::<TestPal>(ptr::null_mut()) };
+        // `CURRENT_CTX` and `EXIT_TOKEN` are `const`-initialized `!needs_drop`
+        // TLS cells, so they remain valid while the installed exit hook reads
+        // and clears thread slots for whichever `Pal` bound this process.
+        let token = EXIT_TOKEN.with(|cell| cell.replace(ptr::null_mut()));
+        if !token.is_null()
+            && let Some(&cb) = EXIT_HOOK.get()
+        {
+            // SAFETY: `token` was armed via `exit_hook_arm` for the bound `Pal`.
+            unsafe { cb(token) };
+        }
         CURRENT_CTX.with(|cell| cell.set(ptr::null_mut()));
         // SAFETY: `self.ctx` was created by `Box::into_raw` below and is freed once.
         unsafe { drop(Box::from_raw(self.ctx.as_ptr())) };
@@ -43,6 +52,7 @@ impl Drop for ThreadCtxGuard {
 
 std::thread_local! {
     static CURRENT_CTX: Cell<*mut ThreadContext> = const { Cell::new(ptr::null_mut()) };
+    static EXIT_TOKEN: Cell<*mut core::ffi::c_void> = const { Cell::new(ptr::null_mut()) };
     static CTX_GUARD: RefCell<Option<ThreadCtxGuard>> = const { RefCell::new(None) };
 }
 
@@ -70,9 +80,21 @@ unsafe impl ThreadContextSource for TestCtx {
 
 pub(crate) struct TestThreads;
 
-// SAFETY: default exit hooks are no-ops (`ThreadCtxGuard::drop` runs
-// `thread_done`), and `std::thread::yield_now` neither allocates nor unwinds.
+// SAFETY: `exit_hook_install` / `exit_hook_arm` dispatch through
+// `ThreadCtxGuard::drop` for the bound `Pal`, and `std::thread::yield_now`
+// neither allocates nor unwinds.
 unsafe impl Threads for TestThreads {
+    unsafe fn exit_hook_install(cb: unsafe extern "C" fn(*mut core::ffi::c_void)) {
+        let _ = EXIT_HOOK.set(cb);
+    }
+
+    unsafe fn exit_hook_arm(token: Option<NonNull<core::ffi::c_void>>) {
+        if token.is_some() {
+            let _ = TestCtx::current();
+        }
+        EXIT_TOKEN.with(|cell| cell.set(token.map_or(ptr::null_mut(), NonNull::as_ptr)));
+    }
+
     #[inline]
     fn yield_now() {
         std::thread::yield_now();

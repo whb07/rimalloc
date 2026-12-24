@@ -77,7 +77,7 @@ pub unsafe extern "C" fn __rimalloc_macos_malloc_aligned(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_good_size(size: usize) -> usize {
-    rimalloc_core::__raw::page::bins::rounded_alloc_size::<P>(size)
+    rimalloc_core::Allocator::<P>::new().good_size(size)
 }
 
 /// Returns the usable size of the allocation that starts at `p`, or 0 when
@@ -106,7 +106,7 @@ pub unsafe extern "C" fn __rimalloc_macos_owns(p: *const c_void) -> bool {
 /// Must not race with allocator teardown.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_collect(force: bool) {
-    unsafe { rimalloc_core::__raw::thread_heap::collect::<P>(force) }
+    rimalloc_core::Allocator::<P>::new().collect(force);
 }
 
 /// # Safety
@@ -120,14 +120,14 @@ pub unsafe extern "C" fn __rimalloc_macos_in_heap_region(p: *const c_void) -> bo
 /// Must not race with allocator teardown.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_stats_print() {
-    rimalloc_core::__raw::stats::print_subproc::<P>()
+    rimalloc_core::Allocator::<P>::new().print_stats();
 }
 
 /// # Safety
 /// Called from the Mach-O process constructor.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_process_init() {
-    unsafe { rimalloc_core::__raw::init::process_init::<P>() }
+    rimalloc_core::Allocator::<P>::new().init();
 }
 
 /// Quiesces allocator locks for libmalloc's `_malloc_fork_prepare` callback
@@ -135,14 +135,16 @@ pub unsafe extern "C" fn __rimalloc_macos_process_init() {
 /// prepare handlers so allocator locks cannot invert with `libobjc`/`dyld`.
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_fork_prepare() {
-    rimalloc_core::__raw::atomic::fork_prepare::<P>();
+    // SAFETY: invoked once by libmalloc's fork prepare hook before `fork(2)`.
+    unsafe { rimalloc_core::Allocator::<P>::new().fork_prepare() };
 }
 
 /// Reopens allocator locks in libmalloc's `_malloc_fork_parent` and
 /// `_malloc_fork_child` callbacks (`force_unlock` and `reinit_lock`).
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_fork_reopen() {
-    rimalloc_core::__raw::atomic::fork_reopen();
+    // SAFETY: invoked by libmalloc's parent/child post-fork hooks.
+    unsafe { rimalloc_core::Allocator::<P>::new().fork_parent() };
 }
 
 core::arch::global_asm!(

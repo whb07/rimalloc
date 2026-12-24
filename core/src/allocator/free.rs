@@ -932,6 +932,7 @@ pub(crate) unsafe fn route_free<P: Pal>(p: *mut c_void) {
 /// As for [`route_free`].
 #[inline(always)]
 pub unsafe fn route_free_inline<P: Pal>(p: *mut c_void) {
+    crate::allocator::init::debug_assert_bound_pal::<P>();
     // The page map finds no page for null, as C's does, so null needs no test
     // here; it reaches `route_free_validated`, which returns. A map with an
     // address base has no location for null at all.
@@ -1067,6 +1068,7 @@ unsafe fn route_free_validated<P: Pal>(p: *mut c_void, msg: &'static str) {
 /// valid for synchronous invocation, must not incompatibly reenter pointer
 /// validation, and must not unwind.
 unsafe fn route_usable_size<P: Pal>(p: *const c_void, msg: &'static str) -> usize {
+    crate::allocator::init::debug_assert_bound_pal::<P>();
     if p.is_null() {
         return 0;
     }

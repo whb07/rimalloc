@@ -286,13 +286,13 @@ pub mod __capi {
     /// # Safety
     /// `p` may be null or arbitrary.
     pub unsafe fn owns(p: *const c_void) -> bool {
-        unsafe { rimalloc_core::__raw::heap::check_owned::<P>(p) }
+        rimalloc_core::Allocator::<P>::new().owns(p.cast())
     }
 
     /// # Safety
     /// Must not race with allocator teardown.
     pub unsafe fn collect(force: bool) {
-        unsafe { rimalloc_core::__raw::thread_heap::collect::<P>(force) }
+        rimalloc_core::Allocator::<P>::new().collect(force);
     }
 
     impl From<crate::Stats> for RawStats {

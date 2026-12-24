@@ -123,7 +123,7 @@ impl PagePtr {
 /// Returns the calling thread's initialized default (main-heap) thread heap
 /// without initializing it.
 #[inline]
-pub(super) fn default_theap_peek<P: Pal>() -> Option<ThreadHeapPtr> {
+pub(crate) fn default_theap_peek<P: Pal>() -> Option<ThreadHeapPtr> {
     // SAFETY: reads the current thread's default-heap slot.
     let theap = ThreadHeapPtr::new(unsafe { default_theap_raw::<P>() })?;
     // SAFETY: the slot holds the static empty sentinel or a live current-thread heap.
@@ -156,6 +156,21 @@ impl ThreadHeapPtr {
                 P::Threads::exit_hook_arm(Some(self.as_non_null().cast()));
             };
         }
+    }
+}
+
+/// Disarms the calling thread's exit hook and resets its default and cached
+/// thread-heap TLS slots to the empty sentinel / null.
+///
+/// # Safety
+/// Must run during current-thread or process teardown before releasing the
+/// calling thread's thread heaps.
+#[inline]
+pub(super) unsafe fn disarm_current_theap_tls<P: Pal>() {
+    unsafe {
+        P::Threads::exit_hook_arm(None);
+        empty_theap().set_as_default::<P>();
+        theap_cached_set::<P>(None);
     }
 }
 

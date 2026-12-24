@@ -103,7 +103,7 @@ pub mod __raw {
     }
 
     pub mod atomic {
-        pub use crate::internal::atomic::{SyncCell, fork_prepare, fork_reopen};
+        pub use crate::internal::atomic::SyncCell;
     }
 
     #[cfg(feature = "bench-diagnostics")]
@@ -133,15 +133,12 @@ pub mod __raw {
     }
 
     pub mod heap {
-        pub use crate::allocator::heap::{
-            HeapMeta, HeapPtr, HeapRef, check_owned, create, destroy,
-        };
+        pub use crate::allocator::heap::{HeapMeta, HeapPtr, HeapRef, create, destroy};
     }
 
     pub mod init {
         pub use crate::allocator::init::{
-            InterposedAlloc, THEAP_EMPTY, interposed_alloc, is_preloading, process_done,
-            process_init, thread_done,
+            InterposedAlloc, THEAP_EMPTY, interposed_alloc, is_preloading,
         };
     }
 
@@ -167,9 +164,6 @@ pub mod __raw {
     }
 
     pub mod page {
-        pub mod bins {
-            pub use crate::allocator::page::bins::rounded_alloc_size;
-        }
         pub use crate::allocator::page::{Page, malloc_generic_entry, offsets, retire_page};
     }
 
@@ -177,10 +171,6 @@ pub mod __raw {
         pub use crate::allocator::page_map::{
             PAGE_MAP, PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot, is_in_heap_region, lookup_registered,
         };
-    }
-
-    pub mod ptr {
-        pub use crate::allocator::ptr::ptr_is_aligned;
     }
 
     pub mod stack_str {
@@ -191,12 +181,8 @@ pub mod __raw {
         pub use crate::allocator::scalar::{Alignment, DiagnosticError};
     }
 
-    pub mod stats {
-        pub use crate::allocator::stats::print_subproc;
-    }
-
     pub mod thread_heap {
-        pub use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr, collect};
+        pub use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr};
     }
 
     pub mod thread_local {

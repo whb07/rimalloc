@@ -156,7 +156,7 @@ fn stats_capture_does_not_initialize_fresh_thread() {
         // allocate through rimalloc before the closure runs; explicitly
         // tear down the thread's allocator state so we always test the
         // uninitialized -> `Stats::capture()` -> still uninitialized path.
-        unsafe { rimalloc_core::__raw::init::thread_done::<P>(core::ptr::null_mut()) };
+        unsafe { rimalloc_core::Allocator::<P>::new().thread_exit() };
         assert!(!unsafe { rimalloc_core::__raw::testing::thread_is_initialized::<P>() });
         let stats = Stats::capture();
         assert!(stats.peak_reserved_bytes >= stats.reserved_bytes);
@@ -279,20 +279,31 @@ fn try_free_atomic_frees_non_empty_local_and_fails_closed_on_last_block_or_aband
     unsafe { heap.deallocate(b2, layout) };
     drop(heap);
 
-    // Abandoned page: a block allocated on a worker thread that exits must
-    // cause `try_free_atomic` to return `false` (never claims an abandoned page).
-    let abandoned_addr = std::thread::spawn(move || {
-        let b = alloc.allocate(layout).expect("worker alloc");
-        b.as_ptr().cast::<u8>() as usize
-    })
-    .join()
-    .unwrap();
-    let abandoned_ptr = core::ptr::NonNull::new(abandoned_addr as *mut u8).unwrap();
+    // Abandoned page: a block allocated from an isolated heap whose creating
+    // thread tears down its thread heaps (keeping the heap itself alive so no
+    // concurrent test thread on `Rimalloc` can reclaim the page) must cause
+    // `try_free_atomic` to return `false` (never claims an abandoned page).
+    let (abandoned_tx, abandoned_rx) = std::sync::mpsc::channel();
+    let (abandoned_done_tx, abandoned_done_rx) = std::sync::mpsc::channel();
+    let abandoned_worker = std::thread::spawn(move || {
+        let worker_heap = Heap::new().expect("worker heap");
+        let b = worker_heap.allocate(layout).expect("worker alloc");
+        let addr = b.as_ptr().cast::<u8>() as usize;
+        // Abandon `worker_heap`'s thread-local page while keeping `worker_heap`
+        // alive until the main thread finishes testing `try_free_atomic`.
+        unsafe { rimalloc_core::Allocator::<P>::new().thread_exit() };
+        abandoned_tx.send(addr).unwrap();
+        let _ = abandoned_done_rx.recv();
+        drop(worker_heap);
+    });
+    let abandoned_ptr = core::ptr::NonNull::new(abandoned_rx.recv().unwrap() as *mut u8).unwrap();
     assert!(
         !unsafe { alloc.try_free_atomic(abandoned_ptr) },
         "abandoned page must fail closed in try_free_atomic"
     );
     unsafe { alloc.deallocate(abandoned_ptr, layout) };
+    let _ = abandoned_done_tx.send(());
+    abandoned_worker.join().unwrap();
 
     // Foreign owned page (live worker thread holds the page): succeeds via
     // single-shot CAS in release, debug, and secure builds (read-only padding

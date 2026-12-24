@@ -7,7 +7,6 @@ use core::mem::size_of;
 #[cfg(any(test, rimalloc_export_libc_aliases))]
 use core::ptr;
 use rimalloc_core::__raw::alloc::aligned::alloc_aligned;
-use rimalloc_core::__raw::ptr::ptr_is_aligned;
 
 /// # Safety
 ///
@@ -32,7 +31,7 @@ pub(super) unsafe fn posix_memalign(p: *mut *mut c_void, alignment: usize, size:
     if q.is_null() {
         return ENOMEM;
     }
-    debug_assert!(ptr_is_aligned(q, alignment));
+    debug_assert!(q.addr().is_multiple_of(alignment));
     unsafe { *p = q };
     0
 }
@@ -44,7 +43,7 @@ pub(super) unsafe fn posix_memalign(p: *mut *mut c_void, alignment: usize, size:
 pub(super) unsafe fn memalign(alignment: usize, size: usize) -> *mut c_void {
     let p = finish_aligned(unsafe { alloc_aligned::<P>(size, alignment) }, alignment);
     if !p.is_null() {
-        debug_assert!(ptr_is_aligned(p, alignment));
+        debug_assert!(p.addr().is_multiple_of(alignment));
     }
     p
 }

@@ -11,6 +11,42 @@ use crate::pal::ActivePal as P;
 
 pub use rimalloc_core::AllocError;
 
+macro_rules! delegate_self {
+    (
+        |$this:ident| $target:expr;
+        safe {
+            $(
+                $(#[$meta:meta])*
+                pub fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) $(-> $ret:ty)?;
+            )*
+        }
+        unsafe {
+            $(
+                $(#[$umeta:meta])*
+                pub unsafe fn $uname:ident(&self $(, $uarg:ident : $uty:ty)* $(,)?) $(-> $uret:ty)?;
+            )*
+        }
+    ) => {
+        $(
+            $(#[$meta])*
+            #[inline]
+            pub fn $name(&self $(, $arg : $ty)*) $(-> $ret)? {
+                let $this = self;
+                ($target).$name($($arg),*)
+            }
+        )*
+        $(
+            $(#[$umeta])*
+            #[inline]
+            pub unsafe fn $uname(&self $(, $uarg : $uty)*) $(-> $uret)? {
+                let $this = self;
+                // SAFETY: forwarded from caller contract.
+                unsafe { ($target).$uname($($uarg),*) }
+            }
+        )*
+    };
+}
+
 /// Process-wide `rimalloc` allocator handle.
 ///
 /// Implements [`GlobalAlloc`] for use with `#[global_allocator]`, and provides
@@ -37,190 +73,152 @@ impl Rimalloc {
         rimalloc_core::Allocator::new()
     }
 
-    /// Allocates a block satisfying `layout`.
-    ///
-    /// For zero-size layouts, returns a dangling properly aligned empty slice
-    /// without touching the allocator. For non-zero layouts, the returned slice
-    /// length is the actual usable capacity (`>= layout.size()`).
-    #[inline]
-    pub fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        Self::core().allocate(layout)
-    }
+    delegate_self! {
+        |_s| Self::core();
+        safe {
+            /// Allocates a block satisfying `layout`.
+            ///
+            /// For zero-size layouts, returns a dangling properly aligned empty slice
+            /// without touching the allocator. For non-zero layouts, the returned slice
+            /// length is the actual usable capacity (`>= layout.size()`).
+            pub fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError>;
 
-    /// Allocates a zero-initialized block satisfying `layout`.
-    #[inline]
-    pub fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        Self::core().allocate_zeroed(layout)
-    }
+            /// Allocates a zero-initialized block satisfying `layout`.
+            pub fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError>;
 
-    /// Deallocates a block previously returned by [`Rimalloc`].
-    ///
-    /// # Safety
-    ///
-    /// If `layout.size() > 0`, `ptr` must denote a live allocation returned by
-    /// this allocator with a layout compatible with `layout`, and must not be
-    /// used after this call.
-    ///
-    /// A block that came from a [`Heap`] may be freed here from any thread
-    /// while that heap is alive. Dropping the heap frees the block, so no free
-    /// of it may overlap or follow the drop.
-    #[inline]
-    pub unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        // SAFETY: forwarded from caller contract.
-        unsafe { Self::core().deallocate(ptr, layout) }
-    }
+            /// Returns `true` if `ptr` maps to a registered allocator page slice
+            /// currently managed by `rimalloc`.
+            ///
+            /// This performs a lock-free page-map membership check: it is exact for
+            /// allocation base pointers (and interior offsets `< 4 MiB - 64 KiB`), does
+            /// not test whether an individual block inside a live page has already been
+            /// freed, and returns `false` for zero-sized dangling pointers and interior
+            /// offsets past the first page-map registration window of multi-megabyte
+            /// huge allocations.
+            #[must_use]
+            pub fn owns(&self, ptr: *const u8) -> bool;
 
-    /// Grows an existing allocation to `new_layout` (`new_layout.size() >=
-    /// old_layout.size()`), preserving the first `old_layout.size()` bytes.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` and `old_layout` must describe a live allocation from this
-    /// allocator (or a zero-size layout), and `new_layout.size() >=
-    /// old_layout.size()`.
-    #[inline]
-    pub unsafe fn grow(
-        &self,
-        ptr: NonNull<u8>,
-        old_layout: Layout,
-        new_layout: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        // SAFETY: forwarded from caller contract.
-        unsafe { Self::core().grow(ptr, old_layout, new_layout) }
-    }
+            /// Triggers garbage collection and memory reclamation for the current
+            /// thread (`force = true` performs eager purging of idle arena slices).
+            pub fn collect(&self, force: bool);
+        }
+        unsafe {
+            /// Deallocates a block previously returned by [`Rimalloc`].
+            ///
+            /// # Safety
+            ///
+            /// If `layout.size() > 0`, `ptr` must denote a live allocation returned by
+            /// this allocator with a layout compatible with `layout`, and must not be
+            /// used after this call.
+            ///
+            /// A block that came from a [`Heap`] may be freed here from any thread
+            /// while that heap is alive. Dropping the heap frees the block, so no free
+            /// of it may overlap or follow the drop.
+            pub unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);
 
-    /// Like [`grow`](Self::grow), zero-initializing bytes in
-    /// `old_layout.size()..returned.len()`.
-    ///
-    /// # Safety
-    ///
-    /// Same safety contract as [`grow`](Self::grow).
-    #[inline]
-    pub unsafe fn grow_zeroed(
-        &self,
-        ptr: NonNull<u8>,
-        old_layout: Layout,
-        new_layout: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        // SAFETY: forwarded from caller contract.
-        unsafe { Self::core().grow_zeroed(ptr, old_layout, new_layout) }
-    }
+            /// Grows an existing allocation to `new_layout` (`new_layout.size() >=
+            /// old_layout.size()`), preserving the first `old_layout.size()` bytes.
+            ///
+            /// # Safety
+            ///
+            /// `ptr` and `old_layout` must describe a live allocation from this
+            /// allocator (or a zero-size layout), and `new_layout.size() >=
+            /// old_layout.size()`.
+            pub unsafe fn grow(
+                &self,
+                ptr: NonNull<u8>,
+                old_layout: Layout,
+                new_layout: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError>;
 
-    /// Shrinks an existing allocation to `new_layout` (`new_layout.size() <=
-    /// old_layout.size()`), preserving the first `new_layout.size()` bytes.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` and `old_layout` must describe a live allocation from this
-    /// allocator, and `new_layout.size() <= old_layout.size()`.
-    #[inline]
-    pub unsafe fn shrink(
-        &self,
-        ptr: NonNull<u8>,
-        old_layout: Layout,
-        new_layout: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        // SAFETY: forwarded from caller contract.
-        unsafe { Self::core().shrink(ptr, old_layout, new_layout) }
-    }
+            /// Like [`grow`](Self::grow), zero-initializing bytes in
+            /// `old_layout.size()..returned.len()`.
+            ///
+            /// # Safety
+            ///
+            /// Same safety contract as [`grow`](Self::grow).
+            pub unsafe fn grow_zeroed(
+                &self,
+                ptr: NonNull<u8>,
+                old_layout: Layout,
+                new_layout: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError>;
 
-    /// Lock-free, non-allocating fast-path allocation from the current thread's
-    /// already-populated small-page free list.
-    ///
-    /// Never takes an allocator lock or calls the OS/platform allocator.
-    /// Returns `None` if the thread heap is uninitialized, the layout exceeds
-    /// the small fast-path bounds, or the local free list is empty.
-    ///
-    /// # Safety
-    ///
-    /// The caller must hold exclusive access to the calling thread/CPU's
-    /// allocator context — this call must not interrupt any in-progress
-    /// allocator operation (`allocate`, `deallocate`, `grow`, `shrink`,
-    /// `collect`, or `try_alloc_atomic`) on that same thread/context — and any
-    /// returned pointer must be freed via this allocator.
-    #[inline]
-    #[must_use]
-    pub unsafe fn try_alloc_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
-        // SAFETY: forwarded from caller contract.
-        unsafe { Self::core().try_alloc_atomic(layout) }
-    }
+            /// Shrinks an existing allocation to `new_layout` (`new_layout.size() <=
+            /// old_layout.size()`), preserving the first `new_layout.size()` bytes.
+            ///
+            /// # Safety
+            ///
+            /// `ptr` and `old_layout` must describe a live allocation from this
+            /// allocator, and `new_layout.size() <= old_layout.size()`.
+            pub unsafe fn shrink(
+                &self,
+                ptr: NonNull<u8>,
+                old_layout: Layout,
+                new_layout: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError>;
 
-    /// Zero-initialized variant of [`try_alloc_atomic`](Self::try_alloc_atomic).
-    ///
-    /// # Safety
-    ///
-    /// Same safety contract as [`try_alloc_atomic`](Self::try_alloc_atomic).
-    #[inline]
-    #[must_use]
-    pub unsafe fn try_alloc_zeroed_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
-        // SAFETY: forwarded from caller contract.
-        unsafe { Self::core().try_alloc_zeroed_atomic(layout) }
-    }
+            /// Lock-free, non-allocating fast-path allocation from the current thread's
+            /// already-populated small-page free list.
+            ///
+            /// Never takes an allocator lock or calls the OS/platform allocator.
+            /// Returns `None` if the thread heap is uninitialized, the layout exceeds
+            /// the small fast-path bounds, or the local free list is empty.
+            ///
+            /// # Safety
+            ///
+            /// The caller must hold exclusive access to the calling thread/CPU's
+            /// allocator context — this call must not interrupt any in-progress
+            /// allocator operation (`allocate`, `deallocate`, `grow`, `shrink`,
+            /// `collect`, or `try_alloc_atomic`) on that same thread/context — and any
+            /// returned pointer must be freed via this allocator.
+            #[must_use]
+            pub unsafe fn try_alloc_atomic(&self, layout: Layout) -> Option<NonNull<u8>>;
 
-    /// Lock-free, non-blocking free attempt that never takes an allocator lock
-    /// or calls the OS/platform memory layer.
-    ///
-    /// Returns `true` when `ptr` was freed immediately (either onto a non-empty
-    /// local page that will not retire, or via a single non-claiming CAS onto
-    /// an already-owned foreign page). Returns `false` otherwise; on `false`,
-    /// the block is **not** freed and the caller must still pass `ptr` to
-    /// [`deallocate`](Self::deallocate) later, though its first word may have
-    /// been modified by an uncommitted foreign push attempt.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must point to a live non-zero-sized allocation returned by
-    /// [`Rimalloc`] or a live [`Heap`] that is not concurrently freed or
-    /// reallocated. The caller must hold exclusive access to the calling
-    /// thread/CPU's allocator context — this call must not interrupt any
-    /// in-progress allocator operation on that same thread/context.
-    #[inline]
-    #[must_use]
-    pub unsafe fn try_free_atomic(&self, ptr: NonNull<u8>) -> bool {
-        // SAFETY: forwarded from caller contract.
-        unsafe { Self::core().try_free_atomic(ptr) }
-    }
+            /// Zero-initialized variant of [`try_alloc_atomic`](Self::try_alloc_atomic).
+            ///
+            /// # Safety
+            ///
+            /// Same safety contract as [`try_alloc_atomic`](Self::try_alloc_atomic).
+            #[must_use]
+            pub unsafe fn try_alloc_zeroed_atomic(&self, layout: Layout) -> Option<NonNull<u8>>;
 
-    /// Returns the usable byte capacity of a live non-zero-sized allocation
-    /// returned by this allocator or a live [`Heap`].
-    ///
-    /// Note that [`allocate`](Self::allocate),
-    /// [`allocate_zeroed`](Self::allocate_zeroed), [`grow`](Self::grow),
-    /// [`grow_zeroed`](Self::grow_zeroed), and [`shrink`](Self::shrink) already
-    /// return the usable capacity in `NonNull<[u8]>::len()` (including `0` for
-    /// zero-sized layouts).
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must point to a live non-zero-sized (`layout.size() > 0`)
-    /// allocation returned by [`Rimalloc`] or a [`Heap`].
-    #[inline]
-    #[must_use]
-    pub unsafe fn usable_size(&self, ptr: NonNull<u8>) -> usize {
-        // SAFETY: forwarded from caller contract.
-        unsafe { Self::core().usable_size(ptr) }
-    }
+            /// Lock-free, non-blocking free attempt that never takes an allocator lock
+            /// or calls the OS/platform memory layer.
+            ///
+            /// Returns `true` when `ptr` was freed immediately (either onto a non-empty
+            /// local page that will not retire, or via a single non-claiming CAS onto
+            /// an already-owned foreign page). Returns `false` otherwise; on `false`,
+            /// the block is **not** freed and the caller must still pass `ptr` to
+            /// [`deallocate`](Self::deallocate) later, though its first word may have
+            /// been modified by an uncommitted foreign push attempt.
+            ///
+            /// # Safety
+            ///
+            /// `ptr` must point to a live non-zero-sized allocation returned by
+            /// [`Rimalloc`] or a live [`Heap`] that is not concurrently freed or
+            /// reallocated. The caller must hold exclusive access to the calling
+            /// thread/CPU's allocator context — this call must not interrupt any
+            /// in-progress allocator operation on that same thread/context.
+            #[must_use]
+            pub unsafe fn try_free_atomic(&self, ptr: NonNull<u8>) -> bool;
 
-    /// Returns `true` if `ptr` maps to a registered allocator page slice
-    /// currently managed by `rimalloc`.
-    ///
-    /// This performs a lock-free page-map membership check: it is exact for
-    /// allocation base pointers (and interior offsets `< 4 MiB - 64 KiB`), does
-    /// not test whether an individual block inside a live page has already been
-    /// freed, and returns `false` for zero-sized dangling pointers and interior
-    /// offsets past the first page-map registration window of multi-megabyte
-    /// huge allocations.
-    #[inline]
-    #[must_use]
-    pub fn owns(&self, ptr: *const u8) -> bool {
-        Self::core().owns(ptr)
-    }
-
-    /// Triggers garbage collection and memory reclamation for the current
-    /// thread (`force = true` performs eager purging of idle arena slices).
-    #[inline]
-    pub fn collect(&self, force: bool) {
-        Self::core().collect(force);
+            /// Returns the usable byte capacity of a live non-zero-sized allocation
+            /// returned by this allocator or a live [`Heap`].
+            ///
+            /// Note that [`allocate`](Self::allocate),
+            /// [`allocate_zeroed`](Self::allocate_zeroed), [`grow`](Self::grow),
+            /// [`grow_zeroed`](Self::grow_zeroed), and [`shrink`](Self::shrink) already
+            /// return the usable capacity in `NonNull<[u8]>::len()` (including `0` for
+            /// zero-sized layouts).
+            ///
+            /// # Safety
+            ///
+            /// `ptr` must point to a live non-zero-sized (`layout.size() > 0`)
+            /// allocation returned by [`Rimalloc`] or a [`Heap`].
+            #[must_use]
+            pub unsafe fn usable_size(&self, ptr: NonNull<u8>) -> usize;
+        }
     }
 }
 
@@ -278,96 +276,74 @@ impl Heap {
         rimalloc_core::Heap::new().map(Self)
     }
 
-    /// Allocates a block satisfying `layout` from this heap.
-    #[inline]
-    pub fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        self.0.allocate(layout)
-    }
+    delegate_self! {
+        |s| &s.0;
+        safe {
+            /// Allocates a block satisfying `layout` from this heap.
+            pub fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError>;
 
-    /// Allocates a zero-initialized block satisfying `layout` from this heap.
-    #[inline]
-    pub fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        self.0.allocate_zeroed(layout)
-    }
+            /// Allocates a zero-initialized block satisfying `layout` from this heap.
+            pub fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError>;
 
-    /// Deallocates a block previously allocated from this heap.
-    ///
-    /// # Safety
-    ///
-    /// If `layout.size() > 0`, `ptr` must denote a live allocation returned by
-    /// this heap with a layout compatible with `layout`.
-    #[inline]
-    pub unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        // SAFETY: forwarded from caller contract.
-        unsafe { self.0.deallocate(ptr, layout) }
-    }
+            /// Returns `true` if `ptr` maps to a registered allocator page slice
+            /// currently owned by this heap.
+            ///
+            /// Like [`Rimalloc::owns`], this checks page-level registration (exact for
+            /// non-ZST allocation base pointers and interior offsets `< 4 MiB - 64 KiB`)
+            /// without testing individual block free state.
+            #[must_use]
+            pub fn owns(&self, ptr: *const u8) -> bool;
 
-    /// Grows an existing allocation from this heap to `new_layout`.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` and `old_layout` must describe a live allocation from this heap
-    /// (or a zero-size layout), and `new_layout.size() >= old_layout.size()`.
-    #[inline]
-    pub unsafe fn grow(
-        &self,
-        ptr: NonNull<u8>,
-        old_layout: Layout,
-        new_layout: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        // SAFETY: forwarded from caller contract.
-        unsafe { self.0.grow(ptr, old_layout, new_layout) }
-    }
+            /// Collects unused memory belonging to this heap.
+            pub fn collect(&self, force: bool);
+        }
+        unsafe {
+            /// Deallocates a block previously allocated from this heap.
+            ///
+            /// # Safety
+            ///
+            /// If `layout.size() > 0`, `ptr` must denote a live allocation returned by
+            /// this heap with a layout compatible with `layout`.
+            pub unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);
 
-    /// Like [`grow`](Self::grow), zero-initializing newly added bytes.
-    ///
-    /// # Safety
-    ///
-    /// Same safety contract as [`grow`](Self::grow).
-    #[inline]
-    pub unsafe fn grow_zeroed(
-        &self,
-        ptr: NonNull<u8>,
-        old_layout: Layout,
-        new_layout: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        // SAFETY: forwarded from caller contract.
-        unsafe { self.0.grow_zeroed(ptr, old_layout, new_layout) }
-    }
+            /// Grows an existing allocation from this heap to `new_layout`.
+            ///
+            /// # Safety
+            ///
+            /// `ptr` and `old_layout` must describe a live allocation from this heap
+            /// (or a zero-size layout), and `new_layout.size() >= old_layout.size()`.
+            pub unsafe fn grow(
+                &self,
+                ptr: NonNull<u8>,
+                old_layout: Layout,
+                new_layout: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError>;
 
-    /// Shrinks an existing allocation from this heap to `new_layout`.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` and `old_layout` must describe a live allocation from this heap,
-    /// and `new_layout.size() <= old_layout.size()`.
-    #[inline]
-    pub unsafe fn shrink(
-        &self,
-        ptr: NonNull<u8>,
-        old_layout: Layout,
-        new_layout: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
-        // SAFETY: forwarded from caller contract.
-        unsafe { self.0.shrink(ptr, old_layout, new_layout) }
-    }
+            /// Like [`grow`](Self::grow), zero-initializing newly added bytes.
+            ///
+            /// # Safety
+            ///
+            /// Same safety contract as [`grow`](Self::grow).
+            pub unsafe fn grow_zeroed(
+                &self,
+                ptr: NonNull<u8>,
+                old_layout: Layout,
+                new_layout: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError>;
 
-    /// Returns `true` if `ptr` maps to a registered allocator page slice
-    /// currently owned by this heap.
-    ///
-    /// Like [`Rimalloc::owns`], this checks page-level registration (exact for
-    /// non-ZST allocation base pointers and interior offsets `< 4 MiB - 64 KiB`)
-    /// without testing individual block free state.
-    #[inline]
-    #[must_use]
-    pub fn owns(&self, ptr: *const u8) -> bool {
-        self.0.owns(ptr)
-    }
-
-    /// Collects unused memory belonging to this heap.
-    #[inline]
-    pub fn collect(&self, force: bool) {
-        self.0.collect(force);
+            /// Shrinks an existing allocation from this heap to `new_layout`.
+            ///
+            /// # Safety
+            ///
+            /// `ptr` and `old_layout` must describe a live allocation from this heap,
+            /// and `new_layout.size() <= old_layout.size()`.
+            pub unsafe fn shrink(
+                &self,
+                ptr: NonNull<u8>,
+                old_layout: Layout,
+                new_layout: Layout,
+            ) -> Result<NonNull<[u8]>, AllocError>;
+        }
     }
 }
 
@@ -441,119 +417,93 @@ impl Stats {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Config;
 
+macro_rules! delegate_config {
+    (
+        $(
+            $(#[$meta:meta])*
+            pub fn $name:ident($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)?;
+        )*
+    ) => {
+        $(
+            $(#[$meta])*
+            #[inline]
+            pub fn $name($($arg : $ty),*) $(-> $ret)? {
+                rimalloc_core::Config::<P>::$name($($arg),*)
+            }
+        )*
+    };
+}
+
 impl Config {
-    /// Delay in milliseconds before idle arena slices are purged/decommitted
-    /// (`0` purges immediately; negative disables purging).
-    #[inline]
-    #[must_use]
-    pub fn purge_delay_ms() -> i64 {
-        rimalloc_core::Config::<P>::purge_delay_ms()
-    }
+    delegate_config! {
+        /// Delay in milliseconds before idle arena slices are purged/decommitted
+        /// (`0` purges immediately; negative disables purging).
+        #[must_use]
+        pub fn purge_delay_ms() -> i64;
 
-    /// Sets the purge delay in milliseconds (`0` = immediate, `< 0` = disabled).
-    #[inline]
-    pub fn set_purge_delay_ms(delay_ms: i64) {
-        rimalloc_core::Config::<P>::set_purge_delay_ms(delay_ms);
-    }
+        /// Sets the purge delay in milliseconds (`0` = immediate, `< 0` = disabled).
+        pub fn set_purge_delay_ms(delay_ms: i64);
 
-    /// Whether newly reserved memory is eagerly committed.
-    ///
-    /// Unless [`set_eager_commit`](Self::set_eager_commit) or the environment
-    /// chose, this follows the platform: memory is committed eagerly only
-    /// where that costs nothing, because the OS overcommits or large OS pages
-    /// are allowed. Reading it initializes the allocator, which is what
-    /// learns the platform's answer.
-    #[inline]
-    #[must_use]
-    pub fn eager_commit() -> bool {
-        rimalloc_core::Config::<P>::eager_commit()
-    }
+        /// Whether newly reserved memory is eagerly committed.
+        ///
+        /// Unless [`set_eager_commit`](Self::set_eager_commit) or the environment
+        /// chose, this follows the platform: memory is committed eagerly only
+        /// where that costs nothing, because the OS overcommits or large OS pages
+        /// are allowed. Reading it initializes the allocator, which is what
+        /// learns the platform's answer.
+        #[must_use]
+        pub fn eager_commit() -> bool;
 
-    /// Forces eager commit on or off, replacing the platform default.
-    #[inline]
-    pub fn set_eager_commit(enable: bool) {
-        rimalloc_core::Config::<P>::set_eager_commit(enable);
-    }
+        /// Forces eager commit on or off, replacing the platform default.
+        pub fn set_eager_commit(enable: bool);
 
-    /// Whether explicit huge / large OS pages are permitted.
-    #[inline]
-    #[must_use]
-    pub fn allow_large_os_pages() -> bool {
-        rimalloc_core::Config::<P>::allow_large_os_pages()
-    }
+        /// Whether explicit huge / large OS pages are permitted.
+        #[must_use]
+        pub fn allow_large_os_pages() -> bool;
 
-    /// Enables or disables explicit large OS pages.
-    #[inline]
-    pub fn set_allow_large_os_pages(enable: bool) {
-        rimalloc_core::Config::<P>::set_allow_large_os_pages(enable);
-    }
+        /// Enables or disables explicit large OS pages.
+        pub fn set_allow_large_os_pages(enable: bool);
 
-    /// Whether transparent huge pages (THP) may be requested on supporting OSes.
-    #[inline]
-    #[must_use]
-    pub fn allow_thp() -> bool {
-        rimalloc_core::Config::<P>::allow_thp()
-    }
+        /// Whether transparent huge pages (THP) may be requested on supporting OSes.
+        #[must_use]
+        pub fn allow_thp() -> bool;
 
-    /// Enables or disables transparent huge pages.
-    #[inline]
-    pub fn set_allow_thp(enable: bool) {
-        rimalloc_core::Config::<P>::set_allow_thp(enable);
-    }
+        /// Enables or disables transparent huge pages.
+        pub fn set_allow_thp(enable: bool);
 
-    /// Whether allocator errors are printed to diagnostic output.
-    #[inline]
-    #[must_use]
-    pub fn show_errors() -> bool {
-        rimalloc_core::Config::<P>::show_errors()
-    }
+        /// Whether allocator errors are printed to diagnostic output.
+        #[must_use]
+        pub fn show_errors() -> bool;
 
-    /// Enables or disables diagnostic error output.
-    #[inline]
-    pub fn set_show_errors(enable: bool) {
-        rimalloc_core::Config::<P>::set_show_errors(enable);
-    }
+        /// Enables or disables diagnostic error output.
+        pub fn set_show_errors(enable: bool);
 
-    /// Whether allocator statistics are printed on process exit.
-    #[inline]
-    #[must_use]
-    pub fn show_stats_on_exit() -> bool {
-        rimalloc_core::Config::<P>::show_stats_on_exit()
-    }
+        /// Whether allocator statistics are printed on process exit.
+        #[must_use]
+        pub fn show_stats_on_exit() -> bool;
 
-    /// Enables or disables process-exit statistics output.
-    #[inline]
-    pub fn set_show_stats_on_exit(enable: bool) {
-        rimalloc_core::Config::<P>::set_show_stats_on_exit(enable);
-    }
+        /// Enables or disables process-exit statistics output.
+        pub fn set_show_stats_on_exit(enable: bool);
 
-    /// Pre-reserves `bytes` of OS arena memory up front.
-    #[inline]
-    pub fn reserve_os_memory(
-        bytes: usize,
-        commit: bool,
-        allow_large: bool,
-    ) -> Result<(), AllocError> {
-        rimalloc_core::Config::<P>::reserve_os_memory(bytes, commit, allow_large)
-    }
+        /// Pre-reserves `bytes` of OS arena memory up front.
+        pub fn reserve_os_memory(
+            bytes: usize,
+            commit: bool,
+            allow_large: bool,
+        ) -> Result<(), AllocError>;
 
-    /// Effective maximum allocation size, in bytes, served from arenas.
-    ///
-    /// Allocations whose slice footprint exceeds this threshold bypass arenas
-    /// and use direct OS mappings that are immediately released when freed.
-    #[inline]
-    #[must_use]
-    pub fn arena_max_object_size() -> usize {
-        rimalloc_core::Config::<P>::arena_max_object_size()
-    }
+        /// Effective maximum allocation size, in bytes, served from arenas.
+        ///
+        /// Allocations whose slice footprint exceeds this threshold bypass arenas
+        /// and use direct OS mappings that are immediately released when freed.
+        #[must_use]
+        pub fn arena_max_object_size() -> usize;
 
-    /// Sets the maximum allocation size, in bytes, served from arenas.
-    ///
-    /// Values are clamped to `[64 KiB, ARENA_MAX_SIZE - BCHUNK_SIZE]` and
-    /// rounded up to the 64 KiB arena slice granularity.
-    #[inline]
-    pub fn set_arena_max_object_size(bytes: usize) {
-        rimalloc_core::Config::<P>::set_arena_max_object_size(bytes);
+        /// Sets the maximum allocation size, in bytes, served from arenas.
+        ///
+        /// Values are clamped to `[64 KiB, ARENA_MAX_SIZE - BCHUNK_SIZE]` and
+        /// rounded up to the 64 KiB arena slice granularity.
+        pub fn set_arena_max_object_size(bytes: usize);
     }
 }
 

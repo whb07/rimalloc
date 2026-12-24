@@ -198,7 +198,8 @@ fn c_shaped_api_alignment_zero_size_shrink_realloc_and_errors() {
     );
     SECURE_EXEC.store(false, Ordering::Release);
 
-    // 6. good_size and C23 free_sized_raw / free_aligned_sized_raw.
+    // 6. good_size, realloc_aligned_raw, and C23 free_sized_raw / free_aligned_sized_raw
+    //    on both `Allocator` and `Heap`.
     let rounded = ALLOC.good_size(100);
     assert!(rounded >= 100);
     let sized = ALLOC.alloc_raw(100).expect("alloc_raw(100)");
@@ -208,14 +209,39 @@ fn c_shaped_api_alignment_zero_size_shrink_realloc_and_errors() {
         ALLOC.free_sized_raw(None, 100);
         ALLOC.free_sized_raw(Some(sized), 100);
     }
-    let aligned_sized = ALLOC
+    let mut aligned_sized = ALLOC
         .alloc_aligned_raw(200, 128)
         .expect("alloc_aligned_raw(200, 128)");
     assert_eq!(aligned_sized.addr().get() % 128, 0);
     unsafe {
-        ALLOC.free_aligned_sized_raw(None, 200, 128);
-        ALLOC.free_aligned_sized_raw(Some(aligned_sized), 200, 128);
+        aligned_sized.as_ptr().write_bytes(0x3C, 200);
+        assert_eq!(
+            ALLOC.realloc_aligned_raw(Some(aligned_sized), 512, 3),
+            Err(CAllocError::InvalidAlignment)
+        );
+        aligned_sized = ALLOC
+            .realloc_aligned_raw(Some(aligned_sized), 512, 256)
+            .expect("realloc_aligned_raw(512, 256)");
+        assert_eq!(aligned_sized.addr().get() % 256, 0);
+        assert!(
+            core::slice::from_raw_parts(aligned_sized.as_ptr(), 200)
+                .iter()
+                .all(|&b| b == 0x3C)
+        );
+        ALLOC.free_aligned_sized_raw(None, 512, 256);
+        ALLOC.free_aligned_sized_raw(Some(aligned_sized), 512, 256);
     }
+
+    let heap = rimalloc_core::Heap::<LibcPal>::new().expect("Heap::new");
+    let h_ptr = heap.alloc_raw(80).expect("heap.alloc_raw");
+    unsafe { heap.free_sized_raw(Some(h_ptr), 80) };
+    let h_aligned = unsafe { heap.realloc_aligned_raw(None, 96, 64) }.expect("heap realloc None");
+    assert_eq!(h_aligned.addr().get() % 64, 0);
+    let h_grown =
+        unsafe { heap.realloc_aligned_raw(Some(h_aligned), 300, 128) }.expect("heap realloc Some");
+    assert_eq!(h_grown.addr().get() % 128, 0);
+    unsafe { heap.free_aligned_sized_raw(Some(h_grown), 300, 128) };
+    drop(heap);
 
     // 7. Allocations above the largest arena object size (4 MiB)
     // bypass arenas and call `Memory::free` immediately on free.
@@ -245,6 +271,11 @@ fn c_shaped_api_alignment_zero_size_shrink_realloc_and_errors() {
             ALLOC.fork_child();
             Config::<LibcPal>::set_show_stats_on_exit(true);
             ALLOC.process_exit();
+            // Non-destructive `process_exit` leaves the allocator and stats
+            // output usable for late destructors.
+            let late = ALLOC.alloc_raw(128).expect("post-exit alloc_raw");
+            ALLOC.free_raw(Some(late));
+            ALLOC.print_stats();
             libc::_exit(0);
         } else {
             ALLOC.fork_parent();
